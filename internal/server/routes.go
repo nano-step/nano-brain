@@ -124,7 +124,7 @@ func registerRoutes(s *Server) {
 	// These two take no body, so nothing but the origin checks stands between
 	// a web page and the action: require the exact origin, not any loopback port.
 	s.echo.POST("/api/harvest", handlers.TriggerHarvest(s.getHarvestRunner), middleware.SameOrigin())
-	s.echo.POST("/api/reload-config", handlers.ReloadConfig(s.configPath, s.currentConfig, s.applyReloadedConfig, s.logger), middleware.SameOrigin())
+	s.echo.POST("/api/reload-config", handlers.ReloadConfig(s.configPath, s.currentConfig, s.startupCfg, s.applyReloadedConfig, s.logger), middleware.SameOrigin())
 
 	sseHandler := mcp.NewSSEHandler(s.mcpServer)
 	streamableHandler := mcp.NewStreamableHTTPHandler(s.mcpServer)
