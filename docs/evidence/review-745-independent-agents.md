@@ -53,3 +53,33 @@ Do not treat PR #749 as privacy-complete or merge unchanged. The implementation 
 ## Immediate recommendation
 
 Hold merge until at least mixed-cwd, NFC, filesystem-identity collision grouping, and the official config-home detection gap are fixed or explicitly scoped out. Cwd-less legacy behavior should either become opt-in or be documented as an accepted privacy risk rather than described as fixed.
+
+## Resolution record — issues #756–#761 (implemented on this PR)
+
+All six blocking findings were fixed one-by-one, each as its own commit, reviewed by the parent agent before commit:
+
+- **#756 (critical, mixed-cwd)** — `2d89b7d`: `distinctCanonicalClaudeCodeCwds` canonicalizes and dedupes every transcript cwd; transcripts with 2+ distinct cwds are skipped for ALL workspaces before per-workspace matching. Regression integration fixture proves a `/cd`-switching transcript is ingested nowhere while a single-cwd one routes correctly.
+- **#757 (high, NFC)** — `a48d812`: `golang.org/x/text/unicode/norm` direct dependency; NFC normalization applied before leaf encoding/long-path hashing AND after `EvalSymlinks` in canonicalization (macOS returns NFD spellings). Mutation-verified: removing normalization fails the new tests.
+- **#758 (high, filesystem-identity grouping)** — `a2f1f73`: leaf bindings and base dirs dedupe by `os.SameFile` on canonical-string miss, so case-variant spellings of one physical leaf produce exactly one binding/group; `sameFilesystemPath` hardened with a stat-based fallback. Real-machine-verified bypass mechanism on case-insensitive APFS.
+- **#759 (medium, CLAUDE_CONFIG_DIR)** — `0a4ea0b`: official `CLAUDE_CONFIG_DIR` contributes `<dir>/projects` right after `CLAUDECODE_STORAGE_DIR`; both env overrides retain before first creation, reject relative values, tilde-expand at detection time; docs mirror the exact detection union; `CLAUDE_CODE_PROJECT_DIR_NAME` documented as unsupported.
+- **#760 (medium, reload laundering)** — `677dd37`: restart-required fields diff against an immutable startup config snapshot instead of the wholesale-replaced fullCfg. Regression proof: without the fix both the laundering direction AND the revert false-positive direction reproduce. All 20 restart-required table entries fixed uniformly.
+- **#761 (medium, overwrite-init warning)** — `a8e45df`: init prints a prominent restart warning whenever it writes config while a server was already healthy; freshly-started daemons and the keep path correctly produce no warning. 4 tests cover all combinations.
+
+## Residual / deferred (documented, not fixed in this PR)
+
+- Cwd-less legacy transcripts remain compatibility-preserving for unambiguous bindings — documented as accepted risk, not proof of ownership.
+- Presence-based dedupe freezes active sessions at first ingest.
+- Exact workspace-root matching misses subdirectory-launched sessions.
+- Provenance (profile/leaf/cwd-set) is not persisted — selective audit/cleanup impossible.
+- Reverse-index scan-order redesign not done: current implementation is correct at O(roots × workspaces); inversion is an optimization, not a correctness fix.
+- `/api/status` does not yet separate configured/resolved/runtime-active state.
+- `runNonInteractiveInit` (`--yes`) has an analogous stale-daemon trap left for a follow-up decision.
+
+## Codex re-review of the #756–#761 fix chain
+
+A bounded Codex review of commits `db1014e..a8e45df` (code only) returned two findings:
+
+1. **P1 — NFC normalization conflates distinct directories on normalization-sensitive filesystems** (Linux byte-oriented filesystems where NFC/NFD spellings can coexist as distinct entries). Adjudication: VALID but pathological — impossible on macOS/Windows, requires deliberately adversarial layout on Linux, and Claude Code itself already NFC-normalizes when encoding leaves so both spellings share one leaf in Claude's own storage. Fully closing requires filesystem-identity-aware cwd dedupe, disproportionate today. Filed as follow-up **#762**; accepted residual, not a merge blocker.
+2. **P2 — case-variant cwd over-skip**: canonical-string dedupe treats case-variant spellings of one physical directory as distinct cwds, over-skipping valid sessions. Adjudication: already documented residual of #758; the direction is fail-CLOSED (lossy, never leaky). Folded into **#762**.
+
+No other actionable defects were found in the fix chain.
