@@ -23,6 +23,7 @@ import (
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/rs/zerolog"
 	"github.com/sqlc-dev/pqtype"
+	"golang.org/x/text/unicode/norm"
 )
 
 // harvestResult indicates the outcome of a single claudecode session harvest.
@@ -84,7 +85,15 @@ func NewClaudeCodeHarvesterWithWorkspacePath(db *sql.DB, logger zerolog.Logger, 
 // code unit with a dash; this encoding is not injective (path separators,
 // punctuation, and literal dashes collapse), so callers binding a workspace
 // must validate transcript cwd when it is available.
+//
+// Claude Code NFC-normalizes the resolved cwd before slugifying, so the
+// input is NFC-normalized here first — before UTF-16 encoding and before
+// the long-path hash input is fixed. macOS Finder-created accented or
+// Japanese paths are often NFD; without normalization, canonically
+// equivalent spellings ("/x/é" vs "/x/e\u0301") would encode to different
+// leaf names and such workspaces would silently never harvest.
 func EncodeClaudeProjectsDir(workspacePath string) string {
+	workspacePath = norm.NFC.String(workspacePath)
 	units := utf16.Encode([]rune(workspacePath))
 	var b strings.Builder
 	b.Grow(len(units) + 12)
@@ -342,7 +351,13 @@ func canonicalFilesystemPath(p string) string {
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
 		p = resolved
 	}
-	return filepath.Clean(p)
+	// NFC-normalize the final result — deliberately AFTER EvalSymlinks, whose
+	// output may carry the filesystem's own (often NFD on macOS) spelling.
+	// Canonically equivalent Unicode spellings of the same path must compare
+	// equal; this also makes sameFilesystemPath, distinctCanonicalClaudeCodeCwds
+	// and the discovery grouping keys Unicode-aware, since all of them compare
+	// canonical forms.
+	return norm.NFC.String(filepath.Clean(p))
 }
 
 func (h *ClaudeCodeHarvester) writeRawFallback(

@@ -288,6 +288,25 @@ func TestDistinctCanonicalClaudeCodeCwds(t *testing.T) {
 			t.Errorf("got %v, want 1 entry (spellings resolve to the same canonical path)", got)
 		}
 	})
+
+	t.Run("NFC and NFD spellings count as one", func(t *testing.T) {
+		// Canonically equivalent Unicode spellings of the same directory:
+		// U+00E9 precomposed (NFC) vs U+0065 U+0301 e + combining acute (NFD).
+		// Transcripts recorded after a cd through a Finder-created accented
+		// path can carry either spelling; both must collapse to one cwd so
+		// the session is not misclassified as spanning multiple directories.
+		msgs := []claudeCodeMessage{
+			cwdMsg("/x/caf\u00e9"),
+			cwdMsg("/x/cafe\u0301"),
+		}
+		got := distinctCanonicalClaudeCodeCwds(msgs)
+		if len(got) != 1 {
+			t.Fatalf("got %v, want 1 entry (NFC/NFD spellings are canonically equivalent)", got)
+		}
+		if strings.ContainsRune(got[0], '\u0301') {
+			t.Errorf("canonical cwd %q still contains combining accent U+0301, want NFC form", got[0])
+		}
+	})
 }
 
 func TestRenderClaudeCodeMarkdown(t *testing.T) {
