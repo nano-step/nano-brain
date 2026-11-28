@@ -80,6 +80,7 @@ func (h *ClaudeCodeDiscoveryHarvester) HarvestAll(ctx context.Context, enqueuer 
 
 type claudeLeafBinding struct {
 	leafDir    string
+	leafInfo   os.FileInfo
 	workspaces map[string]sqlc.Workspace
 }
 
@@ -87,8 +88,15 @@ type claudeLeafBinding struct {
 // the same physical leaf. The group size is needed before harvesting: modern
 // transcripts can be attributed by cwd, but cwd-less transcripts are ambiguous
 // when the group contains multiple distinct workspaces.
+//
+// Grouping is by filesystem identity, not spelling alone: on case-insensitive
+// filesystems (default macOS APFS) two encoded leaf spellings that differ only
+// in case stat the same physical directory but produce distinct canonical
+// string keys (EvalSymlinks does not canonicalize case), so a string-key miss
+// falls back to an os.SameFile scan before a new binding is created.
 func discoverClaudeLeafBindings(baseDirs []string, workspaces []sqlc.Workspace) []*claudeLeafBinding {
 	bindings := make(map[string]*claudeLeafBinding)
+	var all []*claudeLeafBinding
 	for _, baseDir := range baseDirs {
 		for _, ws := range workspaces {
 			for _, workspaceCandidate := range claudeWorkspacePathCandidates(ws.Path) {
@@ -100,11 +108,27 @@ func discoverClaudeLeafBindings(baseDirs []string, workspaces []sqlc.Workspace) 
 				key := canonicalFilesystemPath(leafDir)
 				binding, ok := bindings[key]
 				if !ok {
+					// Collision groups are small and leaf counts per base dir
+					// are modest, so a linear identity scan only on string-key
+					// miss is acceptable. At most one binding can ever match a
+					// physical directory because this scan runs before every
+					// binding creation, so the first match is the only match.
+					for _, existing := range all {
+						if os.SameFile(info, existing.leafInfo) {
+							binding = existing
+							ok = true
+							break
+						}
+					}
+				}
+				if !ok {
 					binding = &claudeLeafBinding{
 						leafDir:    filepath.Clean(leafDir),
+						leafInfo:   info,
 						workspaces: make(map[string]sqlc.Workspace),
 					}
 					bindings[key] = binding
+					all = append(all, binding)
 				}
 				binding.workspaces[ws.Hash] = ws
 			}
@@ -134,6 +158,7 @@ func claudeWorkspacePathCandidates(workspacePath string) []string {
 
 func existingClaudeBaseDirs(candidates []string) []string {
 	seen := make(map[string]struct{})
+	var infos []os.FileInfo
 	var out []string
 	for _, candidate := range candidates {
 		if candidate == "" {
@@ -147,7 +172,22 @@ func existingClaudeBaseDirs(candidates []string) []string {
 		if _, dup := seen[key]; dup {
 			continue
 		}
+		// Case-insensitive filesystems (default macOS APFS) stat the same
+		// physical base dir through spellings that differ only in case; those
+		// produce distinct canonical string keys, so dedupe by filesystem
+		// identity too. Candidate lists are short, so a linear scan is fine.
+		dup := false
+		for _, prev := range infos {
+			if os.SameFile(info, prev) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
 		seen[key] = struct{}{}
+		infos = append(infos, info)
 		out = append(out, filepath.Clean(candidate))
 	}
 	return out

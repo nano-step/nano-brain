@@ -338,9 +338,25 @@ func sameFilesystemPath(a, b string) bool {
 	ca := canonicalFilesystemPath(a)
 	cb := canonicalFilesystemPath(b)
 	if runtime.GOOS == "windows" {
-		return strings.EqualFold(ca, cb)
+		if strings.EqualFold(ca, cb) {
+			return true
+		}
+	} else if ca == cb {
+		return true
 	}
-	return ca == cb
+	// The canonical spellings of one physical directory can still differ in
+	// case on case-insensitive filesystems (default macOS APFS) because
+	// EvalSymlinks does not canonicalize case. When both paths exist,
+	// filesystem identity is the ground truth: os.SameFile is never true for
+	// two distinct directories, so this cannot weaken fail-closed attribution.
+	// When either path does not exist (workspace dirs are often absent), the
+	// string comparison above is all there is and the paths are not equal.
+	infoA, errA := os.Stat(ca)
+	infoB, errB := os.Stat(cb)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return os.SameFile(infoA, infoB)
 }
 
 func canonicalFilesystemPath(p string) string {

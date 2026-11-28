@@ -90,6 +90,68 @@ func TestDiscoverClaudeLeafBindingsGroupsEncodedCollisions(t *testing.T) {
 	}
 }
 
+// requireCaseInsensitiveFilesystem creates upperName under parent and probes
+// whether the host filesystem resolves the lowerName case-variant spelling to
+// it. On case-sensitive filesystems the case-variant collision cannot exist,
+// so tests skip.
+func requireCaseInsensitiveFilesystem(t *testing.T, parent, upperName, lowerName string) {
+	t.Helper()
+	upper := filepath.Join(parent, upperName)
+	if err := os.MkdirAll(upper, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(parent, lowerName)); err != nil {
+		t.Skipf("filesystem is case-sensitive (%v): case-variant collision cannot occur here", err)
+	}
+}
+
+func TestDiscoverClaudeLeafBindingsGroupsCaseVariantSpellings(t *testing.T) {
+	root := t.TempDir()
+	baseDir := filepath.Join(root, "projects")
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wsA := filepath.Join(root, "Work space")
+	wsB := filepath.Join(root, "work space")
+	encodedA := EncodeClaudeProjectsDir(wsA)
+	encodedB := EncodeClaudeProjectsDir(wsB)
+	if encodedA == encodedB {
+		t.Fatalf("test paths must encode to case-variant distinct spellings, both gave %q", encodedA)
+	}
+	if !strings.EqualFold(encodedA, encodedB) {
+		t.Fatalf("test encodings must differ only by case: %q vs %q", encodedA, encodedB)
+	}
+	// Creating the leaf under one casing is enough: on a case-insensitive
+	// filesystem the other casing stats the same physical directory.
+	requireCaseInsensitiveFilesystem(t, baseDir, encodedA, encodedB)
+
+	bindings := discoverClaudeLeafBindings([]string{baseDir}, []sqlc.Workspace{
+		{Hash: "hash-a", Path: wsA},
+		{Hash: "hash-b", Path: wsB},
+	})
+	if len(bindings) != 1 {
+		t.Fatalf("discoverClaudeLeafBindings() returned %d bindings, want 1 (case variants share one physical leaf)", len(bindings))
+	}
+	if len(bindings[0].workspaces) != 2 {
+		t.Fatalf("case-variant binding has %d workspaces, want 2", len(bindings[0].workspaces))
+	}
+	if bindings[0].workspaces["hash-a"].Path != wsA || bindings[0].workspaces["hash-b"].Path != wsB {
+		t.Fatalf("case-variant binding workspaces = %#v", bindings[0].workspaces)
+	}
+}
+
+func TestExistingClaudeBaseDirsDedupesCaseVariantSpellings(t *testing.T) {
+	root := t.TempDir()
+	requireCaseInsensitiveFilesystem(t, root, "Projects", "projects")
+	upper := filepath.Join(root, "Projects")
+	lower := filepath.Join(root, "projects")
+
+	got := existingClaudeBaseDirs([]string{upper, lower})
+	if len(got) != 1 || got[0] != upper {
+		t.Fatalf("existingClaudeBaseDirs() = %v, want only [%s] (case variants share one physical dir)", got, upper)
+	}
+}
+
 func TestDiscoverClaudeLeafBindingsKeepsDistinctLeavesSeparate(t *testing.T) {
 	root := t.TempDir()
 	baseDir := filepath.Join(root, "projects")
@@ -209,6 +271,33 @@ func TestSameFilesystemPathUnicodeNormalization(t *testing.T) {
 	nfd := "/x/cafe\u0301"
 	if !sameFilesystemPath(nfc, nfd) {
 		t.Errorf("sameFilesystemPath(%q, %q) = false, want true for canonically equivalent spellings", nfc, nfd)
+	}
+}
+
+func TestSameFilesystemPathCaseVariantSpellingsOnDisk(t *testing.T) {
+	root := t.TempDir()
+	requireCaseInsensitiveFilesystem(t, root, "Work space", "work space")
+	upper := filepath.Join(root, "Work space")
+	lower := filepath.Join(root, "work space")
+
+	if !sameFilesystemPath(upper, lower) {
+		t.Errorf("sameFilesystemPath(%q, %q) = false, want true: case variants of one physical directory", upper, lower)
+	}
+	// A path that does not exist at all must still compare false against a
+	// spelling mismatch — os.SameFile requires existence, so the string forms
+	// are all there is and they differ.
+	missing := filepath.Join(root, "missing")
+	if sameFilesystemPath(upper, missing) {
+		t.Errorf("sameFilesystemPath(%q, %q) = true, want false for non-existent path", upper, missing)
+	}
+	// Two genuinely distinct existing directories must stay false even though
+	// both can be statted: identity, not mere existence, decides.
+	other := filepath.Join(root, "other")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if sameFilesystemPath(upper, other) {
+		t.Errorf("sameFilesystemPath(%q, %q) = true, want false for distinct physical directories", upper, other)
 	}
 }
 

@@ -74,7 +74,7 @@ Relative `CCS_DIR`/`CCS_HOME` values are rejected rather than guessed relative t
 
 Scanning multiple CCS profiles merges sessions from those profiles into workspace memory according to the transcript `cwd` and registered workspace path. It does not create a separate memory namespace per CCS profile. If profile separation is required, use an explicit restrictive `session_dirs` list or separate nano-brain workspaces/instances.
 
-Claude's encoded leaf directory names are lossy. For modern transcripts containing `cwd`, nano-brain validates that transcript `cwd` against the registered workspace before persistence. This prevents lossy encoded-name collisions from attributing a transcript to the wrong workspace. Transcripts whose records span multiple distinct working directories (for example after a mid-session `/cd`) are skipped fail-closed for every workspace rather than being attributed by their first `cwd`. Older transcripts without `cwd` retain the legacy encoded-directory behavior only when the leaf maps to one registered workspace; if multiple registered workspaces collide in the same encoded leaf, cwd-less transcripts are skipped fail-closed because safe attribution is impossible.
+Claude's encoded leaf directory names are lossy. For modern transcripts containing `cwd`, nano-brain validates that transcript `cwd` against the registered workspace before persistence. This prevents lossy encoded-name collisions from attributing a transcript to the wrong workspace. Transcripts whose records span multiple distinct working directories (for example after a mid-session `/cd`) are skipped fail-closed for every workspace rather than being attributed by their first `cwd`. Older transcripts without `cwd` retain the legacy encoded-directory behavior only when the leaf maps to one registered workspace; if multiple registered workspaces collide in the same encoded leaf, cwd-less transcripts are skipped fail-closed because safe attribution is impossible. Collision grouping uses filesystem identity, so case-variant leaf spellings on case-insensitive filesystems cannot bypass it.
 
 ## Real-transcript E2E measurement
 
@@ -135,5 +135,5 @@ The first real server-level run exposed a typed-nil enqueuer panic when embeddin
 
 - The real-data check was a correctness sample, not a benchmark over the full 4.3 GB local inventory.
 - It exercised BM25-only raw fallback; it did not exercise paid/external summarization or embedding providers.
-- Historical pre-current Claude leaf encodings and case-insensitive filesystem spelling variants remain outside the current discovery scope.
+- Historical pre-current Claude leaf encodings remain outside the current discovery scope.
 - `/api/status` still exposes resolved directories rather than a separate raw-pattern field.

@@ -83,6 +83,6 @@ Residual non-blocking deferrals:
 
 - cwd-mismatched collision files and ambiguous cwd-less collision files can still be reconsidered on later harvest cycles because no persistent negative cache was added; this wastes some work but does not affect correctness;
 - `/api/status` still exposes the pre-existing `session_dirs` resolved-shape semantics rather than a separate raw-pattern field;
-- historical pre-current Claude leaf encodings and case-insensitive APFS spelling variants are not probed.
+- historical pre-current Claude leaf encodings are not probed. Case-insensitive APFS spelling variants are no longer deferred for grouping: leaf-binding grouping and base-dir dedupe use filesystem identity (`os.SameFile`), and `sameFilesystemPath` cwd validation also falls back to `os.SameFile` when both paths exist. The narrower residual is that cwd validation for paths that do not exist (workspace dirs are often absent) remains case-sensitive string comparison, and multi-cwd transcript dedup (`distinctCanonicalClaudeCodeCwds`) still keys on canonical strings, so a transcript that `/cd`s between case-variant spellings of one physical directory is fail-closed skipped rather than merged.
 
 These deferrals do not contradict the approved scenarios: they affect operational efficiency, observability polish, or legacy/case variants outside the issue's current-layout CCS flow. First-use-after-startup for standard Claude and default CCS locations is supported; only custom per-invocation CCS `--config-dir` layouts still require explicit configuration.
