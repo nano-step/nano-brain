@@ -324,6 +324,7 @@ func TestDetectCodexConfigPath_CodexHomeMissingFallsBackToHome(t *testing.T) {
 func clearClaudeCodeEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("CLAUDECODE_STORAGE_DIR", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("CCS_DIR", "")
 	t.Setenv("CCS_HOME", "")
 	t.Setenv("XDG_DATA_HOME", "")
@@ -412,6 +413,131 @@ func TestDetectClaudeCodeStoragePatterns_RelativeCCSDirIgnored(t *testing.T) {
 		if strings.Contains(p, filepath.Join("relative", "ccs")) {
 			t.Fatalf("relative CCS_DIR should not be auto-detected, got %v", got)
 		}
+	}
+}
+
+func TestDetectClaudeCodeStoragePatterns_ClaudeConfigDirPrecedesPlatformPaths(t *testing.T) {
+	clearClaudeCodeEnv(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if runtime.GOOS == "windows" {
+		t.Skip("HOME-based platform path is not used on windows")
+	}
+	configDir := filepath.Join(t.TempDir(), "claude-config")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", configDir)
+
+	got := detectClaudeCodeStoragePatterns()
+	configWant := filepath.Join(configDir, "projects")
+	platformWant := filepath.Join(home, ".claude", "projects")
+	configIdx, platformIdx := -1, -1
+	for i, p := range got {
+		if p == configWant {
+			configIdx = i
+		}
+		if p == platformWant {
+			platformIdx = i
+		}
+	}
+	if configIdx == -1 {
+		t.Fatalf("detectClaudeCodeStoragePatterns() = %v, want it to include %q", got, configWant)
+	}
+	if platformIdx == -1 {
+		t.Fatalf("detectClaudeCodeStoragePatterns() = %v, want it to still include platform path %q", got, platformWant)
+	}
+	if configIdx > platformIdx {
+		t.Fatalf("CLAUDE_CONFIG_DIR pattern at index %d must precede platform path at index %d (all: %v)", configIdx, platformIdx, got)
+	}
+}
+
+func TestDetectClaudeCodeStoragePatterns_ClaudeConfigDirNeedNotExist(t *testing.T) {
+	clearClaudeCodeEnv(t)
+	t.Setenv("HOME", t.TempDir())
+	missing := filepath.Join(t.TempDir(), "missing-claude-config")
+	t.Setenv("CLAUDE_CONFIG_DIR", missing)
+
+	got := detectClaudeCodeStoragePatterns()
+	want := filepath.Join(missing, "projects")
+	if len(got) == 0 || got[0] != want {
+		t.Fatalf("detectClaudeCodeStoragePatterns() = %v, want first %q", got, want)
+	}
+}
+
+func TestDetectClaudeCodeStoragePatterns_RelativeClaudeConfigDirIgnored(t *testing.T) {
+	clearClaudeCodeEnv(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join("relative", "claude-config"))
+
+	got := detectClaudeCodeStoragePatterns()
+	for _, p := range got {
+		if strings.Contains(p, filepath.Join("relative", "claude-config")) {
+			t.Fatalf("relative CLAUDE_CONFIG_DIR should not be auto-detected, got %v", got)
+		}
+	}
+}
+
+func TestDetectClaudeCodeStoragePatterns_RelativeStorageDirIgnored(t *testing.T) {
+	clearClaudeCodeEnv(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDECODE_STORAGE_DIR", filepath.Join("relative", "claude-projects"))
+
+	got := detectClaudeCodeStoragePatterns()
+	for _, p := range got {
+		if strings.Contains(p, filepath.Join("relative", "claude-projects")) {
+			t.Fatalf("relative CLAUDECODE_STORAGE_DIR should not be auto-detected, got %v", got)
+		}
+	}
+}
+
+func TestDetectClaudeCodeStoragePatterns_StorageDirTildeExpands(t *testing.T) {
+	clearClaudeCodeEnv(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDECODE_STORAGE_DIR", "~/claude-projects")
+
+	got := detectClaudeCodeStoragePatterns()
+	want := filepath.Join(home, "claude-projects")
+	if len(got) == 0 || got[0] != want {
+		t.Fatalf("detectClaudeCodeStoragePatterns() = %v, want first %q (tilde-expanded)", got, want)
+	}
+}
+
+func TestDetectClaudeCodeStoragePatterns_EnvOverrideOrderAndDedupe(t *testing.T) {
+	clearClaudeCodeEnv(t)
+	t.Setenv("HOME", t.TempDir())
+	storageDir := filepath.Join(t.TempDir(), "storage", "projects")
+	configDir := filepath.Join(t.TempDir(), "claude-config")
+	t.Setenv("CLAUDECODE_STORAGE_DIR", storageDir)
+	t.Setenv("CLAUDE_CONFIG_DIR", configDir)
+
+	got := detectClaudeCodeStoragePatterns()
+	if len(got) < 2 || got[0] != storageDir || got[1] != filepath.Join(configDir, "projects") {
+		t.Fatalf("detectClaudeCodeStoragePatterns() = %v, want prefix [%s %s]", got, storageDir, filepath.Join(configDir, "projects"))
+	}
+}
+
+func TestDetectClaudeCodeStoragePatterns_EnvOverridesDedupeSameTarget(t *testing.T) {
+	clearClaudeCodeEnv(t)
+	t.Setenv("HOME", t.TempDir())
+	base := filepath.Join(t.TempDir(), "claude-home")
+	shared := filepath.Join(base, "projects")
+	t.Setenv("CLAUDECODE_STORAGE_DIR", shared)
+	t.Setenv("CLAUDE_CONFIG_DIR", base)
+
+	got := detectClaudeCodeStoragePatterns()
+	count := 0
+	for _, p := range got {
+		if p == shared {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("detectClaudeCodeStoragePatterns() = %v, want %q exactly once", got, shared)
 	}
 }
 

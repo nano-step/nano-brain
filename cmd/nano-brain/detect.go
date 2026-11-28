@@ -25,11 +25,13 @@ func detectOpenCodeStorageDir() string {
 }
 
 // detectClaudeCodeStoragePatterns returns stable Claude Code projects-parent
-// patterns worth harvesting from: the CLAUDECODE_STORAGE_DIR override,
-// platform candidates whose Claude config home/projects dir exists, and CCS
-// instance globs for every known CCS root. CCS root candidates are scanned as
-// a union in precedence order because harvesting is retrospective — users may
-// have historical sessions under more than one root. Results are deduplicated
+// patterns worth harvesting from: the CLAUDECODE_STORAGE_DIR override, the
+// official CLAUDE_CONFIG_DIR relocation, platform candidates whose Claude
+// config home/projects dir exists, and CCS instance globs for every known CCS
+// root. Candidates are scanned as a union in precedence order because
+// harvesting is retrospective — users may have historical sessions under more
+// than one root, and CLAUDE_CONFIG_DIR replaces ~/.claude for Claude itself
+// but does not erase history already written there. Results are deduplicated
 // in first-seen order.
 func detectClaudeCodeStoragePatterns() []string {
 	var patterns []string
@@ -46,8 +48,19 @@ func detectClaudeCodeStoragePatterns() []string {
 		patterns = append(patterns, p)
 	}
 
+	// Both env overrides are explicit operator intent, so they are retained
+	// even before the directory exists. Like CCS_DIR/CCS_HOME, relative values
+	// are ignored rather than guessed against the daemon process cwd; tilde
+	// values expand against the user home.
 	if v := os.Getenv("CLAUDECODE_STORAGE_DIR"); v != "" {
-		add(v)
+		if root, ok := normalizeCCSRoot(v); ok {
+			add(root)
+		}
+	}
+	if v := os.Getenv("CLAUDE_CONFIG_DIR"); v != "" {
+		if root, ok := normalizeCCSRoot(v); ok {
+			add(filepath.Join(root, "projects"))
+		}
 	}
 	for _, p := range platformClaudeCodePaths() {
 		// Include a platform projects dir even before the first session if its

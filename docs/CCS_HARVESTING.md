@@ -22,10 +22,14 @@ harvester:
 
 When both directory fields are empty, startup auto-detection scans the union of:
 
-1. `CCS_DIR` directly as a CCS root, when absolute;
-2. `$CCS_HOME/.ccs` as the legacy env-derived root, when absolute;
-3. `~/.ccs` as the default root;
-4. supported platform Claude projects locations.
+1. `CLAUDECODE_STORAGE_DIR` — a nano-brain-specific override naming a projects **parent** directory directly (not a Claude config home), when absolute;
+2. `CLAUDE_CONFIG_DIR` — Claude Code's official relocation variable, contributing `<CLAUDE_CONFIG_DIR>/projects`, when absolute;
+3. supported platform Claude projects locations;
+4. `CCS_DIR` directly as a CCS root, when absolute;
+5. `$CCS_HOME/.ccs` as the legacy env-derived root, when absolute;
+6. `~/.ccs` as the default root.
+
+Both env overrides are explicit operator intent and are retained even before their directories exist. `CLAUDE_CONFIG_DIR` replaces `~/.claude` for Claude Code itself, but harvesting scans both because it is retrospective — history may exist under either root. `CLAUDE_CODE_PROJECT_DIR_NAME`, which replaces Claude's project leaf naming entirely, is not supported; sessions written with non-default leaf names are not discovered.
 
 A non-empty `session_dir` or `session_dirs` is a complete explicit replacement list and disables auto-detection. Include the standard locations explicitly as well if a custom root still needs to coexist with them.
 
@@ -68,7 +72,7 @@ harvester:
       - /absolute/path/to/custom-ccs/instances/*/projects
 ```
 
-Relative `CCS_DIR`/`CCS_HOME` values are rejected rather than guessed relative to the daemon process cwd. Use absolute paths.
+Relative `CCS_DIR`/`CCS_HOME`/`CLAUDECODE_STORAGE_DIR`/`CLAUDE_CONFIG_DIR` values are rejected rather than guessed relative to the daemon process cwd. Use absolute paths.
 
 ## Multi-profile behavior and privacy boundary
 
