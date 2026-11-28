@@ -510,3 +510,133 @@ func TestBuildRenderedConfig_NoClaudeStorageLeavesHarvestDisabled(t *testing.T) 
 		t.Errorf("notes = %q, want no Claude harvesting notice", notes)
 	}
 }
+
+// feedStdin wires os.Stdin to a pipe pre-loaded with the given wizard
+// answers, mirroring the boilerplate every runInteractiveInit test above
+// repeats. The write end closes immediately so the shared scanner hits EOF
+// once the answers are consumed (CR-01: EOF declines any further prompt).
+func feedStdin(t *testing.T, answers string) {
+	t.Helper()
+	origStdin := os.Stdin
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error = %v", err)
+	}
+	os.Stdin = r
+	t.Cleanup(func() { os.Stdin = origStdin })
+	go func() {
+		_, _ = w.WriteString(answers)
+		_ = w.Close()
+	}()
+}
+
+// TestRunInteractiveInit_WarnsRestartRequiredOnOverwriteWhenServerAlreadyRunning
+// is the #761 acceptance test: the user overwrites the config while a
+// healthy server is already running (the withOrchestratorHooks default
+// serve outcome), and the running daemon stays bound to its startup config
+// — so the summary must warn that nano-brain itself has to be restarted,
+// not just the AI client.
+func TestRunInteractiveInit_WarnsRestartRequiredOnOverwriteWhenServerAlreadyRunning(t *testing.T) {
+	h := &orchestratorHooks{}
+	withOrchestratorHooks(t, h)
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yml")
+	if err := os.WriteFile(configPath, []byte("server:\n  host: localhost\n  port: 3100\n"), 0600); err != nil {
+		t.Fatalf("write sentinel config: %v", err)
+	}
+
+	// "o" overwrites the existing config; "n" skips registration.
+	feedStdin(t, "o\nn\n")
+
+	out := captureStdout(t, func() {
+		runInteractiveInit(configPath)
+	})
+
+	if !strings.Contains(out, "WARNING: the nano-brain server is already running with the previous configuration.") {
+		t.Errorf("overwrite + already-running server must print the restart warning, output:\n%s", out)
+	}
+	if !strings.Contains(out, "restart-required") {
+		t.Errorf("restart warning must mention restart-required harvester settings, output:\n%s", out)
+	}
+}
+
+// TestRunInteractiveInit_WarnsRestartRequiredOnFirstWriteWhenServerAlreadyRunning
+// pins the broader warning scope: the warning is not narrowed to the
+// overwrite path. A first-time write with an already-healthy server is the
+// same trap — the running daemon is certainly not bound to the config init
+// just wrote, and restart-required fields cannot apply live either way.
+func TestRunInteractiveInit_WarnsRestartRequiredOnFirstWriteWhenServerAlreadyRunning(t *testing.T) {
+	h := &orchestratorHooks{}
+	withOrchestratorHooks(t, h)
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yml")
+
+	// No pre-existing config: no keep/overwrite gate, just "n" at the
+	// register prompt.
+	feedStdin(t, "n\n")
+
+	out := captureStdout(t, func() {
+		runInteractiveInit(configPath)
+	})
+
+	if !strings.Contains(out, "WARNING: the nano-brain server is already running with the previous configuration.") {
+		t.Errorf("first write + already-running server must print the restart warning, output:\n%s", out)
+	}
+}
+
+// TestRunInteractiveInit_NoRestartWarningWhenServerFreshlyStarted verifies
+// the warning stays silent when init launched the daemon itself: that
+// daemon started after the write, so it already runs the new config and a
+// restart warning would be a false positive.
+func TestRunInteractiveInit_NoRestartWarningWhenServerFreshlyStarted(t *testing.T) {
+	h := &orchestratorHooks{}
+	withOrchestratorHooks(t, h)
+	stepServeFn = func(scanner *bufio.Scanner, checks []doctor.Check, configPath string) serveOutcome {
+		h.stepServeCalls++
+		return serveStarted
+	}
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yml")
+	if err := os.WriteFile(configPath, []byte("server:\n  host: localhost\n  port: 3100\n"), 0600); err != nil {
+		t.Fatalf("write sentinel config: %v", err)
+	}
+
+	// "o" overwrites the existing config; "n" skips registration.
+	feedStdin(t, "o\nn\n")
+
+	out := captureStdout(t, func() {
+		runInteractiveInit(configPath)
+	})
+
+	if strings.Contains(out, "WARNING") {
+		t.Errorf("freshly started server already runs the new config — no restart warning wanted, output:\n%s", out)
+	}
+}
+
+// TestRunInteractiveInit_NoRestartWarningOnKeep verifies the keep path
+// never warns even when the server is already running: init wrote nothing,
+// so there is no new config the daemon could be missing.
+func TestRunInteractiveInit_NoRestartWarningOnKeep(t *testing.T) {
+	h := &orchestratorHooks{}
+	withOrchestratorHooks(t, h)
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yml")
+	if err := os.WriteFile(configPath, []byte("server:\n  host: localhost\n  port: 3100\n"), 0600); err != nil {
+		t.Fatalf("write sentinel config: %v", err)
+	}
+
+	// "k" keeps the existing config; "n" skips registration.
+	feedStdin(t, "k\nn\n")
+
+	out := captureStdout(t, func() {
+		runInteractiveInit(configPath)
+	})
+
+	if strings.Contains(out, "WARNING") {
+		t.Errorf("keep path wrote no config — no restart warning wanted, output:\n%s", out)
+	}
+}
