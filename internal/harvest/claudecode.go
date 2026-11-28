@@ -228,16 +228,30 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 	}
 
 	if h.workspacePath != "" {
-		cwd := firstClaudeCodeCwd(msgs)
-		if cwd != "" && !sameFilesystemPath(cwd, h.workspacePath) {
+		// Claude Code sessions can change directory mid-session (e.g. `/cd`),
+		// so every record's cwd participates in attribution — not just the
+		// first. A transcript spanning 2+ distinct canonical working
+		// directories cannot be attributed to a single workspace and is
+		// skipped for all of them (fail closed) before any per-workspace
+		// matching is even attempted.
+		cwds := distinctCanonicalClaudeCodeCwds(msgs)
+		if len(cwds) > 1 {
 			h.logger.Warn().
 				Str("session", sessionID).
-				Str("cwd", cwd).
+				Int("distinct_cwds", len(cwds)).
+				Str("workspace_path", h.workspacePath).
+				Msg("skipping session spanning multiple distinct working directories")
+			return harvestSkipped, nil
+		}
+		if len(cwds) == 1 && !sameFilesystemPath(cwds[0], h.workspacePath) {
+			h.logger.Warn().
+				Str("session", sessionID).
+				Str("cwd", cwds[0]).
 				Str("workspace_path", h.workspacePath).
 				Msg("skipping session whose cwd does not match bound workspace")
 			return harvestSkipped, nil
 		}
-		if cwd == "" && h.failClosedWithoutCwd {
+		if len(cwds) == 0 && h.failClosedWithoutCwd {
 			h.logger.Warn().
 				Str("session", sessionID).
 				Str("workspace_path", h.workspacePath).
@@ -290,13 +304,25 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 	return harvestFallback, nil
 }
 
-func firstClaudeCodeCwd(msgs []claudeCodeMessage) string {
+// distinctCanonicalClaudeCodeCwds collects every distinct cwd carried by the
+// transcript's records, canonicalized so lexically different spellings of the
+// same directory (trailing `/.`, symlink aliases) count as one. Order of first
+// appearance is preserved for deterministic logging.
+func distinctCanonicalClaudeCodeCwds(msgs []claudeCodeMessage) []string {
+	seen := make(map[string]struct{})
+	var out []string
 	for _, msg := range msgs {
-		if msg.Cwd != "" {
-			return msg.Cwd
+		if msg.Cwd == "" {
+			continue
 		}
+		canonical := canonicalFilesystemPath(msg.Cwd)
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		out = append(out, canonical)
 	}
-	return ""
+	return out
 }
 
 func sameFilesystemPath(a, b string) bool {

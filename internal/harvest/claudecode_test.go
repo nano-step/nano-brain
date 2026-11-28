@@ -217,6 +217,79 @@ func TestParseJSONLFile(t *testing.T) {
 	})
 }
 
+func TestDistinctCanonicalClaudeCodeCwds(t *testing.T) {
+	cwdMsg := func(cwd string) claudeCodeMessage {
+		return claudeCodeMessage{Type: "user", Cwd: cwd}
+	}
+
+	t.Run("no messages", func(t *testing.T) {
+		if got := distinctCanonicalClaudeCodeCwds(nil); len(got) != 0 {
+			t.Errorf("got %v, want empty", got)
+		}
+	})
+
+	t.Run("messages without cwd", func(t *testing.T) {
+		msgs := []claudeCodeMessage{{Type: "user"}, {Type: "assistant"}}
+		if got := distinctCanonicalClaudeCodeCwds(msgs); len(got) != 0 {
+			t.Errorf("got %v, want empty", got)
+		}
+	})
+
+	t.Run("single cwd", func(t *testing.T) {
+		dir := t.TempDir()
+		got := distinctCanonicalClaudeCodeCwds([]claudeCodeMessage{cwdMsg(dir)})
+		if len(got) != 1 {
+			t.Fatalf("got %v, want 1 entry", got)
+		}
+		if want := canonicalFilesystemPath(dir); got[0] != want {
+			t.Errorf("got[0] = %q, want canonical %q", got[0], want)
+		}
+	})
+
+	t.Run("duplicate same cwd dedupes", func(t *testing.T) {
+		dir := t.TempDir()
+		msgs := []claudeCodeMessage{cwdMsg(dir), cwdMsg(dir), cwdMsg(dir)}
+		if got := distinctCanonicalClaudeCodeCwds(msgs); len(got) != 1 {
+			t.Errorf("got %v, want 1 entry", got)
+		}
+	})
+
+	t.Run("distinct cwds preserve first-appearance order", func(t *testing.T) {
+		root := t.TempDir()
+		dirA := filepath.Join(root, "aaa")
+		dirB := filepath.Join(root, "bbb")
+		for _, d := range []string{dirA, dirB} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		msgs := []claudeCodeMessage{cwdMsg(dirA), cwdMsg(dirB), cwdMsg(dirA)}
+		got := distinctCanonicalClaudeCodeCwds(msgs)
+		if len(got) != 2 {
+			t.Fatalf("got %v, want 2 entries", got)
+		}
+		if want := canonicalFilesystemPath(dirA); got[0] != want {
+			t.Errorf("got[0] = %q, want %q (first appearance)", got[0], want)
+		}
+		if want := canonicalFilesystemPath(dirB); got[1] != want {
+			t.Errorf("got[1] = %q, want %q", got[1], want)
+		}
+	})
+
+	t.Run("lexically equivalent spellings count as one", func(t *testing.T) {
+		dir := t.TempDir()
+		// Trailing `/.` spelling — concatenated manually because
+		// filepath.Join would clean it away before the test even runs.
+		msgs := []claudeCodeMessage{
+			cwdMsg(dir),
+			cwdMsg(dir + string(os.PathSeparator) + "."),
+		}
+		if got := distinctCanonicalClaudeCodeCwds(msgs); len(got) != 1 {
+			t.Errorf("got %v, want 1 entry (spellings resolve to the same canonical path)", got)
+		}
+	})
+}
+
 func TestRenderClaudeCodeMarkdown(t *testing.T) {
 	t.Run("full session with real schema", func(t *testing.T) {
 		// Build messages that match Claude Code's actual JSONL schema.
