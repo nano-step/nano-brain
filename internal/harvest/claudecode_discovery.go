@@ -59,6 +59,9 @@ func (h *ClaudeCodeDiscoveryHarvester) HarvestAll(ctx context.Context, enqueuer 
 	sort.Slice(workspaces, func(i, j int) bool { return workspaces[i].Path < workspaces[j].Path })
 
 	for _, binding := range discoverClaudeLeafBindings(baseDirs, workspaces) {
+		if ctx.Err() != nil {
+			return harvested, skipped, errCount
+		}
 		boundWorkspaces := make([]sqlc.Workspace, 0, len(binding.workspaces))
 		for _, ws := range binding.workspaces {
 			boundWorkspaces = append(boundWorkspaces, ws)
@@ -67,6 +70,9 @@ func (h *ClaudeCodeDiscoveryHarvester) HarvestAll(ctx context.Context, enqueuer 
 		ambiguousCwdLess := len(boundWorkspaces) > 1
 
 		for _, ws := range boundWorkspaces {
+			if ctx.Err() != nil {
+				return harvested, skipped, errCount
+			}
 			leaf := NewClaudeCodeHarvesterWithWorkspacePath(h.db, h.logger, binding.leafDir, ws.Hash, ws.Path, ambiguousCwdLess)
 			leaf.setSummarizer(h.summarizer)
 			harvestedN, skippedN, errN := leaf.HarvestAll(ctx, enqueuer)

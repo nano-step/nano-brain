@@ -586,3 +586,18 @@ func TestClaudeCodeHarvesterDedupHashChange(t *testing.T) {
 		t.Error("different content must produce different SHA-256 hash")
 	}
 }
+
+func TestClaudeCodeHarvestAllPreCanceledContextDoesNoWork(t *testing.T) {
+	dir := t.TempDir()
+	writeLines(t, filepath.Join(dir, "ses-canceled.jsonl"), []string{
+		realUserLine("2026-01-01T10:00:00Z", "must not be read"),
+	})
+	h := NewClaudeCodeHarvester(nil, zerolog.Nop(), dir, "workspace-hash")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	harvested, skipped, errCount := h.HarvestAll(ctx, nil)
+	if harvested != 0 || skipped != 0 || errCount != 0 {
+		t.Fatalf("HarvestAll with pre-canceled context = (%d,%d,%d), want (0,0,0)", harvested, skipped, errCount)
+	}
+}

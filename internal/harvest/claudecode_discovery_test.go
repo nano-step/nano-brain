@@ -317,3 +317,30 @@ func TestSameFilesystemPathUnicodeNormalizationOnDisk(t *testing.T) {
 		t.Errorf("sameFilesystemPath(%q, %q) = false, want true for NFC-created dir vs NFD spelling", nfcDir, nfdDir)
 	}
 }
+
+func TestSameFilesystemPathRejectsRelativeAgainstDaemonCwd(t *testing.T) {
+	daemonCwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sameFilesystemPath(".", daemonCwd) {
+		t.Fatal("relative cwd must not resolve against daemon process cwd")
+	}
+	if sameFilesystemPath(daemonCwd, ".") {
+		t.Fatal("relative workspace path must not resolve against daemon process cwd")
+	}
+	if sameFilesystemPath(".", ".") {
+		t.Fatal("two relative paths must not match each other")
+	}
+}
+
+func TestDistinctCanonicalClaudeCodeCwdsDoesNotCollapseRelativeToDaemonCwd(t *testing.T) {
+	daemonCwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := []claudeCodeMessage{{Cwd: daemonCwd}, {Cwd: "."}}
+	if got := distinctCanonicalClaudeCodeCwds(msgs); len(got) != 2 {
+		t.Fatalf("distinctCanonicalClaudeCodeCwds() len = %d, want 2 (got %v)", len(got), got)
+	}
+}

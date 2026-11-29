@@ -147,6 +147,9 @@ func (h *ClaudeCodeHarvester) HarvestAll(ctx context.Context, enqueuer ChunkEnqu
 	)
 
 	for _, e := range entries {
+		if ctx.Err() != nil {
+			break
+		}
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
 			continue
 		}
@@ -337,6 +340,9 @@ func distinctCanonicalClaudeCodeCwds(msgs []claudeCodeMessage) []string {
 func sameFilesystemPath(a, b string) bool {
 	ca := canonicalFilesystemPath(a)
 	cb := canonicalFilesystemPath(b)
+	if !filepath.IsAbs(ca) || !filepath.IsAbs(cb) {
+		return false
+	}
 	if runtime.GOOS == "windows" {
 		if strings.EqualFold(ca, cb) {
 			return true
@@ -361,8 +367,8 @@ func sameFilesystemPath(a, b string) bool {
 
 func canonicalFilesystemPath(p string) string {
 	p = filepath.Clean(p)
-	if abs, err := filepath.Abs(p); err == nil {
-		p = abs
+	if !filepath.IsAbs(p) {
+		return norm.NFC.String(p)
 	}
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
 		p = resolved

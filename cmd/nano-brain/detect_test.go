@@ -644,3 +644,85 @@ func TestApplyClaudeCodeStorageAutoDetection_GatesAndPopulates(t *testing.T) {
 		})
 	}
 }
+
+func TestDetectClaudeCodeStoragePatterns_EscapesEnvLiteralGlobMeta(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("glob metacharacters are invalid filename characters or unescapable on windows")
+	}
+
+	t.Run("storage dir question mark does not widen to sibling", func(t *testing.T) {
+		clearClaudeCodeEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		root := t.TempDir()
+		literal := filepath.Join(root, "store?v2")
+		sibling := filepath.Join(root, "storeXv2")
+		if err := os.MkdirAll(sibling, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CLAUDECODE_STORAGE_DIR", literal)
+
+		got := detectClaudeCodeStoragePatterns()
+		resolved := config.ClaudeCodeHarvesterConfig{Enabled: true, SessionDirs: got}.SessionDirsResolved()
+		for _, p := range resolved {
+			if p == sibling {
+				t.Fatalf("missing literal %q widened to sibling %q: patterns %v resolved %v", literal, sibling, got, resolved)
+			}
+		}
+		if err := os.MkdirAll(literal, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		resolved = config.ClaudeCodeHarvesterConfig{Enabled: true, SessionDirs: got}.SessionDirsResolved()
+		foundLiteral := false
+		for _, p := range resolved {
+			if p == literal {
+				foundLiteral = true
+			}
+			if p == sibling {
+				t.Fatalf("existing literal %q still widened to sibling %q: patterns %v resolved %v", literal, sibling, got, resolved)
+			}
+		}
+		if !foundLiteral {
+			t.Fatalf("SessionDirsResolved() = %v, want existing literal %q (patterns %v)", resolved, literal, got)
+		}
+	})
+
+	t.Run("claude config dir bracket resolves literal projects dir", func(t *testing.T) {
+		clearClaudeCodeEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		configDir := filepath.Join(t.TempDir(), "weird[dir")
+		projects := filepath.Join(configDir, "projects")
+		if err := os.MkdirAll(projects, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CLAUDE_CONFIG_DIR", configDir)
+
+		got := detectClaudeCodeStoragePatterns()
+		resolved := config.ClaudeCodeHarvesterConfig{Enabled: true, SessionDirs: got}.SessionDirsResolved()
+		for _, p := range resolved {
+			if p == projects {
+				return
+			}
+		}
+		t.Fatalf("SessionDirsResolved() = %v, want literal projects dir %q (patterns %v)", resolved, projects, got)
+	})
+
+	t.Run("ccs dir bracket escapes only literal root", func(t *testing.T) {
+		clearClaudeCodeEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		ccsRoot := filepath.Join(t.TempDir(), "weird[ccs")
+		projects := filepath.Join(ccsRoot, "instances", "p1", "projects")
+		if err := os.MkdirAll(projects, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CCS_DIR", ccsRoot)
+
+		got := detectClaudeCodeStoragePatterns()
+		resolved := config.ClaudeCodeHarvesterConfig{Enabled: true, SessionDirs: got}.SessionDirsResolved()
+		for _, p := range resolved {
+			if p == projects {
+				return
+			}
+		}
+		t.Fatalf("SessionDirsResolved() = %v, want CCS instance projects dir %q (patterns %v)", resolved, projects, got)
+	})
+}

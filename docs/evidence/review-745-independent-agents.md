@@ -83,3 +83,14 @@ A bounded Codex review of commits `db1014e..a8e45df` (code only) returned two fi
 2. **P2 — case-variant cwd over-skip**: canonical-string dedupe treats case-variant spellings of one physical directory as distinct cwds, over-skipping valid sessions. Adjudication: already documented residual of #758; the direction is fail-CLOSED (lossy, never leaky). Folded into **#762**.
 
 No other actionable defects were found in the fix chain.
+
+## Pre-merge independent gap review & adversarial red-team (`dcf8401`)
+
+Two additional independent read-only agents reviewed the full PR before merge:
+
+1. **Gap & correctness reviewer** — verdict: **MERGE READY** (zero blockers/majors; verified state-lifetime, persistence, concurrency, privacy hygiene, docs alignment, and dead code).
+2. **Adversarial red-team reviewer** — confirmed zero CRITICAL/HIGH fail-closed bypasses (multi-cwd and encoded-collision invariants held against scanner truncation, malformed JSON, trailing slashes, symlink aliases, NFC/NFD, and reload races), and surfaced three actionable hardening fixes implemented before merge:
+   - **Relative `cwd` daemon-cwd resolution (fixed):** `canonicalFilesystemPath` no longer resolves relative paths via `filepath.Abs`/`EvalSymlinks`, and `sameFilesystemPath` rejects non-absolute paths before both string comparison and `os.Stat`/`os.SameFile` fallback.
+   - **Env literal glob metacharacters (fixed):** `escapeGlobMeta` escapes `*`, `?`, `[`, `\` in env/platform/CCS-root literal prefixes on Unix so literal env dirs cannot widen scope or drop on `ErrBadPattern`, and `SessionDirsResolved` preserves existing literal directories containing glob characters before falling back to `filepath.Glob`.
+   - **Context cancellation in harvest loops (fixed):** `HarvestAll` in both `ClaudeCodeHarvester` and `ClaudeCodeDiscoveryHarvester` exits early on `ctx.Err() != nil` to prevent shutdown error storms.
+   - **Non-blocking / rejected items:** `bufio.Scanner` 10 MB line cap in `parseJSONLFile` is pre-existing on master and fails closed (skipping oversized lines would risk hiding a `cwd` and breaking fail-closed safety); duplicate-hash workspace bindings setting `ambiguousCwdLess=true` is intentional safe fail-closed behavior; file-level symlinks inside a leaf remain part of the documented local-attacker threat model.

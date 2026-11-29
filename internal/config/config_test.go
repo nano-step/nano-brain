@@ -1357,3 +1357,14 @@ func TestClaudeCodeHarvesterConfig_SessionDirsResolved(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeCodeHarvesterConfig_SessionDirsResolvedExistingLiteralGlobMeta(t *testing.T) {
+	literal := filepath.Join(t.TempDir(), "literal[dir")
+	if err := os.MkdirAll(literal, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got := (ClaudeCodeHarvesterConfig{SessionDirs: []string{literal}}).SessionDirsResolved()
+	if len(got) != 1 || got[0] != literal {
+		t.Fatalf("SessionDirsResolved() = %v, want existing literal directory %q", got, literal)
+	}
+}
