@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -60,6 +61,14 @@ type Server struct {
 	flowMaterializer  handlers.FlowMaterializer
 	configMu          sync.RWMutex
 	fullCfg        *config.Config
+	// startupCfg is an immutable snapshot of the file-backed config the
+	// process started with, captured once in New and never written again.
+	// Restart-required reload diffs run against it instead of fullCfg:
+	// applyReloadedConfig replaces fullCfg wholesale, so without a pinned
+	// baseline a mixed reload (reloadable + restart-required in one edit)
+	// would make subsequent reloads diff against the already-absorbed file
+	// state and launder the still-pending restart warning away (#760).
+	startupCfg     *config.Config
 	configPath     string
 	logger         zerolog.Logger
 	cfg            config.ServerConfig
@@ -140,6 +149,16 @@ func New(fullCfg *config.Config, configPath string, pool PoolChecker, db *sql.DB
 		linkExt = concExt
 	}
 
+	// The startup snapshot must not alias the caller's struct: the copy
+	// keeps the startup scalar values even if the caller later mutates the
+	// original, and the two slice fields the restart diff reads are cloned
+	// so an in-place slice edit cannot rewrite history either. Everything
+	// else in Config is treated as immutable after Load across the
+	// codebase, so the remaining shared references are safe by convention.
+	startup := *fullCfg
+	startup.Server.AllowedHosts = slices.Clone(startup.Server.AllowedHosts)
+	startup.Harvester.ClaudeCode.SessionDirs = slices.Clone(startup.Harvester.ClaudeCode.SessionDirs)
+
 	s := &Server{
 		echo:           e,
 		pool:           pool,
@@ -152,6 +171,7 @@ func New(fullCfg *config.Config, configPath string, pool PoolChecker, db *sql.DB
 		mcpServer:      mcpServer,
 		recorder:       rec,
 		fullCfg:        fullCfg,
+		startupCfg:     &startup,
 		configPath:     configPath,
 		logger:         logger,
 		cfg:            fullCfg.Server,
@@ -281,6 +301,15 @@ func (s *Server) EventBus() *eventbus.Bus {
 // external components (e.g. summarize.Persister). Both may be nil.
 func (s *Server) LinkDeps() (*links.Resolver, *links.Extractor) {
 	return s.concreteLinkRes, s.concreteLinkExt
+}
+
+// SetHarvesterConfig records the effective startup harvester configuration.
+// It is separate from the file-backed full config so runtime auto-detection
+// does not make an unchanged YAML reload look like a restart-required edit.
+func (s *Server) SetHarvesterConfig(cfg config.HarvesterConfig) {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	s.harvesterCfg = cfg
 }
 
 func (s *Server) getHealthCfg() (config.HarvesterConfig, config.IntervalsConfig) {

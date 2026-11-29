@@ -11,15 +11,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/google/uuid"
 	"github.com/nano-brain/nano-brain/internal/chunk"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/rs/zerolog"
 	"github.com/sqlc-dev/pqtype"
+	"golang.org/x/text/unicode/norm"
 )
 
 // harvestResult indicates the outcome of a single claudecode session harvest.
@@ -33,11 +37,13 @@ const (
 
 // ClaudeCodeHarvester ingests Claude Code JSONL session files into the document store.
 type ClaudeCodeHarvester struct {
-	db            *sql.DB
-	logger        zerolog.Logger
-	sessionDir    string
-	workspace     string
-	summarizer    SessionSummarizer
+	db                   *sql.DB
+	logger               zerolog.Logger
+	sessionDir           string
+	workspace            string
+	workspacePath        string
+	failClosedWithoutCwd bool
+	summarizer           SessionSummarizer
 }
 
 // WorkspaceHash returns the workspace hash this harvester was created for.
@@ -60,6 +66,67 @@ func NewClaudeCodeHarvester(db *sql.DB, logger zerolog.Logger, sessionDir, works
 	}
 }
 
+// NewClaudeCodeHarvesterWithWorkspacePath creates a harvester bound to a
+// registered workspace root. The path is used as a fail-closed guard for
+// modern transcripts that carry cwd, mitigating non-injective encoded leaf
+// collisions when multiple projects roots are scanned. failClosedWithoutCwd
+// is set when multiple registered workspaces encode to the same leaf; in that
+// case a cwd-less transcript is ambiguous and is skipped rather than exposed
+// to every colliding workspace.
+func NewClaudeCodeHarvesterWithWorkspacePath(db *sql.DB, logger zerolog.Logger, sessionDir, workspace, workspacePath string, failClosedWithoutCwd bool) *ClaudeCodeHarvester {
+	h := NewClaudeCodeHarvester(db, logger, sessionDir, workspace)
+	h.workspacePath = workspacePath
+	h.failClosedWithoutCwd = failClosedWithoutCwd
+	return h
+}
+
+// EncodeClaudeProjectsDir converts a workspace path into Claude Code's
+// projects leaf name. Claude Code replaces every non-alphanumeric UTF-16
+// code unit with a dash; this encoding is not injective (path separators,
+// punctuation, and literal dashes collapse), so callers binding a workspace
+// must validate transcript cwd when it is available.
+//
+// Claude Code NFC-normalizes the resolved cwd before slugifying, so the
+// input is NFC-normalized here first — before UTF-16 encoding and before
+// the long-path hash input is fixed. macOS Finder-created accented or
+// Japanese paths are often NFD; without normalization, canonically
+// equivalent spellings ("/x/é" vs "/x/e\u0301") would encode to different
+// leaf names and such workspaces would silently never harvest.
+func EncodeClaudeProjectsDir(workspacePath string) string {
+	workspacePath = norm.NFC.String(workspacePath)
+	units := utf16.Encode([]rune(workspacePath))
+	var b strings.Builder
+	b.Grow(len(units) + 12)
+	for _, u := range units {
+		if u == '-' || (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') {
+			b.WriteByte(byte(u))
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	encoded := b.String()
+	if len(units) <= 200 {
+		return encoded
+	}
+	return encoded[:200] + "-" + claudePathHashBase36(units)
+}
+
+// claudePathHashBase36 mirrors Claude Code's Java-style string hash over
+// UTF-16 code units, rendered unsigned-base36 after Math.abs.
+func claudePathHashBase36(units []uint16) string {
+	var h int32
+	for _, u := range units {
+		h = (h << 5) - h + int32(u)
+	}
+	var magnitude uint64
+	if h < 0 {
+		magnitude = uint64(-int64(h))
+	} else {
+		magnitude = uint64(h)
+	}
+	return strconv.FormatUint(magnitude, 36)
+}
+
 // HarvestAll scans the session directory and ingests all JSONL sessions.
 // Returns counts of harvested, skipped, and errored sessions.
 func (h *ClaudeCodeHarvester) HarvestAll(ctx context.Context, enqueuer ChunkEnqueuer) (harvested, skipped, errCount int) {
@@ -80,6 +147,9 @@ func (h *ClaudeCodeHarvester) HarvestAll(ctx context.Context, enqueuer ChunkEnqu
 	)
 
 	for _, e := range entries {
+		if ctx.Err() != nil {
+			break
+		}
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
 			continue
 		}
@@ -169,6 +239,39 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 		return harvestSkipped, nil
 	}
 
+	if h.workspacePath != "" {
+		// Claude Code sessions can change directory mid-session (e.g. `/cd`),
+		// so every record's cwd participates in attribution — not just the
+		// first. A transcript spanning 2+ distinct canonical working
+		// directories cannot be attributed to a single workspace and is
+		// skipped for all of them (fail closed) before any per-workspace
+		// matching is even attempted.
+		cwds := distinctCanonicalClaudeCodeCwds(msgs)
+		if len(cwds) > 1 {
+			h.logger.Warn().
+				Str("session", sessionID).
+				Int("distinct_cwds", len(cwds)).
+				Str("workspace_path", h.workspacePath).
+				Msg("skipping session spanning multiple distinct working directories")
+			return harvestSkipped, nil
+		}
+		if len(cwds) == 1 && !sameFilesystemPath(cwds[0], h.workspacePath) {
+			h.logger.Warn().
+				Str("session", sessionID).
+				Str("cwd", cwds[0]).
+				Str("workspace_path", h.workspacePath).
+				Msg("skipping session whose cwd does not match bound workspace")
+			return harvestSkipped, nil
+		}
+		if len(cwds) == 0 && h.failClosedWithoutCwd {
+			h.logger.Warn().
+				Str("session", sessionID).
+				Str("workspace_path", h.workspacePath).
+				Msg("skipping cwd-less session in ambiguous encoded workspace leaf")
+			return harvestSkipped, nil
+		}
+	}
+
 	md := renderClaudeCodeMarkdown(sessionID, msgs)
 
 	sum := sha256.Sum256([]byte(md))
@@ -211,6 +314,72 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 		return harvestSkipped, fmt.Errorf("raw fallback failed: %w", fbErr)
 	}
 	return harvestFallback, nil
+}
+
+// distinctCanonicalClaudeCodeCwds collects every distinct cwd carried by the
+// transcript's records, canonicalized so lexically different spellings of the
+// same directory (trailing `/.`, symlink aliases) count as one. Order of first
+// appearance is preserved for deterministic logging.
+func distinctCanonicalClaudeCodeCwds(msgs []claudeCodeMessage) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, msg := range msgs {
+		if msg.Cwd == "" {
+			continue
+		}
+		canonical := canonicalFilesystemPath(msg.Cwd)
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		out = append(out, canonical)
+	}
+	return out
+}
+
+func sameFilesystemPath(a, b string) bool {
+	ca := canonicalFilesystemPath(a)
+	cb := canonicalFilesystemPath(b)
+	if !filepath.IsAbs(ca) || !filepath.IsAbs(cb) {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		if strings.EqualFold(ca, cb) {
+			return true
+		}
+	} else if ca == cb {
+		return true
+	}
+	// The canonical spellings of one physical directory can still differ in
+	// case on case-insensitive filesystems (default macOS APFS) because
+	// EvalSymlinks does not canonicalize case. When both paths exist,
+	// filesystem identity is the ground truth: os.SameFile is never true for
+	// two distinct directories, so this cannot weaken fail-closed attribution.
+	// When either path does not exist (workspace dirs are often absent), the
+	// string comparison above is all there is and the paths are not equal.
+	infoA, errA := os.Stat(ca)
+	infoB, errB := os.Stat(cb)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return os.SameFile(infoA, infoB)
+}
+
+func canonicalFilesystemPath(p string) string {
+	p = filepath.Clean(p)
+	if !filepath.IsAbs(p) {
+		return norm.NFC.String(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	// NFC-normalize the final result — deliberately AFTER EvalSymlinks, whose
+	// output may carry the filesystem's own (often NFD on macOS) spelling.
+	// Canonically equivalent Unicode spellings of the same path must compare
+	// equal; this also makes sameFilesystemPath, distinctCanonicalClaudeCodeCwds
+	// and the discovery grouping keys Unicode-aware, since all of them compare
+	// canonical forms.
+	return norm.NFC.String(filepath.Clean(p))
 }
 
 func (h *ClaudeCodeHarvester) writeRawFallback(
@@ -479,4 +648,3 @@ func renderClaudeCodeMarkdown(sessionID string, msgs []claudeCodeMessage) string
 
 	return sanitizeText(b.String())
 }
-

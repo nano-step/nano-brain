@@ -1357,3 +1357,46 @@ func TestClaudeCodeHarvesterConfig_SessionDirsResolved(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeCodeHarvesterConfig_SessionDirsResolvedExistingLiteralGlobMeta(t *testing.T) {
+	literal := filepath.Join(t.TempDir(), "literal[dir")
+	if err := os.MkdirAll(literal, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got := (ClaudeCodeHarvesterConfig{SessionDirs: []string{literal}}).SessionDirsResolved()
+	if len(got) != 1 || got[0] != literal {
+		t.Fatalf("SessionDirsResolved() = %v, want existing literal directory %q", got, literal)
+	}
+}
+
+func TestClaudeCodeHarvesterConfig_SessionDirsResolvedGlobMatchWinsOverExistingLiteral(t *testing.T) {
+	root := t.TempDir()
+	profile1 := filepath.Join(root, "profile1")
+	profile2 := filepath.Join(root, "profile2")
+	literalGlobSpelling := filepath.Join(root, "profile[12]")
+	for _, dir := range []string{profile1, profile2, literalGlobSpelling} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got := (ClaudeCodeHarvesterConfig{SessionDirs: []string{literalGlobSpelling}}).SessionDirsResolved()
+	want := []string{profile1, profile2}
+	if len(got) != len(want) {
+		t.Fatalf("SessionDirsResolved() = %v, want glob matches %v without literal shadowing", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("SessionDirsResolved() = %v, want glob matches %v without literal shadowing", got, want)
+		}
+	}
+
+	unclosedLiteral := filepath.Join(root, "literal[dir")
+	if err := os.MkdirAll(unclosedLiteral, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got = (ClaudeCodeHarvesterConfig{SessionDirs: []string{unclosedLiteral}}).SessionDirsResolved()
+	if len(got) != 1 || got[0] != unclosedLiteral {
+		t.Fatalf("SessionDirsResolved() = %v, want fallback literal directory %q", got, unclosedLiteral)
+	}
+}

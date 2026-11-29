@@ -95,9 +95,14 @@ func buildRenderedConfig(scanner *bufio.Scanner) (yaml string, notes string, ok 
 	var notesBuf bytes.Buffer
 	embBlock := stepEmbeddingFn(scanner, &notesBuf, defaultProbeEmbURL, defaultProbeModel)
 
+	claudeDetected := len(detectClaudeCodeStoragePatterns()) > 0
+	if claudeDetected {
+		notesBuf.WriteString("  Claude Code session harvesting enabled (auto-detected Claude/CCS storage).\n")
+	}
 	yaml = config.RenderConfig(config.RenderOpts{
-		DatabaseURL:    dbURL,
-		EmbeddingBlock: embBlock,
+		DatabaseURL:       dbURL,
+		EmbeddingBlock:    embBlock,
+		ClaudeCodeEnabled: claudeDetected,
 	})
 	return yaml, notesBuf.String(), true
 }
@@ -156,6 +161,15 @@ func runInteractiveInit(configPath string) {
 		fmt.Println()
 	}
 
+	// configWritten tracks whether this init run wrote the config file
+	// (first-time write or overwrite). The keep path never sets it, so the
+	// restart warning below fires only when init itself put new config on
+	// disk — the trap #761 describes. The warning is NOT narrowed to the
+	// overwrite case: a first-time write with an already-healthy server
+	// means the running daemon is just as certainly bound to some other
+	// startup config, and restart-required fields cannot apply live either
+	// way, so both write paths warn.
+	configWritten := false
 	if !keep {
 		yaml, notes, ok := buildRenderedConfig(scanner)
 		if !ok {
@@ -167,6 +181,7 @@ func runInteractiveInit(configPath string) {
 		}
 
 		writeConfigFile(configPath, yaml)
+		configWritten = true
 
 		fmt.Printf("\nConfig written to %s\n\n", configPath)
 	}
@@ -209,6 +224,19 @@ func runInteractiveInit(configPath string) {
 		fmt.Println("  MCP clients you selected above are now configured for this workspace.")
 	} else {
 		fmt.Println("  No workspace registered — MCP client config was skipped.")
+	}
+	// #761: a fresh config on disk means nothing to a daemon that was
+	// already healthy before init ran — it stays bound to its startup
+	// config, and harvester/server settings are restart-required. Without
+	// this warning the only restart the summary mentions is the AI
+	// client's, so the user believes the new harvesting config is active
+	// when it is not. serveStarted needs no warning: init launched that
+	// daemon itself, after the write, so it already runs the new config.
+	if configWritten && outcome == serveAlreadyRunning {
+		fmt.Println()
+		fmt.Println("  WARNING: the nano-brain server is already running with the previous configuration.")
+		fmt.Println("  Restart it for the new config to take effect (harvester settings are restart-required).")
+		fmt.Println()
 	}
 	fmt.Println("  Next: restart your AI client to pick up the new MCP configuration.")
 	fmt.Println("──────────────────────────────────")
