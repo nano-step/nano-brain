@@ -139,4 +139,24 @@ For every cwd-bearing ingested document, the transcript's single canonical cwd w
 
 ## Artifact locations
 
-Scratch artifacts are under `/tmp/nb-e2e-real/`, including the unredacted server log, scan data, validation outputs, and this redacted evidence file. The test server and database were intentionally not stopped or dropped.
+Scratch artifacts are under `/tmp/nb-e2e-real/`, including the unredacted server log, scan data, validation outputs, and this redacted evidence file. The test server was later stopped before reusing port `3199` for the complementary non-shared multi-profile E2E below.
+
+---
+
+# Complementary E2E — non-shared multi-profile CCS stores
+
+Date: 2026-11-29  
+Scope: real server on port `3199`, isolated HOME `/tmp/nb-e2e-nonshared/home`, isolated PostgreSQL database `nb_e2e_nonshared`, physically separate (non-symlinked) CCS profile directories (`profile_a`, `profile_b`, and post-startup `profile_c`) plus real workspaces `ws1`/`ws2` under `/tmp/nb-e2e-nonshared/workspaces/`.
+
+## Verified scenarios
+
+1. **Separate physical stores (distinct inodes):** `profile_a/projects` (inode `628170889`) and `profile_b/projects` (inode `628170891`) both resolved in `GET /api/status` under zero-config auto-detection (`session_dir: ""`, `session_dirs: []`).
+2. **Union merge + cross-profile same-session-ID + single-cwd mismatch + multi-cwd (Cycle 1):**
+   - `POST /api/harvest` returned `{"harvested":5,"skipped":3,"errors":0}` in `60.8 ms`.
+   - Harvested: `ses-a1`, `ses-a2`, `ses-b1`, `ses-b2` into `ws1`; `ses-a-ws2` into `ws2`.
+   - Skipped: `ses-mismatch` (`len(cwds)==1 && cwd != workspace`, exercising the branch absent from the real-data run above), `ses-multicwd` (fail-closed across workspaces), and divergent duplicate `ses-a1` in `profile_b` (deterministic lexical first-copy-wins preserved `profile_a`'s content).
+   - BM25 validation: 15/15 checks passed (zero cross-workspace hits, zero hits for mismatch/multi-cwd/override tokens).
+3. **Dynamic post-startup non-shared profile (Cycle 2):**
+   - Created `profile_c/projects/<encoded-ws1>/ses-c1.jsonl` while the server stayed running.
+   - `POST /api/harvest` returned `{"harvested":1,"skipped":8,"errors":0}` in `28.9 ms`; `GET /api/status` resolved all three profiles; BM25 found `ses-c1` only in `ws1`.
+4. **Logs & cleanup:** 0 error/fatal/panic entries; expected warn messages logged for both `ses-mismatch` and `ses-multicwd`; test server cleanly stopped and port `3199` released; pre-existing daemon on port `3101` untouched.

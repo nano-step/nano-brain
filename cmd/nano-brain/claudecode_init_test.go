@@ -363,3 +363,122 @@ func TestClaudeDiscovery_SymlinkAliasedWorkspaceDiscoversCanonicalLeaf(t *testin
 	}
 	requireSessionDocument(t, q, wsHash, "ses-symlink-alias", "ccs-symlink-alias-token")
 }
+
+func TestClaudeDiscovery_NonSharedMultiProfileUnionMerge(t *testing.T) {
+	pgDB := setupClaudeInitTestPG(t)
+	q := sqlc.New(pgDB)
+	ctx := context.Background()
+
+	instancesRoot := t.TempDir()
+	projectsPattern := filepath.Join(instancesRoot, "instances", "*", "projects")
+	alphaProjects := filepath.Join(instancesRoot, "instances", "alpha", "projects")
+	betaProjects := filepath.Join(instancesRoot, "instances", "beta", "projects")
+	workspaceA := "/fake/workspace/nonshared-a"
+	workspaceB := "/fake/workspace/nonshared-b"
+	hashA := registerClaudeFixtureWorkspace(t, q, workspaceA)
+	hashB := registerClaudeFixtureWorkspace(t, q, workspaceB)
+
+	writeClaudeFixtureSession(t, filepath.Join(alphaProjects, encodeClaudeProjectsDir(workspaceA)), "ses-alpha-a", workspaceA, "ccs-nonshared-alpha-a-token")
+	writeClaudeFixtureSession(t, filepath.Join(alphaProjects, encodeClaudeProjectsDir(workspaceB)), "ses-alpha-b", workspaceB, "ccs-nonshared-alpha-b-token")
+	writeClaudeFixtureSession(t, filepath.Join(betaProjects, encodeClaudeProjectsDir(workspaceA)), "ses-beta-a", workspaceA, "ccs-nonshared-beta-a-token")
+
+	h := initDynamicClaudeHarvester(t, config.ClaudeCodeHarvesterConfig{
+		Enabled:     true,
+		SessionDirs: []string{projectsPattern},
+	}, pgDB)
+	harvested, skipped, errCount := h.HarvestAll(ctx, nil)
+	if harvested != 3 || skipped != 0 || errCount != 0 {
+		t.Fatalf("first harvest = (%d harvested,%d skipped,%d errors), want (3,0,0)", harvested, skipped, errCount)
+	}
+
+	requireSessionDocument(t, q, hashA, "ses-alpha-a", "ccs-nonshared-alpha-a-token")
+	requireSessionDocument(t, q, hashA, "ses-beta-a", "ccs-nonshared-beta-a-token")
+	if _, err := q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
+		SourcePath:    "summary://claude/ses-alpha-b",
+		WorkspaceHash: hashA,
+	}); err == nil {
+		t.Fatal("workspace A must not contain workspace B session ses-alpha-b")
+	}
+	requireSessionDocument(t, q, hashB, "ses-alpha-b", "ccs-nonshared-alpha-b-token")
+	for _, sessionID := range []string{"ses-alpha-a", "ses-beta-a"} {
+		if _, err := q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
+			SourcePath:    "summary://claude/" + sessionID,
+			WorkspaceHash: hashB,
+		}); err == nil {
+			t.Fatalf("workspace B must not contain workspace A session %s", sessionID)
+		}
+	}
+	for _, query := range []string{"ccs nonshared alpha a token", "ccs nonshared beta a token"} {
+		rows, err := q.BM25Search(ctx, sqlc.BM25SearchParams{
+			Query:         query,
+			WorkspaceHash: hashA,
+			MaxResults:    10,
+		})
+		if err != nil {
+			t.Fatalf("BM25 query %q: %v", query, err)
+		}
+		if len(rows) == 0 {
+			t.Fatalf("BM25 query %q returned no rows in workspace A", query)
+		}
+	}
+
+	gammaProjects := filepath.Join(instancesRoot, "instances", "gamma", "projects")
+	writeClaudeFixtureSession(t, filepath.Join(gammaProjects, encodeClaudeProjectsDir(workspaceA)), "ses-gamma-a", workspaceA, "ccs-nonshared-gamma-a-token")
+	harvested, skipped, errCount = h.HarvestAll(ctx, nil)
+	if harvested != 1 || skipped != 3 || errCount != 0 {
+		t.Fatalf("second harvest = (%d harvested,%d skipped,%d errors), want (1,3,0)", harvested, skipped, errCount)
+	}
+	requireSessionDocument(t, q, hashA, "ses-gamma-a", "ccs-nonshared-gamma-a-token")
+}
+
+func TestClaudeDiscovery_NonSharedProfilesSameSessionIDFirstWins(t *testing.T) {
+	pgDB := setupClaudeInitTestPG(t)
+	q := sqlc.New(pgDB)
+	ctx := context.Background()
+
+	instancesRoot := t.TempDir()
+	projectsPattern := filepath.Join(instancesRoot, "instances", "*", "projects")
+	alphaProjects := filepath.Join(instancesRoot, "instances", "alpha", "projects")
+	betaProjects := filepath.Join(instancesRoot, "instances", "beta", "projects")
+	workspacePath := "/fake/workspace/nonshared-same-id"
+	wsHash := registerClaudeFixtureWorkspace(t, q, workspacePath)
+	sessionID := "ses-same-id-across-profiles"
+	leafName := encodeClaudeProjectsDir(workspacePath)
+	writeClaudeFixtureSession(t, filepath.Join(alphaProjects, leafName), sessionID, workspacePath, "ccs-first-profile-alpha-token")
+	writeClaudeFixtureSession(t, filepath.Join(betaProjects, leafName), sessionID, workspacePath, "ccs-second-profile-beta-token")
+
+	h := initDynamicClaudeHarvester(t, config.ClaudeCodeHarvesterConfig{
+		Enabled:     true,
+		SessionDirs: []string{projectsPattern},
+	}, pgDB)
+	harvested, skipped, errCount := h.HarvestAll(ctx, nil)
+	if harvested != 1 || skipped != 1 || errCount != 0 {
+		t.Fatalf("first harvest = (%d harvested,%d skipped,%d errors), want (1,1,0)", harvested, skipped, errCount)
+	}
+	requireSessionDocument(t, q, wsHash, sessionID, "ccs-first-profile-alpha-token")
+	doc, err := q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
+		SourcePath:    "summary://claude/" + sessionID,
+		WorkspaceHash: wsHash,
+	})
+	if err != nil {
+		t.Fatalf("expected first-copy-wins document: %v", err)
+	}
+	if strings.Contains(doc.Content, "ccs-second-profile-beta-token") {
+		t.Fatal("first-copy-wins document must not contain the later beta profile token")
+	}
+
+	harvested, skipped, errCount = h.HarvestAll(ctx, nil)
+	if harvested != 0 || skipped != 2 || errCount != 0 {
+		t.Fatalf("second harvest = (%d harvested,%d skipped,%d errors), want (0,2,0)", harvested, skipped, errCount)
+	}
+	doc, err = q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
+		SourcePath:    "summary://claude/" + sessionID,
+		WorkspaceHash: wsHash,
+	})
+	if err != nil {
+		t.Fatalf("expected persisted first-copy-wins document after second harvest: %v", err)
+	}
+	if !strings.Contains(doc.Content, "ccs-first-profile-alpha-token") || strings.Contains(doc.Content, "ccs-second-profile-beta-token") {
+		t.Fatal("second harvest must preserve the alpha profile first-copy content")
+	}
+}
