@@ -179,17 +179,16 @@ func (c ClaudeCodeHarvesterConfig) SessionDirsResolved() []string {
 			entry = expanded
 		}
 		if strings.ContainsAny(entry, "*?[") {
-			if info, err := os.Stat(entry); err == nil && info.IsDir() {
-				add(entry)
-				continue
-			}
 			matches, err := filepath.Glob(entry)
-			if err != nil {
+			if err == nil && len(matches) > 0 {
+				sort.Strings(matches)
+				for _, m := range matches {
+					add(m)
+				}
 				continue
 			}
-			sort.Strings(matches)
-			for _, m := range matches {
-				add(m)
+			if info, statErr := os.Stat(entry); statErr == nil && info.IsDir() {
+				add(entry)
 			}
 			continue
 		}

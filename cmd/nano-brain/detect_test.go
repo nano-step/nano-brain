@@ -725,4 +725,24 @@ func TestDetectClaudeCodeStoragePatterns_EscapesEnvLiteralGlobMeta(t *testing.T)
 		}
 		t.Fatalf("SessionDirsResolved() = %v, want CCS instance projects dir %q (patterns %v)", resolved, projects, got)
 	})
+
+	t.Run("ccs dir backslash escapes literal root in glob prefix", func(t *testing.T) {
+		clearClaudeCodeEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		ccsRoot := filepath.Join(t.TempDir(), `ccs\root`)
+		projects := filepath.Join(ccsRoot, "instances", "p1", "projects")
+		if err := os.MkdirAll(projects, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CCS_DIR", ccsRoot)
+
+		got := detectClaudeCodeStoragePatterns()
+		resolved := config.ClaudeCodeHarvesterConfig{Enabled: true, SessionDirs: got}.SessionDirsResolved()
+		for _, p := range resolved {
+			if p == projects {
+				return
+			}
+		}
+		t.Fatalf("SessionDirsResolved() = %v, want CCS instance projects dir %q (patterns %v)", resolved, projects, got)
+	})
 }

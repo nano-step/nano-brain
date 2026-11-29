@@ -27,9 +27,16 @@ func detectOpenCodeStorageDir() string {
 // escapeGlobMeta escapes glob metacharacters in a literal path prefix so an
 // env-derived literal containing ?, *, [, or \ cannot widen scope by being
 // reinterpreted as a pattern. Windows paths are returned unchanged because
-// filepath.Match does not support escaping there.
-func escapeGlobMeta(p string) string {
-	if runtime.GOOS == "windows" || !strings.ContainsAny(p, "*?[") {
+// filepath.Match does not support escaping there. inGlob must be true when
+// the escaped prefix will be joined to an intentional glob suffix.
+func escapeGlobMeta(p string, inGlob bool) string {
+	if runtime.GOOS == "windows" {
+		return p
+	}
+	if !inGlob && !strings.ContainsAny(p, "*?[") {
+		return p
+	}
+	if inGlob && !strings.ContainsAny(p, `*?[\`) {
 		return p
 	}
 	replacer := strings.NewReplacer(
@@ -71,12 +78,12 @@ func detectClaudeCodeStoragePatterns() []string {
 	// values expand against the user home.
 	if v := os.Getenv("CLAUDECODE_STORAGE_DIR"); v != "" {
 		if root, ok := normalizeCCSRoot(v); ok {
-			add(escapeGlobMeta(root))
+			add(escapeGlobMeta(root, false))
 		}
 	}
 	if v := os.Getenv("CLAUDE_CONFIG_DIR"); v != "" {
 		if root, ok := normalizeCCSRoot(v); ok {
-			add(escapeGlobMeta(filepath.Join(root, "projects")))
+			add(escapeGlobMeta(filepath.Join(root, "projects"), false))
 		}
 	}
 	for _, p := range platformClaudeCodePaths() {
@@ -84,11 +91,11 @@ func detectClaudeCodeStoragePatterns() []string {
 		// Claude config parent already exists; dynamic discovery can pick up the
 		// projects dir when Claude creates it later.
 		if info, err := os.Stat(p); err == nil && info.IsDir() {
-			add(escapeGlobMeta(p))
+			add(escapeGlobMeta(p, false))
 			continue
 		}
 		if info, err := os.Stat(filepath.Dir(p)); err == nil && info.IsDir() {
-			add(escapeGlobMeta(p))
+			add(escapeGlobMeta(p, false))
 		}
 	}
 	for _, candidate := range ccsRootCandidates() {
@@ -97,7 +104,7 @@ func detectClaudeCodeStoragePatterns() []string {
 				continue
 			}
 		}
-		add(filepath.Join(escapeGlobMeta(candidate.root), "instances", "*", "projects"))
+		add(filepath.Join(escapeGlobMeta(candidate.root, true), "instances", "*", "projects"))
 	}
 	return patterns
 }

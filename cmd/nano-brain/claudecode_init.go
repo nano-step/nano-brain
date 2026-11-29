@@ -59,10 +59,10 @@ func withFutureClaudeCodeStoragePatterns(detected []string) []string {
 		add(pattern)
 	}
 	for _, pattern := range platformClaudeCodePaths() {
-		add(escapeGlobMeta(pattern))
+		add(escapeGlobMeta(pattern, false))
 	}
 	if home := userHomeDir(); home != "" {
-		add(filepath.Join(escapeGlobMeta(home), ".ccs", "instances", "*", "projects"))
+		add(filepath.Join(escapeGlobMeta(home, true), ".ccs", "instances", "*", "projects"))
 	}
 	return out
 }
