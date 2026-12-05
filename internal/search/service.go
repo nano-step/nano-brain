@@ -724,7 +724,8 @@ func (s *SearchService) DebugSearch(ctx context.Context, query string, workspace
 		sessionCtx, cancel := context.WithTimeout(gctx, 2*time.Second)
 		defer cancel()
 		sessionQuery := query + " debug session error"
-		results, err := s.hybridSearchInner(sessionCtx, sessionQuery, workspace, maxResults, nil, timeRange, chunkType)
+		sessionTags := []string{"session", "summary"}
+		results, err := s.hybridSearchInner(sessionCtx, sessionQuery, workspace, maxResults, sessionTags, timeRange, chunkType)
 		if err != nil {
 			s.logger.Warn().Err(err).Msg("debug: session search leg failed")
 			return nil

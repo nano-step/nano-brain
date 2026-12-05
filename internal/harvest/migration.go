@@ -56,9 +56,10 @@ func BackfillSessionTicketTags(ctx context.Context, db *sql.DB, extractor *Ticke
 	offset := 0
 	for {
 		rows, err := db.QueryContext(ctx,
-			`SELECT id, content, tags FROM documents
-			 WHERE collection = 'sessions'
-			 ORDER BY id
+			`SELECT d.id, cb.content, d.tags FROM documents d
+			 JOIN content_blobs cb ON cb.id = d.blob_id
+			 WHERE d.collection = 'sessions'
+			 ORDER BY d.id
 			 LIMIT $1 OFFSET $2`,
 			backfillBatchSize, offset,
 		)

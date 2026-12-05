@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/lib/pq"
 	"github.com/nano-brain/nano-brain/internal/harvest"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/nano-brain/nano-brain/migrations"
@@ -869,5 +871,35 @@ func TestOpenCodeSQLite_UnregisteredWorktree_Skipped(t *testing.T) {
 	})
 	if lookupErr == nil {
 		t.Error("document persisted under unregistered workspace_hash — leak still open")
+	}
+}
+
+func TestOpenCodeSQLite_RawFallback_TagsTickets(t *testing.T) {
+	pgDB := setupTestPG(t)
+	sqdb := setupTestSQLiteDB(t)
+
+	oldMs := time.Now().Add(-15 * time.Minute).UnixMilli()
+
+	insertTestProject(t, sqdb, "proj1", "/home/user/test-app")
+	seedRegisteredWorkspace(t, pgDB, "/home/user/test-app")
+	insertTestSession(t, sqdb, "sess-tk1", "proj1", "Ticket Session", oldMs)
+	insertTestMessage(t, sqdb, "msg1", "sess-tk1", "user", oldMs)
+	insertTestPart(t, sqdb, "p1", "msg1", "text", "please fix DEV-1234")
+
+	h := harvest.NewOpenCodeSQLiteHarvesterFromDB(sqdb, pgDB)
+	if _, _, errCount := h.HarvestAll(context.Background(), nil); errCount != 0 {
+		t.Fatalf("errCount = %d, want 0", errCount)
+	}
+
+	var tags []string
+	err := pgDB.QueryRowContext(context.Background(),
+		`SELECT tags FROM documents WHERE source_path = $1`,
+		"summary://opencode/sess-tk1",
+	).Scan(pq.Array(&tags))
+	if err != nil {
+		t.Fatal("query tags: " + err.Error())
+	}
+	if !slices.Contains(tags, "ticket:DEV-1234") {
+		t.Errorf("tags = %v, want to contain ticket:DEV-1234", tags)
 	}
 }

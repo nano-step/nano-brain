@@ -143,6 +143,22 @@ func (e *TicketExtractor) AsTags(tickets []string) []string {
 	return tags
 }
 
+var sessionTicketExtractor = mustDefaultTicketExtractor()
+
+func mustDefaultTicketExtractor() *TicketExtractor {
+	e, err := NewTicketExtractor(nil)
+	if err != nil {
+		panic(err)
+	}
+	return e
+}
+
+// sessionTicketTags returns the "ticket:<ID>" tags for a harvested session,
+// using the default patterns. branch may be empty.
+func sessionTicketTags(content, branch string) []string {
+	return sessionTicketExtractor.AsTags(sessionTicketExtractor.Extract(content, branch, nil))
+}
+
 // stripMarkdownHeadings removes lines that start with one or more '#' followed
 // by a space (ATX-style headings) from the text. This prevents the #\d+
 // pattern from matching heading anchors like "# Introduction".

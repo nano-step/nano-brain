@@ -292,17 +292,28 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 
 	title := "Claude Code Session " + sessionID
 
+	var branch string
+	for _, m := range msgs {
+		if m.GitBranch != "" {
+			branch = m.GitBranch
+			break
+		}
+	}
+	ticketTags := sessionTicketTags(md, branch)
+
 	if h.summarizer != nil {
 		smeta := sanitizeSummaryMeta(SummaryMeta{
 			Source:        "claude",
 			SessionID:     sessionID,
 			Title:         title,
 			CreatedAt:     createdAt,
+			Branch:        branch,
+			Tags:          ticketTags,
 			WorkspaceHash: h.workspace,
 		})
 		if sumErr := h.summarizer.SummarizeAndPersist(ctx, md, smeta); sumErr != nil {
 			h.logger.Warn().Err(sumErr).Str("session", sessionID).Msg("summarization failed, falling back to raw")
-			if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(msgs), enqueuer); fbErr != nil {
+			if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(msgs), ticketTags, enqueuer); fbErr != nil {
 				return harvestSkipped, fmt.Errorf("raw fallback failed: %w", fbErr)
 			}
 			return harvestFallback, nil
@@ -310,7 +321,7 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 		return harvestSummary, nil
 	}
 
-	if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(msgs), enqueuer); fbErr != nil {
+	if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(msgs), ticketTags, enqueuer); fbErr != nil {
 		return harvestSkipped, fmt.Errorf("raw fallback failed: %w", fbErr)
 	}
 	return harvestFallback, nil
@@ -386,6 +397,7 @@ func (h *ClaudeCodeHarvester) writeRawFallback(
 	ctx context.Context,
 	sessionID, md, contentHash, title, sourcePath string,
 	messageCount int,
+	ticketTags []string,
 	enqueuer ChunkEnqueuer,
 ) error {
 	metaBytes, _ := json.Marshal(sanitizeMetadata(map[string]any{
@@ -405,7 +417,7 @@ func (h *ClaudeCodeHarvester) writeRawFallback(
 		Content:       md,
 		SourcePath:    sourcePath,
 		Collection:    "sessions",
-		Tags:          []string{"claude_code", "session", "fallback"},
+		Tags:          append([]string{"claude_code", "session", "fallback"}, ticketTags...),
 		Metadata:      meta,
 	})
 
