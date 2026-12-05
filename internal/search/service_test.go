@@ -561,8 +561,8 @@ func TestDebugSearch_ReturnsResults(t *testing.T) {
 
 	q := &debugMockQuerier{
 		bm25Results: map[string][]sqlc.BM25SearchRow{
-			"tax":                     {codeRow},
-			"tax debug session error": {sessionRow},
+			"tax": {codeRow},
+			"tax debug session error:session,summary": {sessionRow},
 		},
 	}
 	embedder := &mockEmbedder{}
@@ -630,8 +630,8 @@ func TestDebugSearch_RRFMergeDeduplicates(t *testing.T) {
 
 	q := &debugMockQuerier{
 		bm25Results: map[string][]sqlc.BM25SearchRow{
-			"rate limiting":                     {sameRow},
-			"rate limiting debug session error": {sameRow},
+			"rate limiting": {sameRow},
+			"rate limiting debug session error:session,summary": {sameRow},
 		},
 	}
 	embedder := &mockEmbedder{}
@@ -660,9 +660,9 @@ func TestDebugSearch_TagsResultsWithSourceLabel(t *testing.T) {
 
 	q := &debugMockQuerier{
 		bm25Results: map[string][]sqlc.BM25SearchRow{
-			"tax":                     {codeRow},
-			"tax debug session error": {sessionRow},
-			"tax:config,memory":       {configRow},
+			"tax": {codeRow},
+			"tax debug session error:session,summary": {sessionRow},
+			"tax:config,memory":                       {configRow},
 		},
 	}
 	embedder := &mockEmbedder{}
@@ -708,9 +708,9 @@ func TestDebugSearch_MultiLegMatch_SourceTieBreak(t *testing.T) {
 
 	q := &debugMockQuerier{
 		bm25Results: map[string][]sqlc.BM25SearchRow{
-			"rate limiting":                     {sharedRow},
-			"rate limiting debug session error": {sharedRow},
-			"rate limiting:config,memory":       {sharedRow},
+			"rate limiting": {sharedRow},
+			"rate limiting debug session error:session,summary": {sharedRow},
+			"rate limiting:config,memory":                       {sharedRow},
 		},
 	}
 	embedder := &mockEmbedder{}
@@ -726,6 +726,43 @@ func TestDebugSearch_MultiLegMatch_SourceTieBreak(t *testing.T) {
 	}
 	if results[0].Source != "code" {
 		t.Errorf("expected deterministic tie-break to keep %q (first-seen leg), got %q", "code", results[0].Source)
+	}
+}
+
+// TestDebugSearch_SessionLegRestrictedToSessionDocs verifies the session leg
+// passes the session/summary tag filter, so a code-collection doc is never
+// labeled "session".
+func TestDebugSearch_SessionLegRestrictedToSessionDocs(t *testing.T) {
+	logger := zerolog.Nop()
+	cfg := config.SearchConfig{RrfK: 60, RecencyWeight: 0.3, RecencyHalfLifeDays: 180, Limit: 20}
+
+	codeRow := makeBM25Row("00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000011", "tax.go", "calculateTax function", "code")
+	sessionRow := makeBM25Row("00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000012", "debug session", "tax was wrong due to rounding", "sessions")
+
+	q := &debugMockQuerier{
+		bm25Results: map[string][]sqlc.BM25SearchRow{
+			"tax":                     {codeRow},
+			"tax debug session error": {codeRow},
+			"tax debug session error:session,summary": {sessionRow},
+		},
+	}
+	service := NewSearchService(q, &mockEmbedder{}, cfg, logger)
+
+	results, err := service.DebugSearch(context.Background(), "tax", "ws1", 10, nil, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	for _, r := range results {
+		if r.Collection == "code" && r.Source == "session" {
+			t.Errorf("code-collection result %s labeled %q", r.ID, r.Source)
+		}
+		if r.Collection == "sessions" && r.Source != "session" {
+			t.Errorf("session result %s: Source = %q, want %q", r.ID, r.Source, "session")
+		}
+	}
+	if len(results) != 2 {
+		t.Errorf("expected 2 results, got %d", len(results))
 	}
 }
 
