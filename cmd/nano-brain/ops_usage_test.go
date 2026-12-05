@@ -15,7 +15,7 @@ var dispatchedCommands = []string{
 	"search", "vsearch", "workspaces", "harvest", "reindex", "bench",
 	"db:migrate", "logs", "docker", "status", "config", "doctor", "context",
 	"code-impact", "detect-changes", "reset-embeddings", "backfill-summaries",
-	"cleanup-stale-raw", "cleanup-orphan-workspaces", "wake-up", "get",
+	"cleanup-stale-raw", "cleanup-orphan-workspaces", "prune-missing", "wake-up", "get",
 	"tags", "multi-get", "auth", "mcp-url", "version", "help",
 }
 

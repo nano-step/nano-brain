@@ -384,15 +384,19 @@ func TestWatcherBackfillDropsStaleSymbolsForIgnoredFile(t *testing.T) {
 }
 
 // TestWatcherBackfillKeepsStaleSymbolsForMissingIndexedFile covers the F1
-// loss: the file doc exists but the file itself is missing at startup
-// (moved out and back, a branch switch, an empty mounted root). The stale
-// symbol docs must be kept — once the file returns unchanged the hash fast
-// path never re-extracts it, so deleting them would lose them permanently.
+// loss turned reconciliation: the file doc exists but the file itself is
+// missing at startup (moved out and back, a branch switch). Issue #768's
+// scan-time sweep deletes the file doc and its symbol docs because the file
+// verifiably does not exist — superseding the original #584 keep-behavior
+// for genuinely missing files. This is self-healing where the old behavior
+// was not: when the file returns, its document is gone, so the hash fast
+// path no longer skips it and the scan re-indexes it from scratch, symbols
+// included. (The #584 protection still applies where it mattered: a walk
+// error — unreadable subtree, missing root — disables the sweep entirely.)
 func TestWatcherBackfillKeepsStaleSymbolsForMissingIndexedFile(t *testing.T) {
 	e := newEnv584(t)
 	src := "export function removed() {\n  return 1;\n}\n"
 	gonePath := e.writeFile(t, "src/gone.ts", src)
-	otherPath := e.writeFile(t, "src/other.ts", "export function bar(x: number): number {\n  return x * 2;\n}\n")
 	symPath := gonePath + "?symbol=removed&kind=function"
 
 	e.start(t)
@@ -403,24 +407,23 @@ func TestWatcherBackfillKeepsStaleSymbolsForMissingIndexedFile(t *testing.T) {
 	if err := os.Remove(gonePath); err != nil {
 		t.Fatal(err)
 	}
-	// ListFilesWithStaleSymbolSpans orders by file_path, and src/other.ts
-	// sorts after src/gone.ts, so the missing row was already visited.
-	canaryPath := otherPath + "?symbol=gone&kind=function"
-	e.insertStaleSymbolDoc(t, otherPath, "gone", "function")
 
+	// The startup scan walks a complete tree that no longer contains
+	// gone.ts, so the #768 sweep removes both its file doc and the stale
+	// symbol doc.
 	e.start(t)
-	e.waitDocGone(t, canaryPath)
+	e.waitDocGone(t, symPath)
+	if _, err := e.q.GetDocumentBySourcePath(e.ctx, sqlc.GetDocumentBySourcePathParams{
+		SourcePath:    gonePath,
+		WorkspaceHash: e.ws,
+	}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("file doc of missing file must be swept, got err=%v", err)
+	}
 	e.stop(t)
 
-	if _, err := e.q.GetDocumentBySourcePath(e.ctx, sqlc.GetDocumentBySourcePathParams{
-		SourcePath:    symPath,
-		WorkspaceHash: e.ws,
-	}); err != nil {
-		t.Fatalf("stale doc for missing-but-indexed file must be kept, got err=%v", err)
-	}
-
-	// Restore the file unchanged: the content hash keeps it off every later
-	// scan, so only the backfill can repair the spans.
+	// Restore the file unchanged: with its document swept there is no cache
+	// entry and no hash fast-path hit, so the scan re-indexes it fully and
+	// the symbols return — the sweep is self-healing.
 	if err := os.WriteFile(gonePath, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}

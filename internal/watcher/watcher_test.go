@@ -880,7 +880,7 @@ func TestCleanupDeletedDocument_DeletesDocAndChunks(t *testing.T) {
 		t.Fatalf("watch: %v", err)
 	}
 
-	w.cleanupDeletedDocument(filePath)
+	w.cleanupDeletedPath(filePath)
 
 	if mq.getDocBySourcePathCalls.Load() != 1 {
 		t.Errorf("expected 1 GetDocumentBySourcePath call, got %d", mq.getDocBySourcePathCalls.Load())
@@ -910,7 +910,7 @@ func TestCleanupDeletedDocument_NoOpWhenDocNotFound(t *testing.T) {
 		t.Fatalf("watch: %v", err)
 	}
 
-	w.cleanupDeletedDocument(filePath)
+	w.cleanupDeletedPath(filePath)
 
 	if mq.getDocBySourcePathCalls.Load() != 1 {
 		t.Errorf("expected 1 GetDocumentBySourcePath call, got %d", mq.getDocBySourcePathCalls.Load())
@@ -931,7 +931,7 @@ func TestCleanupDeletedDocument_NoOpWhenNoMatchingCollection(t *testing.T) {
 	mq := newMockQuerier()
 	w := newTestWatcher(mq, 50, 60)
 
-	w.cleanupDeletedDocument("/some/random/path.go")
+	w.cleanupDeletedPath("/some/random/path.go")
 
 	if mq.getDocBySourcePathCalls.Load() != 0 {
 		t.Errorf("expected 0 GetDocumentBySourcePath calls, got %d", mq.getDocBySourcePathCalls.Load())

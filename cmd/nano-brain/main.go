@@ -157,6 +157,9 @@ func main() {
 		case "cleanup-orphan-workspaces":
 			runCleanupOrphanWorkspacesCmd(args[1:], configPath)
 			return
+		case "prune-missing":
+			runPruneMissingCmd(args[1:], configPath)
+			return
 		case "wake-up":
 			runWakeUpCmd(args[1:])
 			return
