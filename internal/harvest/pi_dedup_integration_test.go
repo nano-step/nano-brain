@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -209,5 +210,52 @@ func TestPiHarvester_SanitizedIDCollisionKeepsBothSessions(t *testing.T) {
 
 	if harvested, skipped, errCount := h.HarvestAll(ctx, nil); harvested != 0 || skipped != 2 || errCount != 0 {
 		t.Errorf("second cycle: harvested=%d skipped=%d errCount=%d, want 0/2/0 (dedup)", harvested, skipped, errCount)
+	}
+}
+
+// TestPiHarvester_TagsTicketsAtHarvestTime proves a Pi session whose content
+// mentions a ticket id is stored with a "ticket:<ID>" tag.
+func TestPiHarvester_TagsTicketsAtHarvestTime(t *testing.T) {
+	pool := testutil.SetupTestDB(t)
+	db := stdlib.OpenDBFromPool(pool)
+	t.Cleanup(func() { _ = db.Close() })
+	q := sqlc.New(db)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	wsHash, err := storage.WorkspaceHash(dir)
+	if err != nil {
+		t.Fatalf("workspace hash: %v", err)
+	}
+	if _, err := q.UpsertWorkspace(ctx, sqlc.UpsertWorkspaceParams{Hash: wsHash, Path: dir, Name: "pi-ticket-tag-test"}); err != nil {
+		t.Fatalf("register workspace: %v", err)
+	}
+
+	header, _ := json.Marshal(map[string]any{
+		"type": "session", "version": 3, "id": "pi-ses-ticket", "timestamp": "2026-01-01T10:00:00Z", "cwd": dir,
+	})
+	msg, _ := json.Marshal(map[string]any{
+		"type": "message", "timestamp": "2026-01-01T10:00:01Z",
+		"message": map[string]any{"role": "user", "content": []map[string]any{{"type": "text", "text": "please fix DEV-1234"}}},
+	})
+	content := append(header, '\n')
+	content = append(content, msg...)
+	content = append(content, '\n')
+	if err := os.WriteFile(filepath.Join(dir, "2026-01-01T10-00-00_pi-ses-ticket.jsonl"), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewPiHarvester(db, zerolog.Nop(), dir, wsHash)
+	h.HarvestAll(ctx, nil)
+
+	doc, err := q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
+		SourcePath:    piSourcePath("pi-ses-ticket"),
+		WorkspaceHash: wsHash,
+	})
+	if err != nil {
+		t.Fatalf("get document: %v", err)
+	}
+	if !slices.Contains(doc.Tags, "ticket:DEV-1234") {
+		t.Errorf("tags = %v, want to contain ticket:DEV-1234", doc.Tags)
 	}
 }

@@ -14,7 +14,7 @@ import (
 )
 
 // setupMigrationTestDB creates an in-memory SQLite database with a minimal
-// documents table compatible with BackfillSessionTicketTags.
+// documents/content_blobs tables compatible with BackfillSessionTicketTags.
 // tags is stored as TEXT; pq.Array scanning parses the {a,b} PG wire format
 // from the stored string, making the test fully in-process with no PG needed.
 func setupMigrationTestDB(t *testing.T) *sql.DB {
@@ -26,17 +26,36 @@ func setupMigrationTestDB(t *testing.T) *sql.DB {
 	t.Cleanup(func() { db.Close() })
 
 	_, err = db.Exec(`
+		CREATE TABLE content_blobs (
+			id      TEXT PRIMARY KEY,
+			content TEXT NOT NULL DEFAULT ''
+		);
 		CREATE TABLE documents (
 			id         TEXT PRIMARY KEY,
 			collection TEXT NOT NULL,
-			content    TEXT NOT NULL DEFAULT '',
+			blob_id    TEXT NOT NULL,
 			tags       TEXT NOT NULL DEFAULT '{}'
-		)
+		);
 	`)
 	if err != nil {
 		t.Fatalf("create table: %v", err)
 	}
 	return db
+}
+
+// insertDoc stores content in content_blobs and links it from documents via
+// blob_id, mirroring the production schema.
+func insertDoc(t *testing.T, db *sql.DB, id, collection, content, tags string) {
+	t.Helper()
+	if _, err := db.Exec(`INSERT INTO content_blobs (id, content) VALUES (?, ?)`, "blob-"+id, content); err != nil {
+		t.Fatalf("insert blob: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO documents (id, collection, blob_id, tags) VALUES (?, ?, ?, ?)`,
+		id, collection, "blob-"+id, tags,
+	); err != nil {
+		t.Fatalf("insert doc: %v", err)
+	}
 }
 
 // queryTags reads the tags column for the given doc id and returns them as a
@@ -68,13 +87,7 @@ func TestBackfillSessionTicketTags_TagsUntaggedDoc(t *testing.T) {
 	db := setupMigrationTestDB(t)
 	ctx := context.Background()
 
-	_, err := db.Exec(
-		`INSERT INTO documents (id, collection, content, tags) VALUES (?, ?, ?, ?)`,
-		"doc-1", "sessions", "Working on DEV-1234 today.", "{}",
-	)
-	if err != nil {
-		t.Fatalf("insert doc: %v", err)
-	}
+	insertDoc(t, db, "doc-1", "sessions", "Working on DEV-1234 today.", "{}")
 
 	te := newBackfillExtractor(t)
 	tagged, err := harvest.BackfillSessionTicketTags(ctx, db, te, zerolog.Nop())
@@ -99,13 +112,7 @@ func TestBackfillSessionTicketTags_Idempotent(t *testing.T) {
 	ctx := context.Background()
 
 	// Pre-tagged doc — should not be touched.
-	_, err := db.Exec(
-		`INSERT INTO documents (id, collection, content, tags) VALUES (?, ?, ?, ?)`,
-		"doc-2", "sessions", "Working on DEV-1234 today.", `{"ticket:DEV-1234"}`,
-	)
-	if err != nil {
-		t.Fatalf("insert doc: %v", err)
-	}
+	insertDoc(t, db, "doc-2", "sessions", "Working on DEV-1234 today.", `{"ticket:DEV-1234"}`)
 
 	te := newBackfillExtractor(t)
 	tagged, err := harvest.BackfillSessionTicketTags(ctx, db, te, zerolog.Nop())
@@ -130,13 +137,7 @@ func TestBackfillSessionTicketTags_NonSessionSkipped(t *testing.T) {
 	db := setupMigrationTestDB(t)
 	ctx := context.Background()
 
-	_, err := db.Exec(
-		`INSERT INTO documents (id, collection, content, tags) VALUES (?, ?, ?, ?)`,
-		"doc-3", "memory", "Working on DEV-9999 today.", "{}",
-	)
-	if err != nil {
-		t.Fatalf("insert doc: %v", err)
-	}
+	insertDoc(t, db, "doc-3", "memory", "Working on DEV-9999 today.", "{}")
 
 	te := newBackfillExtractor(t)
 	tagged, err := harvest.BackfillSessionTicketTags(ctx, db, te, zerolog.Nop())
@@ -154,13 +155,7 @@ func TestBackfillSessionTicketTags_ExistingTagsPreserved(t *testing.T) {
 	db := setupMigrationTestDB(t)
 	ctx := context.Background()
 
-	_, err := db.Exec(
-		`INSERT INTO documents (id, collection, content, tags) VALUES (?, ?, ?, ?)`,
-		"doc-4", "sessions", "Fixed PROJ-55 as discussed.", `{"bug-fix","feature"}`,
-	)
-	if err != nil {
-		t.Fatalf("insert doc: %v", err)
-	}
+	insertDoc(t, db, "doc-4", "sessions", "Fixed PROJ-55 as discussed.", `{"bug-fix","feature"}`)
 
 	te := newBackfillExtractor(t)
 	tagged, err := harvest.BackfillSessionTicketTags(ctx, db, te, zerolog.Nop())

@@ -405,11 +405,11 @@ func TestRawFallbackWriters_SanitizeAtTheBoundary(t *testing.T) {
 			}},
 			{"claude", func(db *sql.DB, wsHash string) error {
 				h := NewClaudeCodeHarvester(db, zerolog.Nop(), t.TempDir(), wsHash)
-				return h.writeRawFallback(context.Background(), "ses"+d, md, mdHash, "title"+d, sourcePath, 1, nil)
+				return h.writeRawFallback(context.Background(), "ses"+d, md, mdHash, "title"+d, sourcePath, 1, nil, nil)
 			}},
 			{"opencode sqlite", func(db *sql.DB, wsHash string) error {
 				h := NewOpenCodeSQLiteHarvesterFromDB(nil, db)
-				return h.writeRawFallback(context.Background(), SqSession{ID: "ses" + d}, md, wsHash, "title"+d, sourcePath, 1, nil)
+				return h.writeRawFallback(context.Background(), SqSession{ID: "ses" + d}, md, wsHash, "title"+d, sourcePath, 1, nil, nil)
 			}},
 			{"engine", func(db *sql.DB, wsHash string) error {
 				e := NewEngine(fixedSource{}, db, nil, zerolog.Nop())

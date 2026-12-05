@@ -183,6 +183,7 @@ func (h *PiHarvester) harvestSession(ctx context.Context, sessionFile string, en
 	}
 
 	title := "Pi Session " + sessionID
+	ticketTags := sessionTicketTags(md, "")
 
 	if h.summarizer != nil {
 		smeta := sanitizeSummaryMeta(SummaryMeta{
@@ -190,11 +191,12 @@ func (h *PiHarvester) harvestSession(ctx context.Context, sessionFile string, en
 			SessionID:     sessionID,
 			Title:         title,
 			CreatedAt:     createdAt,
+			Tags:          ticketTags,
 			WorkspaceHash: h.workspace,
 		})
 		if sumErr := h.summarizer.SummarizeAndPersist(ctx, md, smeta); sumErr != nil {
 			h.logger.Warn().Err(sumErr).Str("session", sessionID).Msg("summarization failed, falling back to raw")
-			if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(events), enqueuer); fbErr != nil {
+			if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(events), ticketTags, enqueuer); fbErr != nil {
 				return harvestSkipped, fmt.Errorf("raw fallback failed: %w", fbErr)
 			}
 			return harvestFallback, nil
@@ -202,7 +204,7 @@ func (h *PiHarvester) harvestSession(ctx context.Context, sessionFile string, en
 		return harvestSummary, nil
 	}
 
-	if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(events), enqueuer); fbErr != nil {
+	if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(events), ticketTags, enqueuer); fbErr != nil {
 		return harvestSkipped, fmt.Errorf("raw fallback failed: %w", fbErr)
 	}
 	return harvestFallback, nil
@@ -212,6 +214,7 @@ func (h *PiHarvester) writeRawFallback(
 	ctx context.Context,
 	sessionID, md, contentHash, title, sourcePath string,
 	messageCount int,
+	ticketTags []string,
 	enqueuer ChunkEnqueuer,
 ) error {
 	metadata := map[string]any{
@@ -221,7 +224,7 @@ func (h *PiHarvester) writeRawFallback(
 		"fallback":      true,
 	}
 	chunkCount, err := persistRawFallback(ctx, h.db, h.workspace, sourcePath, title, md, contentHash,
-		[]string{"pi", "session", "fallback"}, metadata, enqueuer)
+		append([]string{"pi", "session", "fallback"}, ticketTags...), metadata, enqueuer)
 	if err != nil {
 		return err
 	}

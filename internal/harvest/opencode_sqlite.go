@@ -241,6 +241,7 @@ func (h *OpenCodeSQLiteHarvester) HarvestAll(ctx context.Context, enqueuer Chunk
 		md := renderSQLiteMarkdown(sess, msgs)
 
 		title := fallbackSessionTitle(sess)
+		ticketTags := sessionTicketTags(md, "")
 
 		if h.summarizer != nil {
 			smeta := sanitizeSummaryMeta(SummaryMeta{
@@ -248,11 +249,12 @@ func (h *OpenCodeSQLiteHarvester) HarvestAll(ctx context.Context, enqueuer Chunk
 				SessionID:     sessionID,
 				Title:         title,
 				CreatedAt:     sess.CreatedAt,
+				Tags:          ticketTags,
 				WorkspaceHash: wsHash,
 			})
 			if sumErr := h.summarizer.SummarizeAndPersist(ctx, md, smeta); sumErr != nil {
 				h.logger.Warn().Err(sumErr).Str("session", sess.ID).Msg("summarization failed, falling back to raw")
-				if fbErr := h.writeRawFallback(ctx, sess, md, wsHash, title, sourcePath, len(msgs), enqueuer); fbErr != nil {
+				if fbErr := h.writeRawFallback(ctx, sess, md, wsHash, title, sourcePath, len(msgs), ticketTags, enqueuer); fbErr != nil {
 					h.logger.Error().Err(fbErr).Str("session", sess.ID).Msg("raw fallback failed, skipping session")
 					errCount++
 					continue
@@ -262,7 +264,7 @@ func (h *OpenCodeSQLiteHarvester) HarvestAll(ctx context.Context, enqueuer Chunk
 				summarySuccess++
 			}
 		} else {
-			if fbErr := h.writeRawFallback(ctx, sess, md, wsHash, title, sourcePath, len(msgs), enqueuer); fbErr != nil {
+			if fbErr := h.writeRawFallback(ctx, sess, md, wsHash, title, sourcePath, len(msgs), ticketTags, enqueuer); fbErr != nil {
 				h.logger.Error().Err(fbErr).Str("session", sess.ID).Msg("raw fallback failed, skipping session")
 				errCount++
 				continue
@@ -515,6 +517,7 @@ func (h *OpenCodeSQLiteHarvester) writeRawFallback(
 	title string,
 	sourcePath string,
 	messageCount int,
+	ticketTags []string,
 	enqueuer ChunkEnqueuer,
 ) error {
 	md = sanitizeText(md)
@@ -537,7 +540,7 @@ func (h *OpenCodeSQLiteHarvester) writeRawFallback(
 		Content:       md,
 		SourcePath:    sourcePath,
 		Collection:    "sessions",
-		Tags:          []string{"opencode", "session", "fallback"},
+		Tags:          append([]string{"opencode", "session", "fallback"}, ticketTags...),
 		Metadata:      pqtype.NullRawMessage{RawMessage: meta, Valid: true},
 	})
 

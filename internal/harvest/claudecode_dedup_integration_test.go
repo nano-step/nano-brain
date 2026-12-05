@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -83,5 +84,46 @@ func TestClaudeHarvester_PresenceBasedSkip(t *testing.T) {
 	}
 	if skipped < 1 {
 		t.Errorf("second cycle skipped=%d, want >=1", skipped)
+	}
+}
+
+// TestClaudeHarvester_TagsTicketsAtHarvestTime proves a session whose content
+// mentions a ticket id is stored with a "ticket:<ID>" tag.
+func TestClaudeHarvester_TagsTicketsAtHarvestTime(t *testing.T) {
+	pool := testutil.SetupTestDB(t)
+	db := stdlib.OpenDBFromPool(pool)
+	t.Cleanup(func() { _ = db.Close() })
+	q := sqlc.New(db)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	wsHash, err := storage.WorkspaceHash(dir)
+	if err != nil {
+		t.Fatalf("workspace hash: %v", err)
+	}
+	if _, err := q.UpsertWorkspace(ctx, sqlc.UpsertWorkspaceParams{Hash: wsHash, Path: dir, Name: "ticket-tag-test"}); err != nil {
+		t.Fatalf("register workspace: %v", err)
+	}
+
+	line, _ := json.Marshal(map[string]any{
+		"type": "user", "timestamp": "2026-01-01T10:00:00Z",
+		"message": map[string]any{"role": "user", "content": "please fix DEV-1234"},
+	})
+	if err := os.WriteFile(filepath.Join(dir, "ses_ticket.jsonl"), append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewClaudeCodeHarvester(db, zerolog.Nop(), dir, wsHash)
+	h.HarvestAll(ctx, nil)
+
+	doc, err := q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
+		SourcePath:    "summary://claude/ses_ticket",
+		WorkspaceHash: wsHash,
+	})
+	if err != nil {
+		t.Fatalf("get document: %v", err)
+	}
+	if !slices.Contains(doc.Tags, "ticket:DEV-1234") {
+		t.Errorf("tags = %v, want to contain ticket:DEV-1234", doc.Tags)
 	}
 }
