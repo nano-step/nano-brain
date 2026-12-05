@@ -143,7 +143,15 @@ func (e *TicketExtractor) AsTags(tickets []string) []string {
 	return tags
 }
 
-var sessionTicketExtractor, _ = NewTicketExtractor(nil)
+var sessionTicketExtractor = mustDefaultTicketExtractor()
+
+func mustDefaultTicketExtractor() *TicketExtractor {
+	e, err := NewTicketExtractor(nil)
+	if err != nil {
+		panic(err)
+	}
+	return e
+}
 
 // sessionTicketTags returns the "ticket:<ID>" tags for a harvested session,
 // using the default patterns. branch may be empty.
