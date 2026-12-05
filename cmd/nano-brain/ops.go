@@ -592,6 +592,7 @@ Commands:
   backfill-summaries Export DB summaries to disk as .md      [--dry-run]
   cleanup-stale-raw  Delete superseded raw session docs      [--dry-run]
   cleanup-orphan-workspaces  Delete docs/chunks with no matching workspace [--dry-run]
+  prune-missing      Delete documents of files missing on disk --workspace <hash> [--dry-run]
   help               Show this help
 
 Global flags:

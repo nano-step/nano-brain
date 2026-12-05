@@ -590,7 +590,7 @@ func (w *Watcher) handleFSEvent(event fsnotify.Event, debounce *time.Timer) {
 		w.mu.Lock()
 		w.unwatchTreeLocked(event.Name)
 		w.mu.Unlock()
-		w.cleanupDeletedDocument(event.Name)
+		w.cleanupDeletedPath(event.Name)
 	}
 
 	if !debounce.Stop() {
@@ -788,8 +788,17 @@ func (w *Watcher) scanCollection(ctx context.Context, col watchedCollection) {
 
 	adm := newWalkAdmitter(col.filter)
 
+	// seen records every file the walk reaches; the missing-document sweep
+	// uses it to skip stat calls for files already proven to exist. sweepSafe
+	// tracks whether the walk covered the whole tree — any walk error means
+	// an unreadable subtree may hide live files, so sweeping then would
+	// delete their documents as false positives (issue #768).
+	seen := make(map[string]bool)
+	sweepSafe := true
+
 	err := filepath.WalkDir(col.dirPath, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			sweepSafe = false
 			w.logger.Warn().Err(err).Str("path", path).Msg("walk error, skipping")
 			return nil
 		}
@@ -809,16 +818,183 @@ func (w *Watcher) scanCollection(ctx context.Context, col watchedCollection) {
 		if d.IsDir() {
 			w.watchDir(path)
 		} else {
+			seen[path] = true
 			w.recordStartupAdmission(col, path)
 			w.processFile(ctx, col, path)
 		}
 		return nil
 	})
-	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		w.logger.Error().Err(err).Str("dir", col.dirPath).Msg("walk failed")
+	if err != nil {
+		sweepSafe = false
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			w.logger.Error().Err(err).Str("dir", col.dirPath).Msg("walk failed")
+		}
+	}
+
+	// The sweep reconciles documents whose files were deleted while the
+	// server was stopped (or never produced fsnotify events). It must never
+	// run when the walk was incomplete — above all when the collection root
+	// itself is missing or unmounted, because then every file looks deleted
+	// and the sweep would wipe the collection's whole index (issue #768).
+	if sweepSafe {
+		if st, statErr := os.Stat(col.dirPath); statErr != nil || !st.IsDir() {
+			sweepSafe = false
+		}
+	}
+	if sweepSafe {
+		w.sweepMissingDocuments(ctx, col, seen)
 	}
 
 	w.resolveRubyCrossFileCalls(ctx, col)
+}
+
+// sweepMissingDocuments deletes documents (plus their chunks, synthetic symbol
+// documents, and graph rows) whose backing file no longer exists on disk.
+// os.Stat is the ground truth: a document is removed only when its file —
+// or, for synthetic `<file>?symbol=…` documents, the file portion before the
+// '?' — definitively does not exist (ENOENT). Any other stat outcome keeps
+// the document: permission errors, transient I/O failures, or a path that
+// still exists must never cause data loss.
+//
+// seen is purely an optimization: files the walk just reached exist, so the
+// stat is skipped. Runs only after a complete, error-free walk (enforced by
+// the caller). No-op when w.db is nil (mock-querier unit tests).
+func (w *Watcher) sweepMissingDocuments(ctx context.Context, col watchedCollection, seen map[string]bool) {
+	if w.db == nil {
+		return
+	}
+
+	rows, err := w.db.QueryContext(ctx,
+		`SELECT id, source_path FROM documents WHERE workspace_hash = $1 AND collection = $2`,
+		col.workspaceHash, col.name)
+	if err != nil {
+		w.logger.Warn().Err(err).Str("collection", col.name).Msg("sweepMissingDocuments: list documents failed")
+		return
+	}
+	defer rows.Close()
+
+	rootPrefix := filepath.Clean(col.dirPath) + string(os.PathSeparator)
+	type missingDoc struct {
+		id   uuid.UUID
+		base string
+	}
+	var missing []missingDoc
+	missingFiles := make(map[string]bool)
+
+	for rows.Next() {
+		var id uuid.UUID
+		var sp string
+		if err := rows.Scan(&id, &sp); err != nil {
+			w.logger.Warn().Err(err).Msg("sweepMissingDocuments: scan row failed")
+			return
+		}
+		if sp == "" || strings.Contains(sp, "://") {
+			continue
+		}
+		base := sp
+		if i := strings.IndexByte(sp, '?'); i >= 0 {
+			base = sp[:i]
+		}
+		if base != filepath.Clean(col.dirPath) && !strings.HasPrefix(base, rootPrefix) {
+			continue
+		}
+		if seen[base] {
+			continue
+		}
+		if _, statErr := os.Stat(base); statErr == nil {
+			continue
+		} else if !errors.Is(statErr, fs.ErrNotExist) {
+			// Permission errors and transient I/O failures are not proof of
+			// deletion — keep the document.
+			continue
+		}
+		missing = append(missing, missingDoc{id: id, base: base})
+		missingFiles[base] = true
+	}
+	if err := rows.Err(); err != nil {
+		w.logger.Warn().Err(err).Msg("sweepMissingDocuments: row iteration failed")
+		return
+	}
+	if len(missing) == 0 {
+		return
+	}
+
+	// Delete in batches so a workspace with tens of thousands of stale
+	// documents does not build one giant ANY array (issue #768's real-world
+	// case was ~51k stale documents in a single collection).
+	const batchSize = 1000
+	var deletedDocs int64
+	for start := 0; start < len(missing); start += batchSize {
+		end := start + batchSize
+		if end > len(missing) {
+			end = len(missing)
+		}
+		ids := make([]uuid.UUID, 0, end-start)
+		for _, m := range missing[start:end] {
+			ids = append(ids, m.id)
+		}
+		if _, err := w.db.ExecContext(ctx,
+			`DELETE FROM chunks WHERE document_id = ANY($1::uuid[])`, ids); err != nil {
+			w.logger.Warn().Err(err).Msg("sweepMissingDocuments: delete chunks failed")
+		}
+		res, err := w.db.ExecContext(ctx,
+			`DELETE FROM documents WHERE id = ANY($1::uuid[]) AND workspace_hash = $2`,
+			ids, col.workspaceHash)
+		if err != nil {
+			w.logger.Warn().Err(err).Msg("sweepMissingDocuments: delete documents failed")
+			continue
+		}
+		n, _ := res.RowsAffected()
+		deletedDocs += n
+	}
+
+	// Graph rows have no FK to documents (issue #535); sweep rows whose
+	// source_file is one of the missing files, in both stored forms.
+	forms := make([]string, 0, len(missingFiles)*2)
+	for f := range missingFiles {
+		rel := collRelFile(col.dirPath, f)
+		forms = append(forms, rel)
+		if f != rel {
+			forms = append(forms, f)
+		}
+	}
+	if len(forms) > 0 {
+		if _, err := w.db.ExecContext(ctx,
+			`DELETE FROM graph_edges ge
+			 USING graph_nodes sf
+			 WHERE ge.workspace_id = resolve_workspace_short_id($1)
+			   AND ge.source_file_id = sf.id
+			   AND sf.node_key = ANY($2::text[])`,
+			col.workspaceHash, forms); err != nil {
+			w.logger.Warn().Err(err).Msg("sweepMissingDocuments: delete graph edges failed")
+		}
+		if _, err := w.db.ExecContext(ctx,
+			`DELETE FROM function_flowcharts WHERE workspace_hash = $1 AND source_file = ANY($2::text[])`,
+			col.workspaceHash, forms); err != nil {
+			w.logger.Warn().Err(err).Msg("sweepMissingDocuments: delete flowcharts failed")
+		}
+	}
+
+	// Drop this workspace's fingerprints for the missing files so a file
+	// that later returns is fully re-indexed rather than skipped by a stale
+	// cache hit (#714: other workspaces keep their own entries).
+	w.fileCacheMu.Lock()
+	for f := range missingFiles {
+		if byWorkspace := w.fileCache[f]; byWorkspace != nil {
+			delete(byWorkspace, col.workspaceHash)
+			if len(byWorkspace) == 0 {
+				delete(w.fileCache, f)
+			}
+		}
+	}
+	w.fileCacheMu.Unlock()
+
+	w.logger.Info().
+		Str("collection", col.name).
+		Str("workspace", col.workspaceHash).
+		Int64("documents", deletedDocs).
+		Int("files", len(missingFiles)).
+		Msg("swept documents of missing files")
 }
 
 // ShouldSkipPath checks whether the given absolute path matches any of the
@@ -888,11 +1064,22 @@ func (w *Watcher) cleanupIgnoredDocument(ctx context.Context, col watchedCollect
 	w.logger.Debug().Str("file", filePath).Str("doc_id", doc.ID.String()).Msg("cleaned up document matching ignore pattern")
 }
 
-// cleanupDeletedDocument deletes the document + chunks for a file that was
+// cleanupDeletedPath deletes every document + chunks for a path that was
 // removed or renamed on disk. Called from handleFSEvent on Remove/Rename ops.
-// Finds the owning collection by matching the file path prefix against
-// registered collections. No-op if the document doesn't exist.
-func (w *Watcher) cleanupDeletedDocument(filePath string) {
+// The event does not say whether the path was a file or a directory — and for
+// a removed directory no per-file events arrive (the subtree watches are gone)
+// — so cleanup always covers all three shapes a document source_path can take
+// for the removed path (issue #768):
+//
+//   - the exact path itself (a file's own document),
+//   - synthetic symbol documents `<path>?symbol=…` of the exact file,
+//   - everything beneath `<path>/` when the path was a directory.
+//
+// Graph rows (which have no FK to documents, issue #535) are deleted for the
+// exact file and for the directory prefix in both stored source_file forms.
+// Finds owning collections by matching the path prefix; no-op when no
+// collection contains the path.
+func (w *Watcher) cleanupDeletedPath(filePath string) {
 	w.mu.Lock()
 	var cols []watchedCollection
 	for _, col := range w.collections {
@@ -911,6 +1098,59 @@ func (w *Watcher) cleanupDeletedDocument(filePath string) {
 		// Graph rows have no FK to documents (issue #535); delete them explicitly.
 		w.deleteGraphRowsForFile(ctx, col, filePath)
 
+		if w.db != nil {
+			// Directory descendants plus the exact file and its synthetic
+			// symbol documents — one round trip covers every shape at once.
+			// starts_with is a literal prefix match, so unlike LIKE it cannot
+			// over-match paths containing '_' or '%'.
+			if _, err := w.db.ExecContext(ctx,
+				`DELETE FROM chunks WHERE document_id IN (
+					SELECT id FROM documents
+					WHERE workspace_hash = $1
+					  AND (source_path = $2
+					       OR starts_with(source_path, $3)
+					       OR starts_with(source_path, $4))
+				)`, col.workspaceHash, filePath, filePath+"?", filePath+string(os.PathSeparator)); err != nil {
+				w.logger.Warn().Err(err).Str("path", filePath).Msg("cleanupDeletedPath: delete chunks failed")
+			}
+			res, err := w.db.ExecContext(ctx,
+				`DELETE FROM documents
+				 WHERE workspace_hash = $1
+				   AND (source_path = $2
+				        OR starts_with(source_path, $3)
+				        OR starts_with(source_path, $4))`,
+				col.workspaceHash, filePath, filePath+"?", filePath+string(os.PathSeparator))
+			if err != nil {
+				w.logger.Warn().Err(err).Str("path", filePath).Msg("cleanupDeletedPath: delete documents failed")
+			} else if n, _ := res.RowsAffected(); n > 0 {
+				w.logger.Info().Str("path", filePath).Int64("documents", n).Msg("cleaned up documents of removed path")
+			}
+
+			// Graph rows beneath the directory prefix (the exact-file rows
+			// are already gone via deleteGraphRowsForFile above).
+			w.deleteGraphRowsUnderPrefix(ctx, col, filePath)
+
+			// Drop this workspace's fingerprints for the whole subtree so a
+			// re-created file is re-indexed from scratch (#714: other
+			// workspaces watching the same paths keep their own entries).
+			prefix := filePath + string(os.PathSeparator)
+			w.fileCacheMu.Lock()
+			for cachedPath := range w.fileCache {
+				if cachedPath == filePath || strings.HasPrefix(cachedPath, prefix) {
+					byWorkspace := w.fileCache[cachedPath]
+					delete(byWorkspace, col.workspaceHash)
+					if len(byWorkspace) == 0 {
+						delete(w.fileCache, cachedPath)
+					}
+				}
+			}
+			w.fileCacheMu.Unlock()
+			continue
+		}
+
+		// Mock-querier unit tests construct a Watcher without a raw *sql.DB;
+		// fall back to the exact-document querier path there. Production
+		// New() always supplies db.
 		doc, err := w.queries.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
 			SourcePath:    filePath,
 			WorkspaceHash: col.workspaceHash,
@@ -919,7 +1159,7 @@ func (w *Watcher) cleanupDeletedDocument(filePath string) {
 			// Every workspace sharing this path gets its own document lookup;
 			// one workspace missing the doc must not skip the others (#714).
 			if !errors.Is(err, sql.ErrNoRows) {
-				w.logger.Warn().Err(err).Str("file", filePath).Msg("cleanupDeletedDocument: get document failed")
+				w.logger.Warn().Err(err).Str("file", filePath).Msg("cleanupDeletedPath: get document failed")
 			}
 			continue
 		}
@@ -928,17 +1168,43 @@ func (w *Watcher) cleanupDeletedDocument(filePath string) {
 			DocumentID:    doc.ID,
 			WorkspaceHash: col.workspaceHash,
 		}); err != nil {
-			w.logger.Warn().Err(err).Str("file", filePath).Msg("cleanupDeletedDocument: delete chunks failed")
+			w.logger.Warn().Err(err).Str("file", filePath).Msg("cleanupDeletedPath: delete chunks failed")
 		}
 
 		if _, err := w.queries.DeleteDocumentByIDAndWorkspace(ctx, sqlc.DeleteDocumentByIDAndWorkspaceParams{
 			ID:            doc.ID,
 			WorkspaceHash: col.workspaceHash,
 		}); err != nil {
-			w.logger.Warn().Err(err).Str("file", filePath).Msg("cleanupDeletedDocument: delete document failed")
+			w.logger.Warn().Err(err).Str("file", filePath).Msg("cleanupDeletedPath: delete document failed")
 		}
 
 		w.logger.Info().Str("file", filePath).Str("doc_id", doc.ID.String()).Msg("cleaned up deleted document")
+	}
+}
+
+// deleteGraphRowsUnderPrefix removes graph_edges + function_flowcharts for
+// every file beneath dirPath, matching source_file in both stored forms
+// (workspace-relative and absolute). starts_with is a literal prefix match —
+// LIKE would treat '_' and '%' in real file names as wildcards and over-match.
+func (w *Watcher) deleteGraphRowsUnderPrefix(ctx context.Context, col watchedCollection, dirPath string) {
+	if w.db == nil {
+		return
+	}
+	prefix := filepath.Clean(dirPath) + "/"
+	relPrefix := collRelFile(col.dirPath, filepath.Clean(dirPath)) + "/"
+	if _, err := w.db.ExecContext(ctx,
+		`DELETE FROM graph_edges ge
+		 USING graph_nodes sf
+		 WHERE ge.workspace_id = resolve_workspace_short_id($1)
+		   AND ge.source_file_id = sf.id
+		   AND (starts_with(sf.node_key, $2) OR starts_with(sf.node_key, $3))`,
+		col.workspaceHash, prefix, relPrefix); err != nil {
+		w.logger.Warn().Err(err).Str("prefix", prefix).Msg("deleteGraphRowsUnderPrefix: delete graph edges failed")
+	}
+	if _, err := w.db.ExecContext(ctx,
+		`DELETE FROM function_flowcharts WHERE workspace_hash = $1 AND (starts_with(source_file, $2) OR starts_with(source_file, $3))`,
+		col.workspaceHash, prefix, relPrefix); err != nil {
+		w.logger.Warn().Err(err).Str("prefix", prefix).Msg("deleteGraphRowsUnderPrefix: delete flowcharts failed")
 	}
 }
 
@@ -948,16 +1214,18 @@ func (w *Watcher) cleanupDeletedDocument(filePath string) {
 func (w *Watcher) cleanupPathPrefix(ctx context.Context, col watchedCollection, dirPath string) {
 	prefix := filepath.Clean(dirPath) + "/"
 
+	// starts_with is a literal prefix match — LIKE would treat '_' and '%'
+	// in real file names as wildcards and delete sibling paths (#768 review).
 	if _, err := w.db.ExecContext(ctx,
 		`DELETE FROM chunks WHERE document_id IN (
-			SELECT id FROM documents WHERE source_path LIKE $1 AND workspace_hash = $2
-		)`, prefix+"%", col.workspaceHash); err != nil {
+			SELECT id FROM documents WHERE starts_with(source_path, $1) AND workspace_hash = $2
+		)`, prefix, col.workspaceHash); err != nil {
 		w.logger.Warn().Err(err).Str("prefix", prefix).Msg("cleanupPathPrefix: delete chunks failed")
 	}
 
 	res, err := w.db.ExecContext(ctx,
-		`DELETE FROM documents WHERE source_path LIKE $1 AND workspace_hash = $2`,
-		prefix+"%", col.workspaceHash)
+		`DELETE FROM documents WHERE starts_with(source_path, $1) AND workspace_hash = $2`,
+		prefix, col.workspaceHash)
 	if err != nil {
 		w.logger.Warn().Err(err).Str("prefix", prefix).Msg("cleanupPathPrefix: delete documents failed")
 		return
@@ -974,13 +1242,13 @@ func (w *Watcher) cleanupPathPrefix(ctx context.Context, col watchedCollection, 
 		 USING graph_nodes sf
 		 WHERE ge.workspace_id = resolve_workspace_short_id($1)
 		   AND ge.source_file_id = sf.id
-		   AND (sf.node_key LIKE $2 OR sf.node_key LIKE $3)`,
-		col.workspaceHash, prefix+"%", relPrefix+"%"); err != nil {
+		   AND (starts_with(sf.node_key, $2) OR starts_with(sf.node_key, $3))`,
+		col.workspaceHash, prefix, relPrefix); err != nil {
 		w.logger.Warn().Err(err).Str("prefix", prefix).Msg("cleanupPathPrefix: delete graph edges failed")
 	}
 	if _, err := w.db.ExecContext(ctx,
-		`DELETE FROM function_flowcharts WHERE workspace_hash = $1 AND (source_file LIKE $2 OR source_file LIKE $3)`,
-		col.workspaceHash, prefix+"%", relPrefix+"%"); err != nil {
+		`DELETE FROM function_flowcharts WHERE workspace_hash = $1 AND (starts_with(source_file, $2) OR starts_with(source_file, $3))`,
+		col.workspaceHash, prefix, relPrefix); err != nil {
 		w.logger.Warn().Err(err).Str("prefix", prefix).Msg("cleanupPathPrefix: delete flowcharts failed")
 	}
 

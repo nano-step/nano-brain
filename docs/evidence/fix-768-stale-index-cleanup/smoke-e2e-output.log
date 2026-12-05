@@ -1,0 +1,46 @@
+smoke workspace root: /tmp/nb768ws.SU98aj
+server pid: 99062
+health: {"status":"ok","ready":true,"version":"dev","workspace_count":471}
+init: {"workspace_hash":"d33364d512a44ea72e6925e537e87c38124d03276a41f1c6b8da281b4a0965fb","root_path":"/tmp/nb768ws.SU98aj","name":"nb768ws.SU98aj","agents_snippet":"## nano-brain Access\n\nnano-brain workspace: d33364d512a44ea72e6925e537e87c38124d03276a41f1c6b8da281b4a0965fb\nnano-brain is accessed via CLI: `npx nano-brain \u003ccommand\u003e`."}
+workspace hash: d33364d512a44ea72e6925e537e87c38124d03276a41f1c6b8da281b4a0965fb
+indexed after ~40s
+--- before deletion ---
+docs under src/gone: 4
+docs under src/keep: 2
+rm -rf src/gone done, waiting for debounce+scan...
+docs under src/gone after rm -rf: 0  (want 0)
+docs under src/keep after rm -rf: 2  (want >0)
+stopped.ts docs before stop: 2
+server stopped; deleting stopped.ts while down
+re-indexed after ~1s; extra settle 4s
+stopped.ts docs after restart scan: 0  (want 0)
+live.ts docs after restart scan: 2  (want >0)
+orphan.ts docs before manual rm: 2
+--- prune-missing --dry-run ---
+{"level":"info","cmd":"prune-missing","time":"2026-12-05T07:58:20+07:00","message":"cli command started"}
+collection "code" (/tmp/nb768ws.SU98aj): 2 document(s) would delete across 1 file(s):
+  src/…                                    2
+collection "memory" (/Users/tamlh/.nano-brain/memory): clean — no missing files
+collection "sessions" (/Users/tamlh/.nano-brain/sessions): SKIPPED — root not accessible, deleting nothing
+
+Dry run: 2 document(s) would be deleted. No changes written.
+{"level":"info","cmd":"prune-missing","count":2,"dry_run":true,"time":"2026-12-05T07:58:20+07:00","message":"cli command completed"}
+--- prune-missing (real) ---
+{"level":"info","cmd":"prune-missing","time":"2026-12-05T07:58:20+07:00","message":"cli command started"}
+collection "code" (/tmp/nb768ws.SU98aj): 2 document(s) missing across 1 file(s):
+  src/…                                    2
+  -> deleted 2 document(s)
+collection "memory" (/Users/tamlh/.nano-brain/memory): clean — no missing files
+collection "sessions" (/Users/tamlh/.nano-brain/sessions): SKIPPED — root not accessible, deleting nothing
+
+Deleted 2 document(s) of missing files.
+{"level":"info","cmd":"prune-missing","count":2,"dry_run":false,"time":"2026-12-05T07:58:20+07:00","message":"cli command completed"}
+--- prune-missing dry-run after real (want clean) ---
+{"level":"info","cmd":"prune-missing","time":"2026-12-05T07:58:20+07:00","message":"cli command started"}
+collection "code" (/tmp/nb768ws.SU98aj): clean — no missing files
+collection "memory" (/Users/tamlh/.nano-brain/memory): clean — no missing files
+collection "sessions" (/Users/tamlh/.nano-brain/sessions): SKIPPED — root not accessible, deleting nothing
+
+Dry run: 0 document(s) would be deleted. No changes written.
+{"level":"info","cmd":"prune-missing","count":0,"dry_run":true,"time":"2026-12-05T07:58:20+07:00","message":"cli command completed"}
+smoke:e2e #768 PASS
