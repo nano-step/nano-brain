@@ -627,6 +627,7 @@ func (w *Watcher) processDirty(ctx context.Context) {
 	})
 	sort.Strings(workspaces)
 
+	touched := map[string]bool{}
 	for _, k := range keys {
 		w.mu.Lock()
 		col, ok := w.collections[k]
@@ -634,10 +635,26 @@ func (w *Watcher) processDirty(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		w.scanCollection(ctx, col)
+		w.scanCollectionNoMounts(ctx, col)
+		touched[col.workspaceHash] = true
 	}
 	for _, workspace := range workspaces {
-		w.ReextractEdgesForWorkspace(ctx, workspace)
+		w.reextractEdges(ctx, workspace)
+		touched[workspace] = true
+	}
+	w.resolveExpressMountsOnce(ctx, touched)
+}
+
+// resolveExpressMountsOnce runs the Express mount pass once for each workspace
+// a tick touched, after all of that tick's extraction and Ruby passes.
+func (w *Watcher) resolveExpressMountsOnce(ctx context.Context, touched map[string]bool) {
+	workspaces := make([]string, 0, len(touched))
+	for ws := range touched {
+		workspaces = append(workspaces, ws)
+	}
+	sort.Strings(workspaces)
+	for _, ws := range workspaces {
+		w.resolveExpressMounts(ctx, ws)
 	}
 }
 
@@ -658,9 +675,12 @@ func (w *Watcher) processAll(ctx context.Context) {
 	}
 	w.mu.Unlock()
 
+	touched := map[string]bool{}
 	for _, col := range cols {
-		w.scanCollection(ctx, col)
+		w.scanCollectionNoMounts(ctx, col)
+		touched[col.workspaceHash] = true
 	}
+	w.resolveExpressMountsOnce(ctx, touched)
 }
 
 // watchDir registers an fsnotify watch on dir unless it is already watched.
@@ -787,6 +807,13 @@ func (w *Watcher) recordStartupAdmission(col watchedCollection, path string) {
 }
 
 func (w *Watcher) scanCollection(ctx context.Context, col watchedCollection) {
+	w.scanCollectionNoMounts(ctx, col)
+	w.resolveExpressMounts(ctx, col.workspaceHash)
+}
+
+// scanCollectionNoMounts is scanCollection without the Express mount pass, so
+// a tick that touches several collections of one workspace runs the pass once.
+func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollection) {
 	w.warmFileCacheFromDB(ctx, col)
 	col = col.withRealRoot()
 
@@ -850,7 +877,6 @@ func (w *Watcher) scanCollection(ctx context.Context, col watchedCollection) {
 	}
 
 	w.resolveRubyCrossFileCalls(ctx, col)
-	w.resolveExpressMounts(ctx, col.workspaceHash)
 }
 
 // sweepMissingDocuments deletes documents (plus their chunks, synthetic symbol
@@ -1968,6 +1994,15 @@ func (w *Watcher) deleteStaleSymbolSpanDocs(ctx context.Context, col watchedColl
 // that were not admitted, reconciling orphans left by earlier index runs or by
 // files that became gitignored/oversized/deleted.
 func (w *Watcher) ReextractEdgesForWorkspace(ctx context.Context, workspaceHash string) int {
+	count := w.reextractEdges(ctx, workspaceHash)
+	if w.graphRegistry != nil {
+		w.resolveExpressMounts(ctx, workspaceHash)
+	}
+	return count
+}
+
+// reextractEdges is ReextractEdgesForWorkspace without the Express mount pass.
+func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) int {
 	if w.graphRegistry == nil {
 		return 0
 	}
@@ -2053,7 +2088,6 @@ func (w *Watcher) ReextractEdgesForWorkspace(ctx context.Context, workspaceHash 
 	if sweepSafe {
 		w.sweepOrphanGraphRows(ctx, workspaceHash, admitted)
 	}
-	w.resolveExpressMounts(ctx, workspaceHash)
 	return count
 }
 

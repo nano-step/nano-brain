@@ -150,8 +150,8 @@ func expressRegistration(bt *gotreesitter.BoundTree, call, args *gotreesitter.No
 		return nil
 	}
 	reg := map[string]any{"type": "mount", "path": path, "receiver": receiver}
-	if !literal {
-		if file == "" || !expressDynamicPrefixArg(first, lang) {
+	if !literal && tsCountArgs(args, lang) > 1 {
+		if !expressDynamicPrefixArg(first, lang) {
 			return nil
 		}
 		reg["dynamic"] = true

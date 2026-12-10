@@ -82,6 +82,13 @@ func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, conten
 		}
 	}
 
+	addRegistration := func(n, argsNode *gotreesitter.Node, method, receiver string) {
+		if reg := expressRegistration(bt, n, argsNode, lang, method, receiver, imports, ic, relFile, conditionals); reg != nil {
+			reg["line"] = lineForByte(content, n.StartByte())
+			registrations = append(registrations, reg)
+		}
+	}
+
 	extractHTTP := func(n *gotreesitter.Node) {
 		method := tsExtractHTTPMethod(bt, n, lang)
 		if method == "" || strings.HasPrefix(method, "<") {
@@ -99,6 +106,7 @@ func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, conten
 		// tsExtractPath would otherwise misread the middleware reference as an
 		// (unresolvable) path argument and skip the call entirely.
 		if method == "USE" && tsCountArgs(argsNode, lang) == 1 {
+			addRegistration(n, argsNode, method, receiver)
 			arg := tsArgNode(argsNode, lang, 0)
 			if arg == nil {
 				return
@@ -126,10 +134,7 @@ func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, conten
 			return
 		}
 
-		if reg := expressRegistration(bt, n, argsNode, lang, method, receiver, imports, ic, relFile, conditionals); reg != nil {
-			reg["line"] = lineForByte(content, n.StartByte())
-			registrations = append(registrations, reg)
-		}
+		addRegistration(n, argsNode, method, receiver)
 
 		path := tsExtractPath(bt, n, lang)
 		if path == "" {

@@ -1,6 +1,9 @@
 package graph
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // ExpressRegistrationsKind marks the per-file aggregate edge the Express
 // extractor emits. Route and mount registrations live in one edge per file
@@ -95,14 +98,24 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 	}
 	routes, mounts := expressRegistrations(live)
 
+	byFile := map[string][]expressMount{}
+	byLocal := map[string][]expressMount{}
+	for _, m := range mounts {
+		if m.toFile != "" {
+			byFile[m.toFile] = append(byFile[m.toFile], m)
+		}
+		if m.toLocal != "" {
+			k := m.from.file + "\x00" + m.toLocal
+			byLocal[k] = append(byLocal[k], m)
+		}
+	}
 	incoming := func(n mountNode, unresolved bool) []expressMount {
 		var out []expressMount
-		for _, m := range mounts {
-			if m.unresolved != unresolved {
-				continue
-			}
-			if (m.toFile != "" && m.toFile == n.file) || (m.toLocal != "" && m.from.file == n.file && m.toLocal == n.receiver) {
-				out = append(out, m)
+		for _, list := range [][]expressMount{byFile[n.file], byLocal[n.file+"\x00"+n.receiver]} {
+			for _, m := range list {
+				if m.unresolved == unresolved {
+					out = append(out, m)
+				}
 			}
 		}
 		return out
@@ -121,7 +134,7 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 			return []string{""}, false
 		}
 		if depth >= maxMountDepth || onPath[n] {
-			return nil, false
+			return nil, true
 		}
 		onPath[n] = true
 		defer delete(onPath, n)
@@ -149,10 +162,20 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 	type routeKey struct{ key, handler string }
 	var joinable []routeKey
 	seenLink := map[string]bool{}
+	type walked struct {
+		prefixes   []string
+		unresolved bool
+	}
+	walkCache := map[mountNode]walked{}
 	for _, r := range routes {
-		capped = false
-		prefixes, unresolved := walk(r.node, 0, map[mountNode]bool{})
-		unresolved = unresolved || capped
+		w, ok := walkCache[r.node]
+		if !ok {
+			capped = false
+			p, u := walk(r.node, 0, map[mountNode]bool{})
+			w = walked{p, u || capped}
+			walkCache[r.node] = w
+		}
+		prefixes, unresolved := w.prefixes, w.unresolved
 
 		linkFile := ""
 		if i := strings.LastIndex(r.ref, "::"); i > 0 {
@@ -220,6 +243,17 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 		}
 	}
 
+	type joinRoute struct {
+		key  string
+		segs []string
+	}
+	buckets := map[string][]joinRoute{}
+	for _, rk := range joinable {
+		sp := strings.IndexByte(rk.key, ' ')
+		segs := strings.Split(strings.Trim(rk.key[sp+1:], "/"), "/")
+		b := rk.key[:sp] + "\x00" + strconv.Itoa(len(segs))
+		buckets[b] = append(buckets[b], joinRoute{rk.key, segs})
+	}
 	seenJoin := map[string]bool{}
 	for _, c := range callers {
 		callSegs := splitCallerURL(metaString(c.Metadata, "url"))
@@ -229,21 +263,22 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 		method := metaString(c.Metadata, "method")
 		best := -1
 		var matched []string
-		for _, rk := range joinable {
-			sp := strings.IndexByte(rk.key, ' ')
-			rMethod, rPath := rk.key[:sp], rk.key[sp+1:]
-			if rMethod != method && rMethod != "ALL" {
-				continue
-			}
-			cost, ok := matchSegments(strings.Split(strings.Trim(rPath, "/"), "/"), callSegs)
-			if !ok {
-				continue
-			}
-			if best == -1 || cost < best {
-				best, matched = cost, nil
-			}
-			if cost == best {
-				matched = append(matched, rk.key)
+		methods := []string{method}
+		if method != "ALL" {
+			methods = append(methods, "ALL")
+		}
+		for _, m := range methods {
+			for _, rk := range buckets[m+"\x00"+strconv.Itoa(len(callSegs))] {
+				cost, ok := matchSegments(rk.segs, callSegs)
+				if !ok {
+					continue
+				}
+				if best == -1 || cost < best {
+					best, matched = cost, nil
+				}
+				if cost == best {
+					matched = append(matched, rk.key)
+				}
 			}
 		}
 		for _, key := range matched {

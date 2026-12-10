@@ -8,6 +8,17 @@ import (
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 )
 
+const insertDerivedEdgeSQL = `INSERT INTO graph_edges (workspace_id, source_node_id, target_node_id, edge_type, source_file_id, metadata)
+VALUES (
+    ensure_workspace_short_id($1::text),
+    intern_graph_node($2::text),
+    intern_graph_node($3::text),
+    $4,
+    intern_graph_node($5::text),
+    $6
+)
+ON CONFLICT (workspace_id, source_node_id, target_node_id, edge_type) DO NOTHING`
+
 func isScriptFile(path string) bool {
 	switch filepath.Ext(path) {
 	case ".js", ".jsx", ".ts", ".tsx":
@@ -71,7 +82,7 @@ func (w *Watcher) resolveExpressMounts(ctx context.Context, workspaceHash string
 		return
 	}
 	var edges []graph.Edge
-	hasRegistrations, hasScriptRoutes := false, false
+	aggregated, routeFiles := map[string]bool{}, map[string]bool{}
 	for rows.Next() {
 		var ge sqlc.GraphEdgeView
 		if err := rows.Scan(&ge.SourceNode, &ge.TargetNode, &ge.EdgeType, &ge.SourceFile, &ge.Metadata); err != nil {
@@ -83,9 +94,11 @@ func (w *Watcher) resolveExpressMounts(ctx context.Context, workspaceHash string
 		edges = append(edges, e)
 		switch e.Kind {
 		case graph.EdgeContains:
-			hasRegistrations = true
+			aggregated[e.SourceFile] = true
 		case graph.EdgeHTTP:
-			hasScriptRoutes = hasScriptRoutes || isScriptFile(e.SourceFile)
+			if isScriptFile(e.SourceFile) && e.Metadata["derived"] != graph.ExpressMountMarker {
+				routeFiles[e.SourceFile] = true
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -96,8 +109,13 @@ func (w *Watcher) resolveExpressMounts(ctx context.Context, workspaceHash string
 	rows.Close()
 
 	// Workspaces indexed before registrations existed skip unchanged files, so
-	// they have routes but no aggregates. Re-extract once per process.
-	if !hasRegistrations && hasScriptRoutes && w.markExpressBackfill(workspaceHash) {
+	// some route files have no aggregate (a changed file may already have one
+	// while its unchanged siblings do not). Re-extract once per process.
+	missing := false
+	for f := range routeFiles {
+		missing = missing || !aggregated[f]
+	}
+	if missing && w.markExpressBackfill(workspaceHash) {
 		log.Info().Msg("express mounts: re-extracting graph edges for pre-existing routes")
 		w.ReextractEdgesForWorkspace(ctx, workspaceHash)
 		return
@@ -120,18 +138,29 @@ func (w *Watcher) resolveExpressMounts(ctx context.Context, workspaceHash string
 	}
 
 	tq := sqlc.New(tx)
-	for _, group := range [][]graph.Edge{res.MountUpdates, res.Routes, res.Joins, res.FileLinks} {
+	for _, e := range res.MountUpdates {
+		meta, _ := buildEdgeMetadata(e)
+		if err := tq.UpsertGraphEdge(ctx, sqlc.UpsertGraphEdgeParams{
+			WorkspaceHash: workspaceHash,
+			SourceNode:    e.SourceNode,
+			TargetNode:    e.TargetNode,
+			EdgeType:      string(e.Kind),
+			SourceFile:    e.SourceFile,
+			Metadata:      meta,
+		}); err != nil {
+			log.Warn().Err(err).Str("edge", e.SourceNode+"->"+e.TargetNode).Msg("express mounts: upsert failed")
+			return
+		}
+	}
+	// Derived rows never overwrite an edge another extractor owns: the identity
+	// (workspace, source, target, type) ignores the source file, so on a clash
+	// the real edge, its metadata and its owner file stay as they are.
+	for _, group := range [][]graph.Edge{res.Routes, res.Joins, res.FileLinks} {
 		for _, e := range group {
 			meta, _ := buildEdgeMetadata(e)
-			if err := tq.UpsertGraphEdge(ctx, sqlc.UpsertGraphEdgeParams{
-				WorkspaceHash: workspaceHash,
-				SourceNode:    e.SourceNode,
-				TargetNode:    e.TargetNode,
-				EdgeType:      string(e.Kind),
-				SourceFile:    e.SourceFile,
-				Metadata:      meta,
-			}); err != nil {
-				log.Warn().Err(err).Str("edge", e.SourceNode+"->"+e.TargetNode).Msg("express mounts: upsert failed")
+			if _, err := tx.ExecContext(ctx, insertDerivedEdgeSQL,
+				workspaceHash, e.SourceNode, e.TargetNode, string(e.Kind), e.SourceFile, meta); err != nil {
+				log.Warn().Err(err).Str("edge", e.SourceNode+"->"+e.TargetNode).Msg("express mounts: insert failed")
 				return
 			}
 		}

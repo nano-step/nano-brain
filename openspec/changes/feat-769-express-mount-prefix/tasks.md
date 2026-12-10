@@ -11,6 +11,7 @@
 - [x] 3.1 `resolveExpressMounts` wired after the Ruby pass (scan + reextract + file event)
 - [x] 3.2 `BuildFlow` continues integration leaf into joined handler
 - [x] 3.3 Integration test against `nanobrain_test`
+- [x] 3.5 Review round 2 (independent reviewer): same-file dynamic mounts, use(router), per-file backfill detection, template segment literals, collision-safe derived writes, unresolved on cycle/depth, one pass per tick and bucketed matching
 - [x] 3.4 Review round 1: per-file registration aggregate, root paths, unresolved ancestry, aliased flag, canonical handler in flowchart readers, one-time backfill
 
 ## 4. Validation

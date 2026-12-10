@@ -51,19 +51,53 @@ func matchSegments(route, caller []string) (int, bool) {
 	}
 	cost := 0
 	for i, rs := range route {
-		param := strings.HasPrefix(rs, ":") || rs == "*"
-		tmpl := strings.Contains(caller[i], wildcardSeg)
-		switch {
-		case param && tmpl, rs == caller[i]:
-		case param:
-			cost++
-		case tmpl:
-			cost += 2
-		default:
+		c, ok := matchSegment(rs, caller[i])
+		if !ok {
 			return 0, false
 		}
+		cost += c
 	}
 	return cost, true
+}
+
+// matchSegment compares one route segment with one caller segment. A caller
+// segment holding wildcards ("foo-${id}") must still agree with the route on
+// the literal text around them: a pure wildcard guesses at a static segment
+// (cost 2), a param swallows it (0, or 1 when the segment is mixed).
+func matchSegment(rs, cs string) (int, bool) {
+	param := strings.HasPrefix(rs, ":") || rs == "*"
+	parts := strings.Split(cs, wildcardSeg)
+	if len(parts) == 1 {
+		switch {
+		case rs == cs:
+			return 0, true
+		case param:
+			return 1, true
+		}
+		return 0, false
+	}
+	pure := strings.Trim(cs, wildcardSeg) == ""
+	if param {
+		if pure {
+			return 0, true
+		}
+		return 1, true
+	}
+	if !strings.HasPrefix(rs, parts[0]) {
+		return 0, false
+	}
+	rest := rs[len(parts[0]):]
+	for _, mid := range parts[1 : len(parts)-1] {
+		i := strings.Index(rest, mid)
+		if i < 0 {
+			return 0, false
+		}
+		rest = rest[i+len(mid):]
+	}
+	if !strings.HasSuffix(rest, parts[len(parts)-1]) {
+		return 0, false
+	}
+	return 2, true
 }
 
 func metaString(m map[string]any, k string) string {

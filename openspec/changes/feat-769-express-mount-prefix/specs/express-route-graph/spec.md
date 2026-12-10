@@ -31,3 +31,24 @@ With the express framework detected, the indexer SHALL write an http edge keyed 
 #### Scenario: Flow continues into the handler
 - **WHEN** `memory_flow` starts at a function that calls a mounted route URL
 - **THEN** the chain continues from the integration node into that route's handler
+
+#### Scenario: Prefixless use passes the parent mount down
+- GIVEN `app.use('/api', index)` and, in the index router, `router.use(child)`
+- WHEN the child router defines `GET /x`
+- THEN the route is keyed `GET /api/x`
+
+#### Scenario: Dynamic prefix on a same-file router
+- GIVEN `app.use(prefix, router)` where `router` is declared in the same file
+- THEN its routes keep the router-local key and are flagged `mount: "unresolved"`
+
+#### Scenario: Mount cycle or depth limit
+- WHEN a route is only reachable through a mount cycle or a chain deeper than the limit
+- THEN the route keeps its local key and is flagged `mount: "unresolved"`
+
+#### Scenario: Template segment with literal text
+- GIVEN the caller `/items/foo-${id}`
+- THEN it joins `GET /items/foo-123` and does not join `GET /items/bar-123`
+
+#### Scenario: Derived edges never replace real edges
+- GIVEN a real edge with the same source, target and type as a derived route edge
+- THEN the real edge keeps its metadata and owner file across repeated passes and across deletion of the router file's edges

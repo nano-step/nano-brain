@@ -20,7 +20,19 @@ Derived edges are deleted by the `derived` metadata marker and rebuilt in one tr
 A mount is unresolved when the prefix is not a static string or the `use` sits inside a conditional. Unresolved ancestry propagates: a route under a static child mount of a dynamic parent is flagged too and gets no shorter, wrong URL (a prefix walk that reaches a node with only unresolved incoming mounts does not treat it as a root). Such routes keep the local key and the legacy edge is re-upserted with `mount: "unresolved"`. A route reachable only under mount prefixes gets its legacy edge flagged `mount: "aliased"`; direct lookups of the local key still work, but caller flows skip aliased edges so a caller of `/data` does not land in a router mounted at `/items`. Routes never mounted by anyone are unchanged and unflagged. Derived prefixes are capped at 64 per route (capped routes are flagged unresolved).
 
 ### 5b. Upgrade path
-Workspaces indexed before this change have routes but no registration aggregates, and unchanged files skip extraction. The pass detects that (script-file http edges, no aggregates) and runs `ReextractEdgesForWorkspace` once per process, then composes.
+Workspaces indexed before this change have routes but no registration aggregates, and unchanged files skip extraction. The pass compares the script files that own http edges with the files that own an aggregate; if any route file has none (a mixed workspace, where a changed file is already upgraded but its unchanged siblings are not) it runs `ReextractEdgesForWorkspace` once per process, then composes.
+
+### 5c. Mount forms and exhausted walks (review round 2)
+- `use(router)` with one argument is a static empty-prefix mount, so a prefixless parent passes its own prefix down to the child.
+- A dynamic prefix on a same-file router is kept as a mount and flagged `unresolved`, like an imported one.
+- A prefix walk that hits a cycle or the depth limit reports unresolved ancestry instead of silently returning nothing.
+- A caller segment that mixes literals and wildcards (`foo-${id}`, `${name}.png`) must agree with the route on the literal prefix, suffix and in-between text; a pure wildcard still guesses at a static segment, a `:param` swallows either.
+
+### 5d. Writing derived edges
+Derived rows are inserted with `ON CONFLICT DO NOTHING`. The edge identity ignores the source file, so on a clash with a real edge (same key and handler registered in the app file and under a mount) the real edge keeps its metadata and its owner file, and the next pass deleting marker-tagged rows cannot take it away. Only the legacy `mount` flag update still goes through the upsert, because that is a deliberate edit of an edge the extractor owns.
+
+### 5e. Cost
+The pass runs once per workspace per watcher tick, after all scans and contextual re-extraction of that tick (`processDirty`, `processAll`); `scanCollection` and `ReextractEdgesForWorkspace` still run it themselves for direct callers. Mounts are indexed by target file and by local router name, prefix walks are memoized per (file, receiver), and callers are matched only against routes bucketed by method and segment count.
 
 ### 6. http_call join
 Normalized key = METHOD + path with query/fragment stripped, scheme+host stripped, a leading template-only segment (`${BASE}`) dropped. Segment match: route `:name` matches anything; caller `${...}` / `<var:...>` matches anything; otherwise equal. Among matches only those with the fewest route params survive (static `/items/data` beats `/items/:id`). Equal strings need no edge (same node). Otherwise a `reconcile` edge caller-target -> route key is written, so `memory_impact(in)` from the handler reaches the caller within 3 hops. `BuildFlow` follows integration target -> (reconcile) -> http edge -> handler.

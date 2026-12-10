@@ -344,3 +344,94 @@ func TestResolveExpressMounts_MountedLegacyKeysAreAliased(t *testing.T) {
 		t.Errorf("only mounted routes are aliased, got %v", aliased)
 	}
 }
+
+func mountMarks(res graph.ExpressMountResult) map[string]string {
+	out := map[string]string{}
+	for _, e := range res.MountUpdates {
+		out[e.SourceNode+" -> "+e.TargetNode] = metaOf(e, "mount")
+	}
+	return out
+}
+
+func metaOf(e graph.Edge, k string) string {
+	s, _ := e.Metadata[k].(string)
+	return s
+}
+
+func TestResolveExpressMounts_SameFileDynamicPrefixIsUnresolved(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js": "import express from 'express';\nconst app = express();\nconst router = express.Router();\nrouter.get('/data', getData);\napp.use(prefix, router);\n",
+	}))
+	if got := mountMarks(res)["GET /data -> getData"]; got != "unresolved" {
+		t.Fatalf("same-file router under a dynamic prefix must be flagged unresolved, got %q (%v)", got, mountMarks(res))
+	}
+	if len(res.Routes) != 0 {
+		t.Errorf("no derived route expected, got %+v", res.Routes)
+	}
+}
+
+func TestResolveExpressMounts_PrefixlessUseKeepsParentMount(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js":          "import express from 'express';\nimport index from './routes';\nconst app = express();\napp.use('/api', index);\n",
+		"api/routes/index.js": "import express from 'express';\nconst child = require('./items');\nconst router = express.Router();\nrouter.use(child);\nexport default router;\n",
+		"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nfunction getX(req, res) {}\nrouter.get('/x', getX);\nexport default router;\n",
+	}))
+	if got := derivedHandlers(res, "GET /api/x"); len(got) != 1 || got[0] != "api/routes/items.js::getX" {
+		t.Fatalf("use(child) must pass the parent's /api prefix down, got %v", got)
+	}
+}
+
+func joinTargets(res graph.ExpressMountResult) []string {
+	var out []string
+	for _, e := range res.Joins {
+		out = append(out, e.SourceNode+" => "+e.TargetNode)
+	}
+	return out
+}
+
+func TestResolveExpressMounts_TemplateSegmentLiteralsMustAgree(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js": "import express from 'express';\nconst app = express();\napp.get('/items/bar-123', barItem);\napp.get('/items/foo-123', fooItem);\napp.get('/files/a.png', pngFile);\napp.get('/files/a.jpg', jpgFile);\n",
+		"web/a.js":   "import axios from 'axios';\nexport function f(id) { return axios.get(`/items/foo-${id}`); }\nexport function g(name) { return axios.get(`/files/${name}.png`); }\n",
+	}))
+	got := joinTargets(res)
+	want := map[string]bool{"GET /items/foo-${id} => GET /items/foo-123": true, "GET /files/${name}.png => GET /files/a.png": true}
+	if len(got) != len(want) {
+		t.Fatalf("joins = %v, want only the compatible ones", got)
+	}
+	for _, j := range got {
+		if !want[j] {
+			t.Errorf("unexpected join %q (all: %v)", j, got)
+		}
+	}
+}
+
+func TestResolveExpressMounts_MountCycleIsUnresolved(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/a.js": "import express from 'express';\nconst router = express.Router();\nconst b = require('./b');\nrouter.use('/b', b);\nexport default router;\n",
+		"api/b.js": "import express from 'express';\nconst router = express.Router();\nconst a = require('./a');\nrouter.use('/a', a);\nrouter.get('/x', getX);\nexport default router;\n",
+	}))
+	if got := mountMarks(res)["GET /x -> getX"]; got != "unresolved" {
+		t.Fatalf("a route only reachable through a cycle must be flagged unresolved, got %q", got)
+	}
+}
+
+func TestResolveExpressMounts_DepthLimitIsUnresolved(t *testing.T) {
+	files := map[string]string{
+		"api/app.js": "import express from 'express';\nimport r0 from './r0';\nconst app = express();\napp.use('/p', r0);\n",
+	}
+	const levels = 10
+	for i := 0; i < levels; i++ {
+		body := "import express from 'express';\nconst router = express.Router();\nexport default router;\n"
+		if i < levels-1 {
+			body = "import express from 'express';\nimport next from './r" + string(rune('0'+i+1)) + "';\nconst router = express.Router();\nrouter.use('/n', next);\nexport default router;\n"
+		} else {
+			body = "import express from 'express';\nconst router = express.Router();\nrouter.get('/leaf', getLeaf);\nexport default router;\n"
+		}
+		files["api/r"+string(rune('0'+i))+".js"] = body
+	}
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, files))
+	if got := mountMarks(res)["GET /leaf -> getLeaf"]; got != "unresolved" {
+		t.Fatalf("a route past the depth limit must be flagged unresolved, got %q", got)
+	}
+}

@@ -3,7 +3,9 @@
 package watcher
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -221,4 +223,137 @@ func TestExpressMountPrefixResolution(t *testing.T) {
 			}
 		}
 	})
+}
+
+type mountFixture struct {
+	w    *Watcher
+	q    *sqlc.Queries
+	db   *sql.DB
+	ws   string
+	root string
+}
+
+func newMountFixture(t *testing.T, files map[string]string, logger zerolog.Logger) mountFixture {
+	t.Helper()
+	pool := testutil.SetupTestDB(t)
+	db := stdlib.OpenDBFromPool(pool)
+	t.Cleanup(func() { _ = db.Close() })
+	q := sqlc.New(db)
+	root := t.TempDir()
+	writeFixture(t, root, files)
+	ws, err := storage.WorkspaceHash(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.UpsertWorkspace(context.Background(), sqlc.UpsertWorkspaceParams{Hash: ws, Path: root, Name: "express-mounts-fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	expressEx, err := graph.NewExpressExtractor(zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	integEx, err := graph.NewJSIntegrationExtractor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(db, q, logger, config.Config{Storage: config.StorageConfig{MaxFileSize: 1 << 20}}).
+		WithGraphRegistry(graph.NewRegistry(expressEx, integEx), q).
+		WithFrameworkDetector(graph.NewFrameworkDetector(graph.DefaultRules))
+	if err := w.WatchWithFilter("code", root, ws, "**/*", nil, []string{".js"}); err != nil {
+		t.Fatal(err)
+	}
+	return mountFixture{w, q, db, ws, root}
+}
+
+const mountLogMsg = "express mount resolution complete"
+
+func TestExpressMountPassRunsOncePerTick(t *testing.T) {
+	var buf bytes.Buffer
+	f := newMountFixture(t, map[string]string{
+		"api/package.json":    `{"dependencies":{"express":"^4.18.0"}}`,
+		"api/app.js":          "import express from 'express';\nimport itemsRouter from './routes/items';\nconst app = express();\napp.use('/api/v1/items', itemsRouter);\n",
+		"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nrouter.get('/data', getData);\nexport default router;\n",
+	}, zerolog.New(&buf))
+	ctx := context.Background()
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	buf.Reset()
+
+	writeFixture(t, f.root, map[string]string{"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nrouter.get('/data', getData);\nrouter.get('/more', getMore);\nexport default router;\n"})
+	f.w.handleFSEventForTest(ctx, filepath.Join(f.root, "api/routes/items.js"), fsnotify.Write)
+
+	if n := strings.Count(buf.String(), mountLogMsg); n != 1 {
+		t.Fatalf("mount pass ran %d times in one tick (scan + contextual re-extract), want 1:\n%s", n, buf.String())
+	}
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/v1/items/more"); len(got) != 1 {
+		t.Errorf("tick did not compose the new route: %v", got)
+	}
+}
+
+func TestExpressMountBackfillsMixedWorkspace(t *testing.T) {
+	f := newMountFixture(t, map[string]string{
+		"api/package.json":    `{"dependencies":{"express":"^4.18.0"}}`,
+		"api/app.js":          "import express from 'express';\nimport itemsRouter from './routes/items';\nconst app = express();\napp.use('/api/v1/items', itemsRouter);\n",
+		"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nfunction getData(req, res) {}\nrouter.get('/data', getData);\nexport default router;\n",
+	}, zerolog.Nop())
+	ctx := context.Background()
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/v1/items/data"); len(got) != 1 {
+		t.Fatalf("setup: %v", got)
+	}
+
+	// Mixed state: app.js is upgraded (has its aggregate), items.js still has only
+	// its pre-upgrade http edge.
+	if _, err := f.db.ExecContext(ctx, `DELETE FROM graph_edges ge USING graph_nodes sf
+		WHERE ge.workspace_id = resolve_workspace_short_id($1) AND ge.source_file_id = sf.id
+		  AND (ge.metadata->>'derived' = 'express-mount'
+		    OR (ge.metadata->>'kind' = 'express_registrations' AND sf.node_key = 'api/routes/items.js'))`, f.ws); err != nil {
+		t.Fatal(err)
+	}
+	f.w.mu.Lock()
+	f.w.expressBackfilled = nil
+	f.w.mu.Unlock()
+
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/v1/items/data"); len(got) != 1 {
+		t.Errorf("unchanged router file was never backfilled: %v", got)
+	}
+}
+
+func TestExpressMountDerivedEdgesKeepRealEdges(t *testing.T) {
+	f := newMountFixture(t, map[string]string{
+		"api/package.json":    `{"dependencies":{"express":"^4.18.0"}}`,
+		"api/app.js":          "import express from 'express';\nimport itemsRouter from './routes/items';\nconst app = express();\napp.get('/api/v1/items/data', ctrl.list);\napp.use('/api/v1/items', itemsRouter);\n",
+		"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nrouter.get('/data', ctrl.list);\nexport default router;\n",
+	}, zerolog.Nop())
+	ctx := context.Background()
+	realEdge := func() *graph.Edge {
+		for _, e := range workspaceEdges(t, f.q, f.ws) {
+			e := e
+			if e.Kind == graph.EdgeHTTP && e.SourceNode == "GET /api/v1/items/data" && e.TargetNode == "ctrl.list" {
+				return &e
+			}
+		}
+		return nil
+	}
+	check := func(when string) {
+		t.Helper()
+		e := realEdge()
+		if e == nil {
+			t.Fatalf("%s: the real app.js route edge is gone", when)
+		}
+		if e.Metadata["derived"] != nil || e.SourceFile != "api/app.js" {
+			t.Errorf("%s: real edge was taken over by the derived pass: source_file=%s metadata=%v", when, e.SourceFile, e.Metadata)
+		}
+	}
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	check("first pass")
+	f.w.resolveExpressMounts(ctx, f.ws)
+	f.w.resolveExpressMounts(ctx, f.ws)
+	check("repeated passes")
+
+	if err := f.q.DeleteGraphEdgesByFile(ctx, sqlc.DeleteGraphEdgesByFileParams{WorkspaceHash: f.ws, SourceFile: "api/routes/items.js"}); err != nil {
+		t.Fatal(err)
+	}
+	f.w.resolveExpressMounts(ctx, f.ws)
+	check("after the router file's edges were deleted")
 }

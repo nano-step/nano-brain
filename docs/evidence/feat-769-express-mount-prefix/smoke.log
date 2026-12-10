@@ -1,5 +1,5 @@
-== server up on :3199 (pid 11154)
-== init: {"workspace_hash":"9057b57373c61c720a23d085f930e24142dfee495d5c40657b42e566ab1c5d8e","root_path":"<tmp>/express-mounts-fixture","name":"express-mounts-fixture","agents_snippet":"## nano-brain Access\n\nnano-brain workspace: 9057b57373c61c720a23d085f930e24142dfee495d5c40657b42e566ab1c5d8e\nnano-brain is accessed via CLI: `npx nano-brain \u003ccommand\u003e`."}
+== server up on :3199 (pid 92851)
+== init: {"workspace_hash":"382f3566296e2714414fda75c5bd404e05994203c2195b9a88018bb32eeb4472","root_path":"<tmp>/express-mounts-fixture","name":"express-mounts-fixture","agents_snippet":"## nano-brain Access\n\nnano-brain workspace: 382f3566296e2714414fda75c5bd404e05994203c2195b9a88018bb32eeb4472\nnano-brain is accessed via CLI: `npx nano-brain \u003ccommand\u003e`."}
 == waiting for the watcher to index
 == 1. distinct routes, own handler only
 {"entry":"GET /api/v1/items/data","handlers":["api/routes/items.js::getItemsData"]}
