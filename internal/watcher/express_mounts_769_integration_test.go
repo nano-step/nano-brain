@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -473,5 +474,95 @@ func TestExpressMountDerivedImportsEdgeKeepsRealImportsEdge(t *testing.T) {
 	check("after the router file's edges were deleted")
 	if n := derivedEdgeCount(t, f.q, f.ws); n != 0 {
 		t.Errorf("%d derived rows survived deletion of the router file's edges", n)
+	}
+}
+
+const failMiddlewareInserts = `
+CREATE OR REPLACE FUNCTION zz_fail_middleware() RETURNS trigger AS $$
+BEGIN RAISE EXCEPTION 'injected persistence failure'; END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER zz_fail_middleware BEFORE INSERT ON graph_edges
+FOR EACH ROW WHEN (NEW.edge_type = 'middleware') EXECUTE FUNCTION zz_fail_middleware();`
+
+func injectPersistenceFailure(t *testing.T, db *sql.DB) (restore func()) {
+	t.Helper()
+	if _, err := db.ExecContext(context.Background(), failMiddlewareInserts); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if _, err := db.ExecContext(context.Background(), `DROP TRIGGER zz_fail_middleware ON graph_edges`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestExpressMountDoesNotRecordVersionAfterPersistenceFailure(t *testing.T) {
+	old := expressBackfillRetry
+	expressBackfillRetry = 0
+	t.Cleanup(func() { expressBackfillRetry = old })
+
+	var buf bytes.Buffer
+	f := newMountFixture(t, mountOnlyFiles, zerolog.New(&buf))
+	ctx := context.Background()
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	deleteMountState(t, f.db, f.ws, "sf.node_key = 'api/routes/index.js'")
+
+	restore := injectPersistenceFailure(t, f.db)
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Fatal("a file whose edges could not be persisted must not let the upgrade record the extraction version")
+	}
+	if !strings.Contains(buf.String(), "express mounts: file could not be re-extracted") {
+		t.Errorf("failing path was not logged at warn level:\n%s", buf.String())
+	}
+
+	restore()
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if !f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Error("the next pass must retry and record the version")
+	}
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/x"); len(got) != 1 {
+		t.Errorf("retry did not restore the mounted route: %v", got)
+	}
+}
+
+func TestExpressMountBackfillBacksOffBetweenFailures(t *testing.T) {
+	oldBase, oldMax := expressBackfillRetry, expressBackfillMax
+	expressBackfillRetry, expressBackfillMax = time.Hour, 100*time.Hour
+	t.Cleanup(func() { expressBackfillRetry, expressBackfillMax = oldBase, oldMax })
+
+	var buf bytes.Buffer
+	f := newMountFixture(t, mountOnlyFiles, zerolog.New(&buf))
+	ctx := context.Background()
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	deleteMountState(t, f.db, f.ws, "sf.node_key = 'api/routes/index.js'")
+	injectPersistenceFailure(t, f.db)
+
+	attempts := func() int {
+		return strings.Count(buf.String(), "re-extracting graph edges for the Express extraction upgrade")
+	}
+	failures := func() int {
+		f.w.mu.Lock()
+		defer f.w.mu.Unlock()
+		return f.w.expressBackfill[f.ws].failures
+	}
+
+	f.w.resolveExpressMounts(ctx, f.ws)
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if attempts() != 1 || failures() != 1 {
+		t.Fatalf("second pass inside the backoff window must not retry: attempts=%d failures=%d", attempts(), failures())
+	}
+
+	for want := 2; want <= 3; want++ {
+		f.w.mu.Lock()
+		f.w.expressBackfill[f.ws].last = time.Now().Add(-expressBackfillDelay(want-1) - time.Minute)
+		f.w.mu.Unlock()
+		f.w.resolveExpressMounts(ctx, f.ws)
+		if failures() != want || attempts() != want {
+			t.Fatalf("after the window elapsed: attempts=%d failures=%d, want %d", attempts(), failures(), want)
+		}
+	}
+	if expressBackfillDelay(3) != 4*time.Hour {
+		t.Errorf("delay after 3 failures = %v, want 4h", expressBackfillDelay(3))
 	}
 }

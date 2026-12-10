@@ -30,8 +30,32 @@ const (
 	expressVersionKind       = "express_extraction_version"
 )
 
-// expressBackfillRetry limits how often a failed upgrade is retried.
-var expressBackfillRetry = time.Minute
+// A failed upgrade is retried with exponential backoff: base, 2*base, 4*base
+// ... capped at expressBackfillMax. Variables so tests can shorten them.
+var (
+	expressBackfillRetry = time.Minute
+	expressBackfillMax   = time.Hour
+)
+
+// expressBackfillDelay is how long to wait before the next attempt after the
+// given number of consecutive failed attempts.
+func expressBackfillDelay(failures int) time.Duration {
+	d := expressBackfillRetry
+	for i := 1; i < failures && d < expressBackfillMax; i++ {
+		d *= 2
+	}
+	if d > expressBackfillMax {
+		d = expressBackfillMax
+	}
+	return d
+}
+
+const maxLoggedBackfillFailures = 20
+
+type expressBackfillState struct {
+	last     time.Time
+	failures int
+}
 
 const recordExpressVersionSQL = `INSERT INTO graph_edges (workspace_id, source_node_id, target_node_id, edge_type, source_file_id, metadata)
 VALUES (
@@ -74,26 +98,47 @@ func (w *Watcher) recordExpressExtraction(ctx context.Context, workspaceHash str
 // upgradeExpressExtraction runs the one-off full re-extraction for a workspace
 // behind the current version. The version is recorded only by a complete run
 // (see reextractEdges), so a failed or partial attempt is retried on a later
-// pass, at most once per expressBackfillRetry.
+// pass, with exponential backoff between attempts (expressBackfillDelay).
 func (w *Watcher) upgradeExpressExtraction(ctx context.Context, workspaceHash string) {
 	if w.expressVersionCurrent(ctx, workspaceHash) {
 		return
 	}
 	w.mu.Lock()
-	if w.expressBackfillAt == nil {
-		w.expressBackfillAt = make(map[string]time.Time)
+	if w.expressBackfill == nil {
+		w.expressBackfill = make(map[string]*expressBackfillState)
 	}
-	if last, ok := w.expressBackfillAt[workspaceHash]; ok && time.Since(last) < expressBackfillRetry {
+	st := w.expressBackfill[workspaceHash]
+	if st == nil {
+		st = &expressBackfillState{}
+		w.expressBackfill[workspaceHash] = st
+	}
+	if st.failures > 0 && time.Since(st.last) < expressBackfillDelay(st.failures) {
 		w.mu.Unlock()
 		return
 	}
-	w.expressBackfillAt[workspaceHash] = time.Now()
+	st.last = time.Now()
 	w.mu.Unlock()
 
 	w.logger.Info().Str("workspace", workspaceHash).Msg("express mounts: re-extracting graph edges for the Express extraction upgrade")
-	if _, complete := w.reextractEdges(ctx, workspaceHash); !complete {
-		w.logger.Warn().Str("workspace", workspaceHash).Msg("express mounts: re-extraction incomplete, will retry")
+	res := w.reextractEdges(ctx, workspaceHash)
+	w.mu.Lock()
+	if res.Complete {
+		delete(w.expressBackfill, workspaceHash)
+		w.mu.Unlock()
+		return
 	}
+	st.failures++
+	next := expressBackfillDelay(st.failures)
+	w.mu.Unlock()
+	for i, p := range res.Failed {
+		if i == maxLoggedBackfillFailures {
+			w.logger.Warn().Str("workspace", workspaceHash).Int("more", len(res.Failed)-i).Msg("express mounts: more files failed re-extraction")
+			break
+		}
+		w.logger.Warn().Str("workspace", workspaceHash).Str("file", p).Msg("express mounts: file could not be re-extracted")
+	}
+	w.logger.Warn().Str("workspace", workspaceHash).Int("failed_files", len(res.Failed)).Dur("retry_in", next).
+		Msg("express mounts: re-extraction incomplete, will retry")
 }
 
 func (w *Watcher) workspaceHasExpress(workspaceHash string) bool {

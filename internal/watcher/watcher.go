@@ -130,9 +130,9 @@ type Watcher struct {
 	// still re-extracts every source file in the owning workspace.
 	contextualReextract map[string]bool
 
-	// expressBackfillAt records when each workspace last attempted the
-	// Express extraction upgrade (#769), to rate-limit retries.
-	expressBackfillAt map[string]time.Time
+	// expressBackfill tracks failed Express extraction upgrade attempts per
+	// workspace (#769), to back retries off.
+	expressBackfill map[string]*expressBackfillState
 	// watchedDirs tracks every directory currently registered with fsnotify.
 	// fsnotify is non-recursive, so each subdirectory must be added individually
 	// for edits inside it to fire events (issue #497). Physical watches are
@@ -639,7 +639,7 @@ func (w *Watcher) processDirty(ctx context.Context) {
 		touched[col.workspaceHash] = true
 	}
 	for _, workspace := range workspaces {
-		_, _ = w.reextractEdges(ctx, workspace)
+		w.reextractEdges(ctx, workspace)
 		touched[workspace] = true
 	}
 	w.resolveExpressMountsOnce(ctx, touched)
@@ -1652,7 +1652,7 @@ func buildEdgeMetadata(e graph.Edge) ([]byte, error) {
 	return json.Marshal(merged)
 }
 
-func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollection, filePath string, content []byte) {
+func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollection, filePath string, content []byte) error {
 	relPath, err := filepath.Rel(col.dirPath, filePath)
 	if err != nil {
 		relPath = filePath
@@ -1673,13 +1673,13 @@ func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollecti
 	edges, err := w.graphRegistry.ExtractEdgesForFrameworksWithImports(relFile, content, col.detectedFrameworks, ic)
 	if err != nil {
 		w.logger.Warn().Err(err).Str("file", filePath).Msg("graph edge extraction failed")
-		return
+		return fmt.Errorf("extract graph edges for %s: %w", filePath, err)
 	}
 
 	tx, err := w.db.BeginTx(ctx, nil)
 	if err != nil {
 		w.logger.Warn().Err(err).Str("file", filePath).Msg("graph tx begin failed")
-		return
+		return fmt.Errorf("begin graph tx for %s: %w", filePath, err)
 	}
 	defer tx.Rollback() //nolint:errcheck
 
@@ -1690,7 +1690,7 @@ func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollecti
 			SourceFile:    sf,
 		}); err != nil {
 			w.logger.Warn().Err(err).Str("file", filePath).Msg("graph edge delete failed")
-			return
+			return fmt.Errorf("delete graph edges for %s: %w", filePath, err)
 		}
 	}
 
@@ -1705,19 +1705,20 @@ func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollecti
 			Metadata:      meta,
 		}); err != nil {
 			w.logger.Warn().Err(err).Str("edge", e.SourceNode+"->"+e.TargetNode).Msg("graph edge upsert failed, rolling back")
-			return
+			return fmt.Errorf("upsert graph edge for %s: %w", filePath, err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		w.logger.Warn().Err(err).Str("file", filePath).Msg("graph tx commit failed")
-		return
+		return fmt.Errorf("commit graph edges for %s: %w", filePath, err)
 	}
 
 	w.logger.Info().
 		Str("file", filePath).
 		Int("edges", len(edges)).
 		Msg("graph edges extracted")
+	return nil
 }
 
 // extractAndUpsertCFGs extracts per-function control-flow graphs for a JS/TS
@@ -1994,19 +1995,20 @@ func (w *Watcher) deleteStaleSymbolSpanDocs(ctx context.Context, col watchedColl
 // that were not admitted, reconciling orphans left by earlier index runs or by
 // files that became gitignored/oversized/deleted.
 func (w *Watcher) ReextractEdgesForWorkspace(ctx context.Context, workspaceHash string) int {
-	count, _ := w.reextractEdges(ctx, workspaceHash)
+	res := w.reextractEdges(ctx, workspaceHash)
 	if w.graphRegistry != nil {
 		w.resolveExpressMounts(ctx, workspaceHash)
 	}
-	return count
+	return res.Count
 }
 
 // reextractEdges is ReextractEdgesForWorkspace without the Express mount pass.
-// complete is false when a file could not be read or the walk or ctx stopped
-// early, so callers can retry instead of recording the workspace as extracted.
-func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (count int, complete bool) {
+// A file that could not be read or persisted, or a walk or ctx that stopped
+// early, makes the result incomplete so callers can retry instead of recording
+// the workspace as extracted.
+func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res reextractResult) {
 	if w.graphRegistry == nil {
-		return 0, false
+		return reextractResult{}
 	}
 
 	w.mu.Lock()
@@ -2018,7 +2020,8 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (cou
 	}
 	w.mu.Unlock()
 
-	unreadable := false
+	count := 0
+	var failed []string
 	admitted := make(map[string]bool)
 	sweepSafe := true
 	for _, col := range cols {
@@ -2034,6 +2037,7 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (cou
 				// still returns nil overall. Disable the sweep for this run so those
 				// files' existing graph rows are not deleted as false orphans.
 				sweepSafe = false
+				failed = append(failed, path)
 				return nil
 			}
 			if adm.ignore(path, d.IsDir()) {
@@ -2070,10 +2074,13 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (cou
 			admitted[path] = true
 			content, err := os.ReadFile(path)
 			if err != nil {
-				unreadable = true
+				failed = append(failed, path)
 				return nil
 			}
-			w.extractAndUpsertEdges(ctx, col, path, content)
+			if err := w.extractAndUpsertEdges(ctx, col, path, content); err != nil {
+				failed = append(failed, path)
+				return nil
+			}
 			if w.graphRegistry.HasControlFlowExtractors() {
 				w.extractAndUpsertCFGs(ctx, col, path, content)
 			}
@@ -2091,11 +2098,20 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (cou
 	if sweepSafe {
 		w.sweepOrphanGraphRows(ctx, workspaceHash, admitted)
 	}
-	complete = sweepSafe && !unreadable && ctx.Err() == nil
+	complete := sweepSafe && len(failed) == 0 && ctx.Err() == nil
 	if complete {
 		w.recordExpressExtraction(ctx, workspaceHash)
 	}
-	return count, complete
+	return reextractResult{Count: count, Complete: complete, Failed: failed}
+}
+
+// reextractResult reports a full edge re-extraction. Complete is false when a
+// file could not be read or persisted, the walk stopped early or ctx ended;
+// Failed lists the paths behind it.
+type reextractResult struct {
+	Count    int
+	Complete bool
+	Failed   []string
 }
 
 // sweepOrphanGraphRows deletes graph_edges and function_flowcharts for the
