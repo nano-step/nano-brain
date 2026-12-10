@@ -846,6 +846,7 @@ func (w *Watcher) scanCollection(ctx context.Context, col watchedCollection) {
 	}
 
 	w.resolveRubyCrossFileCalls(ctx, col)
+	w.resolveExpressMounts(ctx, col.workspaceHash)
 }
 
 // sweepMissingDocuments deletes documents (plus their chunks, synthetic symbol
@@ -2048,6 +2049,7 @@ func (w *Watcher) ReextractEdgesForWorkspace(ctx context.Context, workspaceHash 
 	if sweepSafe {
 		w.sweepOrphanGraphRows(ctx, workspaceHash, admitted)
 	}
+	w.resolveExpressMounts(ctx, workspaceHash)
 	return count
 }
 

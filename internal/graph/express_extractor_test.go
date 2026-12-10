@@ -319,3 +319,57 @@ app.get('/users', listUsers);
 		t.Errorf("expected SourceFile 'src/routes.ts', got %q", hits[0].SourceFile)
 	}
 }
+
+func TestExpressExtractor_MountMetadata(t *testing.T) {
+	src := []byte(`import express from 'express';
+import itemsRouter from './routes/items';
+import { statsRouter } from './routes/stats';
+import { getThing as fetchThing } from './controllers/thing';
+const legacy = require('./routes/legacy');
+const app = express();
+const local = express.Router();
+app.use('/items', itemsRouter);
+app.use('/stats', statsRouter);
+app.use('/legacy', legacy);
+app.use('/local', local);
+app.use(process.env.PREFIX, itemsRouter);
+if (process.env.FLAG) {
+  app.use('/flagged', itemsRouter);
+}
+app.get('/thing', fetchThing);
+`)
+	files := map[string]bool{"routes/items.js": true, "routes/stats.ts": true, "routes/legacy.js": true, "controllers/thing.js": true}
+	ic := graph.ImportContext{Exists: func(p string) bool { return files[p] }}
+	edges, err := newExpressExtractor(t).ExtractEdgesWithImportContext("app.js", src, ic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := func(source, target string) map[string]any {
+		hits := findEdges(edges, graph.EdgeHTTP, source, target)
+		if len(hits) == 0 {
+			t.Fatalf("missing %s -> %s in %+v", source, target, edges)
+		}
+		return hits[0].Metadata
+	}
+	if m := meta("USE /items", "itemsRouter"); m["mount_file"] != "routes/items.js" || m["receiver"] != "app" {
+		t.Errorf("default import mount: %v", m)
+	}
+	if m := meta("USE /stats", "statsRouter"); m["mount_file"] != "routes/stats.ts" {
+		t.Errorf("named import mount: %v", m)
+	}
+	if m := meta("USE /legacy", "legacy"); m["mount_file"] != "routes/legacy.js" {
+		t.Errorf("require mount: %v", m)
+	}
+	if m := meta("USE /local", "local"); m["mount_local"] != "local" || m["mount_file"] != nil {
+		t.Errorf("local router mount: %v", m)
+	}
+	if m := meta("USE <var:process.env.PREFIX>", "itemsRouter"); m["dynamic"] != true {
+		t.Errorf("dynamic prefix mount: %v", m)
+	}
+	if m := meta("USE /flagged", "itemsRouter"); m["conditional"] != true {
+		t.Errorf("conditional mount: %v", m)
+	}
+	if m := meta("GET /thing", "fetchThing"); m["handler_ref"] != "controllers/thing.js::getThing" || m["receiver"] != "app" {
+		t.Errorf("aliased named handler import: %v", m)
+	}
+}

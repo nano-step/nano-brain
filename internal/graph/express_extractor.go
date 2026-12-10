@@ -12,6 +12,7 @@ import (
 )
 
 var _ Extractor = (*ExpressExtractor)(nil)
+var _ ImportResolvingExtractor = (*ExpressExtractor)(nil)
 
 type ExpressExtractor struct {
 	logger zerolog.Logger
@@ -32,6 +33,10 @@ func (e *ExpressExtractor) RequiresFrameworks() []string {
 }
 
 func (e *ExpressExtractor) ExtractEdges(filePath string, content []byte) ([]Edge, error) {
+	return e.ExtractEdgesWithImportContext(filePath, content, ImportContext{})
+}
+
+func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, content []byte, ic ImportContext) ([]Edge, error) {
 	ext := filepath.Ext(filePath)
 	lang := grammars.TypescriptLanguage()
 	langStr := "typescript"
@@ -56,6 +61,8 @@ func (e *ExpressExtractor) ExtractEdges(filePath string, content []byte) ([]Edge
 
 	var edges []Edge
 	seen := make(map[string]bool)
+	imports := expressImportSpecifiers(rootNode, lang, bt, content)
+	conditionals := expressConditionalRanges(rootNode, lang)
 
 	extractHTTP := func(n *gotreesitter.Node) {
 		method := tsExtractHTTPMethod(bt, n, lang)
@@ -106,19 +113,43 @@ func (e *ExpressExtractor) ExtractEdges(filePath string, content []byte) ([]Edge
 			e.logger.Warn().Str("file", filePath).Str("method", method).Msg("empty path in route")
 			return
 		}
-		if strings.HasPrefix(path, "<var:") {
+		meta := map[string]any{"method": method, "path": path, "receiver": receiver}
+		handler := tsExtractHandlerName(bt, n, lang, method, path)
+		if method == "USE" {
+			file, local := expressMountTarget(bt, argsNode, lang, imports, ic, relFile)
+			if strings.HasPrefix(path, "<var:") {
+				if file == "" || !expressDynamicPrefixArg(tsArgNode(argsNode, lang, 0), lang) {
+					return
+				}
+				meta["dynamic"] = true
+			}
+			if file != "" {
+				meta["mount_file"] = file
+			}
+			if local != "" {
+				meta["mount_local"] = local
+			}
+			if expressIsConditional(n, conditionals) {
+				meta["conditional"] = true
+			}
+		} else if strings.HasPrefix(path, "<var:") {
 			e.logger.Warn().Str("file", filePath).Str("method", method).Msg("template string route (skipping)")
 			return
+		} else if ref := expressHandlerRef(bt, argsNode, lang, imports, ic, relFile); IsCanonicalJSCallTarget(ref) {
+			meta["handler_ref"] = ref
 		}
 
-		handler := tsExtractHandlerName(bt, n, lang, method, path)
 		middleware := tsExtractMiddleware(bt, n, lang)
 
 		source := strings.TrimSpace(method + " " + path)
-		if seen[source] {
+		seenKey := source
+		if method == "USE" {
+			seenKey += "->" + handler
+		}
+		if seen[seenKey] {
 			return
 		}
-		seen[source] = true
+		seen[seenKey] = true
 
 		edges = append(edges, Edge{
 			SourceNode: source,
@@ -127,7 +158,7 @@ func (e *ExpressExtractor) ExtractEdges(filePath string, content []byte) ([]Edge
 			SourceFile: relFile,
 			Line:       lineForByte(content, n.StartByte()),
 			Language:   langStr,
-			Metadata:   map[string]any{"method": method, "path": path},
+			Metadata:   meta,
 		})
 
 		for _, mw := range middleware {

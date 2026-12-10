@@ -1,0 +1,237 @@
+package graph_test
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/nano-brain/nano-brain/internal/graph"
+	"github.com/rs/zerolog"
+)
+
+func mountFixtureEdges(t *testing.T, files map[string]string) []graph.Edge {
+	t.Helper()
+	exp, err := graph.NewExpressExtractor(zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	integ, err := graph.NewJSIntegrationExtractor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ic := graph.ImportContext{Exists: func(p string) bool { _, ok := files[p]; return ok }}
+	var all []graph.Edge
+	for name, src := range files {
+		var edges []graph.Edge
+		if strings.HasPrefix(name, "web/") {
+			edges, err = integ.ExtractEdges(name, []byte(src))
+		} else {
+			edges, err = exp.ExtractEdgesWithImportContext(filepath.ToSlash(name), []byte(src), ic)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		all = append(all, edges...)
+	}
+	return all
+}
+
+const (
+	mountApp = `import express from 'express';
+import itemsRouter from './routes/items';
+import usersRouter from './routes/users';
+const app = express();
+app.use('/api/v1/items', itemsRouter);
+app.use('/api/v1/users', usersRouter);
+`
+	mountItems = `import express from 'express';
+const router = express.Router();
+router.get('/data', getItemsData);
+router.get('/:id', getItem);
+export default router;
+`
+	mountUsers = `import express from 'express';
+const router = express.Router();
+router.get('/data', getUserData);
+export default router;
+`
+	mountWeb = "import axios from 'axios';\n" +
+		"export function getItems() { return axios.get('/api/v1/items/data'); }\n" +
+		"export function getItem(id) { return axios.get(`/api/v1/items/${id}?expand=1`); }\n" +
+		"export function getUsers() { return axios.get('/api/v1/users/data'); }\n"
+)
+
+func derivedHandlers(res graph.ExpressMountResult, key string) []string {
+	var out []string
+	for _, e := range res.Routes {
+		if e.SourceNode == key {
+			out = append(out, e.TargetNode)
+		}
+	}
+	return out
+}
+
+func TestResolveExpressMounts_CollidingLocalPathsStayDistinct(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js": mountApp, "api/routes/items.js": mountItems, "api/routes/users.js": mountUsers,
+	}))
+	if got := derivedHandlers(res, "GET /api/v1/items/data"); len(got) != 1 || got[0] != "api/routes/items.js::getItemsData" {
+		t.Errorf("items/data handlers = %v", got)
+	}
+	if got := derivedHandlers(res, "GET /api/v1/users/data"); len(got) != 1 || got[0] != "api/routes/users.js::getUserData" {
+		t.Errorf("users/data handlers = %v", got)
+	}
+	if got := derivedHandlers(res, "GET /api/v1/items/:id"); len(got) != 1 || got[0] != "api/routes/items.js::getItem" {
+		t.Errorf("items/:id handlers = %v", got)
+	}
+	for _, e := range res.Routes {
+		if e.Metadata["local_key"] == nil || e.Metadata["derived"] != graph.ExpressMountMarker {
+			t.Errorf("derived edge missing alias metadata: %+v", e)
+		}
+	}
+}
+
+func TestResolveExpressMounts_JoinsCallers(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js": mountApp, "api/routes/items.js": mountItems, "api/routes/users.js": mountUsers,
+		"web/network/items.js": mountWeb,
+	}))
+	var joins []string
+	for _, e := range res.Joins {
+		if e.Kind != graph.EdgeReconcile {
+			t.Errorf("join kind = %s", e.Kind)
+		}
+		joins = append(joins, e.SourceNode+" => "+e.TargetNode)
+	}
+	if len(joins) != 1 || joins[0] != "GET /api/v1/items/${id}?expand=1 => GET /api/v1/items/:id" {
+		t.Fatalf("want exactly the :id template join (static callers share the route node), got %v", joins)
+	}
+}
+
+func TestResolveExpressMounts_StaticRouteBeatsParam(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js": mountApp, "api/routes/items.js": mountItems, "api/routes/users.js": mountUsers,
+		"web/a.js": "import axios from 'axios';\nexport function f(base) { return axios.get(`${base}/api/v1/items/data`); }\n",
+	}))
+	if len(res.Joins) != 1 || res.Joins[0].TargetNode != "GET /api/v1/items/data" {
+		t.Fatalf("base-url caller must join the static route only, got %+v", res.Joins)
+	}
+}
+
+func TestResolveExpressMounts_NestedMounts(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js": `import express from 'express';
+import apiRouter from './routes';
+const app = express();
+app.use('/api', apiRouter);
+`,
+		"api/routes/index.js": `import express from 'express';
+const router = express.Router();
+const items = require('./items');
+router.use('/v2/items', items);
+export default router;
+`,
+		"api/routes/items.js": mountItems,
+	}))
+	if got := derivedHandlers(res, "GET /api/v2/items/data"); len(got) != 1 || got[0] != "api/routes/items.js::getItemsData" {
+		t.Errorf("nested mount handlers = %v; routes: %+v", got, res.Routes)
+	}
+}
+
+func TestResolveExpressMounts_SameFileLocalRouter(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js": `import express from 'express';
+const app = express();
+const adminRouter = express.Router();
+adminRouter.get('/stats', getStats);
+app.get('/health', getHealth);
+app.use('/admin', adminRouter);
+`,
+	}))
+	if got := derivedHandlers(res, "GET /admin/stats"); len(got) != 1 {
+		t.Errorf("local router mount = %v", got)
+	}
+	if got := derivedHandlers(res, "GET /health"); len(got) != 0 {
+		t.Errorf("app route must stay unmounted, got %v", got)
+	}
+}
+
+func TestResolveExpressMounts_NoMountsKeepsKeys(t *testing.T) {
+	edges := mountFixtureEdges(t, map[string]string{
+		"api/app.js": `import express from 'express';
+const app = express();
+app.get('/users', listUsers);
+app.put('/users/:id', updateUser);
+`,
+		"web/a.js": "import axios from 'axios';\nexport function f() { return axios.get('/users'); }\n",
+	})
+	res := graph.ResolveExpressMounts(edges)
+	if len(res.Routes) != 0 || len(res.MountUpdates) != 0 || len(res.Joins) != 0 {
+		t.Fatalf("single-file app must keep its keys, got %+v", res)
+	}
+	for _, l := range res.FileLinks {
+		if l.TargetNode != "api/app.js" || l.Kind != graph.EdgeImports {
+			t.Errorf("unexpected file link %+v", l)
+		}
+	}
+}
+
+func TestResolveExpressMounts_UnresolvedMountsFlagAndKeepLocalKey(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js": `import express from 'express';
+import itemsRouter from './routes/items';
+import usersRouter from './routes/users';
+const app = express();
+app.use(process.env.ITEMS_PREFIX, itemsRouter);
+if (process.env.USERS) {
+  app.use('/users', usersRouter);
+}
+`,
+		"api/routes/items.js": mountItems, "api/routes/users.js": mountUsers,
+	}))
+	if len(res.Routes) != 0 {
+		t.Fatalf("unresolved mounts must not derive keys, got %+v", res.Routes)
+	}
+	flagged := map[string]bool{}
+	for _, e := range res.MountUpdates {
+		if e.Metadata["mount"] == "unresolved" {
+			flagged[e.SourceNode] = true
+		}
+	}
+	for _, k := range []string{"GET /data", "GET /:id"} {
+		if !flagged[k] {
+			t.Errorf("%s not flagged unresolved: %+v", k, res.MountUpdates)
+		}
+	}
+}
+
+func TestResolveExpressMounts_IgnoresOwnDerivedEdgesAndCycles(t *testing.T) {
+	files := map[string]string{
+		"api/a.js": "import express from 'express';\nimport b from './b';\nconst router = express.Router();\nrouter.use('/b', b);\nrouter.get('/x', ax);\nexport default router;\n",
+		"api/b.js": "import express from 'express';\nimport a from './a';\nconst router = express.Router();\nrouter.use('/a', a);\nrouter.get('/y', by);\nexport default router;\n",
+	}
+	edges := mountFixtureEdges(t, files)
+	first := graph.ResolveExpressMounts(edges)
+	again := graph.ResolveExpressMounts(append(edges, first.Routes...))
+	if len(again.Routes) != len(first.Routes) {
+		t.Errorf("not idempotent: %d vs %d", len(first.Routes), len(again.Routes))
+	}
+}
+
+func TestResolveExpressMounts_ClearsStaleUnresolvedFlag(t *testing.T) {
+	edges := mountFixtureEdges(t, map[string]string{"api/routes/items.js": mountItems})
+	for i := range edges {
+		if edges[i].Kind == graph.EdgeHTTP {
+			edges[i].Metadata["mount"] = "unresolved"
+		}
+	}
+	res := graph.ResolveExpressMounts(edges)
+	if len(res.MountUpdates) != 2 {
+		t.Fatalf("want 2 cleared flags, got %+v", res.MountUpdates)
+	}
+	for _, e := range res.MountUpdates {
+		if _, ok := e.Metadata["mount"]; ok {
+			t.Errorf("flag not cleared: %+v", e)
+		}
+	}
+}
