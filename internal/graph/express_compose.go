@@ -133,8 +133,11 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 			}
 			return []string{""}, false
 		}
-		if depth >= maxMountDepth || onPath[n] {
+		if depth >= maxMountDepth {
 			return nil, true
+		}
+		if onPath[n] {
+			return nil, false
 		}
 		onPath[n] = true
 		defer delete(onPath, n)
@@ -175,7 +178,8 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 			w = walked{p, u || capped}
 			walkCache[r.node] = w
 		}
-		prefixes, unresolved := w.prefixes, w.unresolved
+		// No prefix at all means every path ended in a cycle or at the depth limit.
+		prefixes, unresolved := w.prefixes, w.unresolved || len(w.prefixes) == 0
 
 		linkFile := ""
 		if i := strings.LastIndex(r.ref, "::"); i > 0 {
@@ -242,6 +246,25 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 			res.MountUpdates = append(res.MountUpdates, u)
 		}
 	}
+
+	// A derived route whose key and handler equal a router-local edge cannot be
+	// written next to it (same identity), so that edge itself serves the
+	// mounted URL and must not be flagged as an unreachable alias.
+	servedByDerived := map[string]bool{}
+	for _, e := range res.Routes {
+		servedByDerived[e.SourceNode+"\x00"+e.TargetNode] = true
+	}
+	kept := res.MountUpdates[:0]
+	for _, u := range res.MountUpdates {
+		if metaString(u.Metadata, "mount") == "aliased" && servedByDerived[u.SourceNode+"\x00"+u.TargetNode] {
+			if metaString(legacy[u.SourceNode+"\x00"+u.TargetNode].Metadata, "mount") == "" {
+				continue
+			}
+			delete(u.Metadata, "mount")
+		}
+		kept = append(kept, u)
+	}
+	res.MountUpdates = kept
 
 	type joinRoute struct {
 		key  string

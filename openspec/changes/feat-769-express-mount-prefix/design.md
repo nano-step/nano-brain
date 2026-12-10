@@ -28,6 +28,9 @@ Workspaces indexed before this change have routes but no registration aggregates
 - A prefix walk that hits a cycle or the depth limit reports unresolved ancestry instead of silently returning nothing.
 - A caller segment that mixes literals and wildcards (`foo-${id}`, `${name}.png`) must agree with the route on the literal prefix, suffix and in-between text; a pure wildcard still guesses at a static segment, a `:param` swallows either.
 
+### 5c-1. Known limit: `use(x, router)`
+`app.use(x, router)` is syntactically the same whether `x` is a middleware or a prefix held in a variable. The extractor keeps it as a dynamic mount, so the child's routes keep their local key flagged `mount: "unresolved"` (the documented fallback) and stay joinable there. The flag is how consumers tell the key is a guess. A derived route whose key and handler equal a router-local edge is served by that edge, which is then not flagged aliased. A mount cycle branch contributes no prefix, so a router with a known mount and a dead cycle branch is not made reachable at its local key.
+
 ### 5d. Writing derived edges
 Derived rows are inserted with `ON CONFLICT DO NOTHING`. The edge identity ignores the source file, so on a clash with a real edge (same key and handler registered in the app file and under a mount) the real edge keeps its metadata and its owner file, and the next pass deleting marker-tagged rows cannot take it away. Only the legacy `mount` flag update still goes through the upsert, because that is a deliberate edit of an edge the extractor owns.
 

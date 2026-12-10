@@ -291,17 +291,20 @@ func TestResolveExpressMounts_RootPaths(t *testing.T) {
 		"api/routes/index.js": "import express from 'express';\nimport items from './items';\nconst router = express.Router();\nrouter.use('/', items);\nrouter.get('/', listRoot);\nexport default router;\n",
 		"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nrouter.get('/', listItems);\nrouter.get('/x', getX);\nexport default router;\n",
 	}))
-	for key, want := range map[string]string{
-		"GET /api":   "api/routes/index.js::listRoot",
-		"GET /api/x": "api/routes/items.js::getX",
-	} {
-		got := derivedHandlers(res, key)
-		if len(got) == 0 || got[0] != want {
-			t.Errorf("%s handlers = %v, want %s", key, got, want)
+	has := func(got []string, want string) bool {
+		for _, g := range got {
+			if g == want {
+				return true
+			}
 		}
+		return false
 	}
-	if got := derivedHandlers(res, "GET /api"); len(got) != 2 {
-		t.Errorf("GET /api must carry both root handlers (index and items), got %v", got)
+	api := derivedHandlers(res, "GET /api")
+	if len(api) != 2 || !has(api, "api/routes/index.js::listRoot") || !has(api, "api/routes/items.js::listItems") {
+		t.Errorf("GET /api must carry both root handlers (index and items), got %v", api)
+	}
+	if got := derivedHandlers(res, "GET /api/x"); len(got) != 1 || got[0] != "api/routes/items.js::getX" {
+		t.Errorf("GET /api/x handlers = %v", got)
 	}
 }
 
@@ -433,5 +436,33 @@ func TestResolveExpressMounts_DepthLimitIsUnresolved(t *testing.T) {
 	res := graph.ResolveExpressMounts(mountFixtureEdges(t, files))
 	if got := mountMarks(res)["GET /leaf -> getLeaf"]; got != "unresolved" {
 		t.Fatalf("a route past the depth limit must be flagged unresolved, got %q", got)
+	}
+}
+
+func TestResolveExpressMounts_CycleBranchKeepsKnownMount(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js": "import express from 'express';\nimport b from './b';\nconst app = express();\napp.use('/root', b);\n",
+		"api/b.js":   "import express from 'express';\nimport a from './a';\nconst router = express.Router();\nrouter.use('/a', a);\nrouter.get('/x', getX);\nexport default router;\n",
+		"api/a.js":   "import express from 'express';\nimport b from './b';\nconst router = express.Router();\nrouter.use('/b', b);\nexport default router;\n",
+	}))
+	if got := derivedHandlers(res, "GET /root/x"); len(got) != 1 {
+		t.Fatalf("known mount must still compose, got %v", got)
+	}
+	if got := mountMarks(res)["GET /x -> getX"]; got != "aliased" {
+		t.Errorf("a dead cycle branch must not make the local key callable, mount = %q", got)
+	}
+}
+
+func TestResolveExpressMounts_DerivedKeyEqualToLocalEdgeIsNotAliased(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js": "import express from 'express';\nimport a from './a';\nimport c from './c';\nconst app = express();\napp.use('/api', a);\napp.use('/data', c);\n",
+		"api/a.js":   "import express from 'express';\nconst router = express.Router();\nrouter.get('/data', ctrl.list);\nexport default router;\n",
+		"api/c.js":   "import express from 'express';\nconst router = express.Router();\nrouter.get('/', ctrl.list);\nexport default router;\n",
+	}))
+	if got := derivedHandlers(res, "GET /data"); len(got) != 1 {
+		t.Fatalf("setup: router c at /data must derive GET /data, got %v", got)
+	}
+	if got, ok := mountMarks(res)["GET /data -> ctrl.list"]; ok && got == "aliased" {
+		t.Fatalf("the local edge now is the mounted URL's edge and must not be flagged aliased")
 	}
 }
