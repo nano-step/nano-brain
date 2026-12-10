@@ -1,0 +1,5 @@
+# (excerpt filtered from the full smoke log; embed/harvest lines omitted: they contain private session identifiers)
+{"level":"info","version":"dev","port":3199,"time":"2026-12-10T22:27:37+07:00","message":"nano-brain starting"}
+{"level":"info","version":33,"time":"2026-12-10T22:27:37+07:00","message":"database migrations complete"}
+{"level":"info","tagged":245,"time":"2026-12-10T22:27:40+07:00","message":"backfill session ticket tags complete"}
+{"level":"info","tagged":245,"time":"2026-12-10T22:27:40+07:00","message":"session ticket tag backfill complete"}
