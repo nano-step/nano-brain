@@ -135,7 +135,9 @@ func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, conten
 		if path == "" {
 			e.logger.Warn().Str("file", filePath).Str("method", method).Msg("empty path in route")
 			if method != "USE" {
-				addMiddleware(n, tsExtractHandlerName(bt, n, lang, method, path))
+				if handler := tsExtractHandlerName(bt, n, lang, method, path); !strings.HasPrefix(handler, "<anonymous_") {
+					addMiddleware(n, handler)
+				}
 			}
 			return
 		}

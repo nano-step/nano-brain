@@ -2,7 +2,7 @@
 ?   	github.com/nano-brain/nano-brain/benchmarks/rails/capability	[no test files]
 ?   	github.com/nano-brain/nano-brain/benchmarks/typescript/capability	[no test files]
 ?   	github.com/nano-brain/nano-brain/benchmarks/vue/capability	[no test files]
-ok  	github.com/nano-brain/nano-brain/cmd/nano-brain	31.649s
+ok  	github.com/nano-brain/nano-brain/cmd/nano-brain	32.797s
 ok  	github.com/nano-brain/nano-brain/internal/bench	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/chunk	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/chunker	(cached)
@@ -13,15 +13,15 @@ ok  	github.com/nano-brain/nano-brain/internal/embed	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/evalbench	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/eventbus	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/flow	(cached)
-ok  	github.com/nano-brain/nano-brain/internal/graph	5.650s
+ok  	github.com/nano-brain/nano-brain/internal/graph	6.411s
 ok  	github.com/nano-brain/nano-brain/internal/harvest	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/health	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/health/doctor	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/intelligence	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/links	(cached)
-ok  	github.com/nano-brain/nano-brain/internal/mcp	36.359s
+ok  	github.com/nano-brain/nano-brain/internal/mcp	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/migrate	(cached)
-ok  	github.com/nano-brain/nano-brain/internal/openapigen	2.629s
+ok  	github.com/nano-brain/nano-brain/internal/openapigen	2.889s
 ?   	github.com/nano-brain/nano-brain/internal/openapigen/cmd/generate-openapi	[no test files]
 ok  	github.com/nano-brain/nano-brain/internal/redact	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/search	(cached)
@@ -39,7 +39,7 @@ ok  	github.com/nano-brain/nano-brain/internal/telemetry	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/testutil	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/timefilter	(cached)
 ok  	github.com/nano-brain/nano-brain/internal/tsparse	(cached)
-ok  	github.com/nano-brain/nano-brain/internal/watcher	17.751s
+ok  	github.com/nano-brain/nano-brain/internal/watcher	19.835s
 ?   	github.com/nano-brain/nano-brain/migrations	[no test files]
 ?   	github.com/nano-brain/nano-brain/tools/dbaudit	[no test files]
 ?   	github.com/nano-brain/nano-brain/tools/edgecheck	[no test files]

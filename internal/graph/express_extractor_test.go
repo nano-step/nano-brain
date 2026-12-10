@@ -408,3 +408,17 @@ router.get('/', requireAuth, listItems);
 		t.Fatalf("root route lost its middleware guard: %+v", edges)
 	}
 }
+
+func TestExpressExtractor_RootRouteInlineHandlerGetsNoSharedGuard(t *testing.T) {
+	src := []byte(`import express from 'express';
+const router = express.Router();
+router.get('/', requireAuth, (req, res) => res.json([]));
+`)
+	edges, err := newExpressExtractor(t).ExtractEdges("routes/items.js", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits := findEdges(edges, graph.EdgeMiddleware, "requireAuth", ""); len(hits) != 0 {
+		t.Fatalf("inline root handlers share one anonymous name, so no guard edge may be attached: %+v", hits)
+	}
+}
