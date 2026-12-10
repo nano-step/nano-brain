@@ -65,6 +65,23 @@ func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, conten
 	conditionals := expressConditionalRanges(rootNode, lang)
 	var registrations []any
 
+	addMiddleware := func(n *gotreesitter.Node, handler string) {
+		for _, mw := range tsExtractMiddleware(bt, n, lang) {
+			edgeKey := "middleware:" + mw + "->" + handler
+			if !seen[edgeKey] {
+				seen[edgeKey] = true
+				edges = append(edges, Edge{
+					SourceNode: mw,
+					TargetNode: handler,
+					Kind:       EdgeMiddleware,
+					SourceFile: relFile,
+					Line:       lineForByte(content, n.StartByte()),
+					Language:   langStr,
+				})
+			}
+		}
+	}
+
 	extractHTTP := func(n *gotreesitter.Node) {
 		method := tsExtractHTTPMethod(bt, n, lang)
 		if method == "" || strings.HasPrefix(method, "<") {
@@ -117,6 +134,9 @@ func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, conten
 		path := tsExtractPath(bt, n, lang)
 		if path == "" {
 			e.logger.Warn().Str("file", filePath).Str("method", method).Msg("empty path in route")
+			if method != "USE" {
+				addMiddleware(n, tsExtractHandlerName(bt, n, lang, method, path))
+			}
 			return
 		}
 		if strings.HasPrefix(path, "<var:") {
@@ -125,7 +145,6 @@ func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, conten
 		}
 
 		handler := tsExtractHandlerName(bt, n, lang, method, path)
-		middleware := tsExtractMiddleware(bt, n, lang)
 
 		source := strings.TrimSpace(method + " " + path)
 		if seen[source] {
@@ -143,20 +162,7 @@ func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, conten
 			Metadata:   map[string]any{"method": method, "path": path},
 		})
 
-		for _, mw := range middleware {
-			edgeKey := "middleware:" + mw + "->" + handler
-			if !seen[edgeKey] {
-				seen[edgeKey] = true
-				edges = append(edges, Edge{
-					SourceNode: mw,
-					TargetNode: handler,
-					Kind:       EdgeMiddleware,
-					SourceFile: relFile,
-					Line:       lineForByte(content, n.StartByte()),
-					Language:   langStr,
-				})
-			}
-		}
+		addMiddleware(n, handler)
 	}
 
 	walkNodes(rootNode, lang, "call_expression", func(n *gotreesitter.Node) {

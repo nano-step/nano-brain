@@ -394,3 +394,17 @@ app.get('/', rootHandler);
 		t.Errorf("root route must not add a legacy http edge, got %+v", hits)
 	}
 }
+
+func TestExpressExtractor_RootRouteKeepsMiddleware(t *testing.T) {
+	src := []byte(`import express from 'express';
+const router = express.Router();
+router.get('/', requireAuth, listItems);
+`)
+	edges, err := newExpressExtractor(t).ExtractEdges("routes/items.js", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits := findEdges(edges, graph.EdgeMiddleware, "requireAuth", "listItems"); len(hits) != 1 {
+		t.Fatalf("root route lost its middleware guard: %+v", edges)
+	}
+}
