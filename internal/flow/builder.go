@@ -315,7 +315,7 @@ func BuildFlow(edges []graph.Edge, entry string, maxDepth, maxFanout int) Flow {
 		}
 		for _, key := range keys {
 			for _, e := range idx.bySource[key] {
-				if e.Kind != graph.EdgeHTTP {
+				if e.Kind != graph.EdgeHTTP || e.Metadata["mount"] == "aliased" {
 					continue
 				}
 				addNode(FlowNode{ID: e.TargetNode, Name: e.TargetNode, Role: RoleHandler})

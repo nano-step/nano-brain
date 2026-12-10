@@ -63,6 +63,7 @@ func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, conten
 	seen := make(map[string]bool)
 	imports := expressImportSpecifiers(rootNode, lang, bt, content)
 	conditionals := expressConditionalRanges(rootNode, lang)
+	var registrations []any
 
 	extractHTTP := func(n *gotreesitter.Node) {
 		method := tsExtractHTTPMethod(bt, n, lang)
@@ -108,48 +109,29 @@ func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, conten
 			return
 		}
 
+		if reg := expressRegistration(bt, n, argsNode, lang, method, receiver, imports, ic, relFile, conditionals); reg != nil {
+			reg["line"] = lineForByte(content, n.StartByte())
+			registrations = append(registrations, reg)
+		}
+
 		path := tsExtractPath(bt, n, lang)
 		if path == "" {
 			e.logger.Warn().Str("file", filePath).Str("method", method).Msg("empty path in route")
 			return
 		}
-		meta := map[string]any{"method": method, "path": path, "receiver": receiver}
-		handler := tsExtractHandlerName(bt, n, lang, method, path)
-		if method == "USE" {
-			file, local := expressMountTarget(bt, argsNode, lang, imports, ic, relFile)
-			if strings.HasPrefix(path, "<var:") {
-				if file == "" || !expressDynamicPrefixArg(tsArgNode(argsNode, lang, 0), lang) {
-					return
-				}
-				meta["dynamic"] = true
-			}
-			if file != "" {
-				meta["mount_file"] = file
-			}
-			if local != "" {
-				meta["mount_local"] = local
-			}
-			if expressIsConditional(n, conditionals) {
-				meta["conditional"] = true
-			}
-		} else if strings.HasPrefix(path, "<var:") {
+		if strings.HasPrefix(path, "<var:") {
 			e.logger.Warn().Str("file", filePath).Str("method", method).Msg("template string route (skipping)")
 			return
-		} else if ref := expressHandlerRef(bt, argsNode, lang, imports, ic, relFile); IsCanonicalJSCallTarget(ref) {
-			meta["handler_ref"] = ref
 		}
 
+		handler := tsExtractHandlerName(bt, n, lang, method, path)
 		middleware := tsExtractMiddleware(bt, n, lang)
 
 		source := strings.TrimSpace(method + " " + path)
-		seenKey := source
-		if method == "USE" {
-			seenKey += "->" + handler
-		}
-		if seen[seenKey] {
+		if seen[source] {
 			return
 		}
-		seen[seenKey] = true
+		seen[source] = true
 
 		edges = append(edges, Edge{
 			SourceNode: source,
@@ -158,7 +140,7 @@ func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, conten
 			SourceFile: relFile,
 			Line:       lineForByte(content, n.StartByte()),
 			Language:   langStr,
-			Metadata:   meta,
+			Metadata:   map[string]any{"method": method, "path": path},
 		})
 
 		for _, mw := range middleware {
@@ -207,6 +189,16 @@ func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, conten
 		}
 	})
 
+	if len(registrations) > 0 {
+		edges = append(edges, Edge{
+			SourceNode: relFile,
+			TargetNode: relFile + "::<express-registrations>",
+			Kind:       EdgeContains,
+			SourceFile: relFile,
+			Language:   langStr,
+			Metadata:   map[string]any{"kind": ExpressRegistrationsKind, "registrations": registrations},
+		})
+	}
 	if len(edges) == 0 {
 		return nil, nil
 	}

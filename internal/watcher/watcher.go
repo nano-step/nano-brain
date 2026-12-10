@@ -129,6 +129,10 @@ type Watcher struct {
 	// It is drained with the debounce batch, so a removed or unparsable event
 	// still re-extracts every source file in the owning workspace.
 	contextualReextract map[string]bool
+
+	// expressBackfilled records workspaces already re-extracted once for
+	// Express mount registrations (#769).
+	expressBackfilled map[string]bool
 	// watchedDirs tracks every directory currently registered with fsnotify.
 	// fsnotify is non-recursive, so each subdirectory must be added individually
 	// for edits inside it to fire events (issue #497). Physical watches are

@@ -2,10 +2,34 @@ package watcher
 
 import (
 	"context"
+	"path/filepath"
 
 	"github.com/nano-brain/nano-brain/internal/graph"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 )
+
+func isScriptFile(path string) bool {
+	switch filepath.Ext(path) {
+	case ".js", ".jsx", ".ts", ".tsx":
+		return true
+	}
+	return false
+}
+
+// markExpressBackfill reports true the first time it is called for a
+// workspace in this process.
+func (w *Watcher) markExpressBackfill(workspaceHash string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.expressBackfilled[workspaceHash] {
+		return false
+	}
+	if w.expressBackfilled == nil {
+		w.expressBackfilled = make(map[string]bool)
+	}
+	w.expressBackfilled[workspaceHash] = true
+	return true
+}
 
 func (w *Watcher) workspaceHasExpress(workspaceHash string) bool {
 	w.mu.Lock()
@@ -38,12 +62,16 @@ func (w *Watcher) resolveExpressMounts(ctx context.Context, workspaceHash string
 	rows, err := w.db.QueryContext(ctx,
 		`SELECT source_node, target_node, edge_type, source_file, metadata
 		 FROM graph_edge_views
-		 WHERE workspace_hash = $1 AND edge_type IN ('http', 'integration')`, workspaceHash)
+		 WHERE workspace_hash = $1 AND (
+		       edge_type = 'http'
+		    OR (edge_type = 'integration' AND metadata->>'kind' = 'http_call')
+		    OR (edge_type = 'contains' AND metadata->>'kind' = $2))`, workspaceHash, graph.ExpressRegistrationsKind)
 	if err != nil {
 		log.Warn().Err(err).Msg("express mounts: list edges failed")
 		return
 	}
 	var edges []graph.Edge
+	hasRegistrations, hasScriptRoutes := false, false
 	for rows.Next() {
 		var ge sqlc.GraphEdgeView
 		if err := rows.Scan(&ge.SourceNode, &ge.TargetNode, &ge.EdgeType, &ge.SourceFile, &ge.Metadata); err != nil {
@@ -51,7 +79,14 @@ func (w *Watcher) resolveExpressMounts(ctx context.Context, workspaceHash string
 			log.Warn().Err(err).Msg("express mounts: scan edge failed")
 			return
 		}
-		edges = append(edges, sqlcGraphEdgeToGraphEdge(ge))
+		e := sqlcGraphEdgeToGraphEdge(ge)
+		edges = append(edges, e)
+		switch e.Kind {
+		case graph.EdgeContains:
+			hasRegistrations = true
+		case graph.EdgeHTTP:
+			hasScriptRoutes = hasScriptRoutes || isScriptFile(e.SourceFile)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -59,6 +94,14 @@ func (w *Watcher) resolveExpressMounts(ctx context.Context, workspaceHash string
 		return
 	}
 	rows.Close()
+
+	// Workspaces indexed before registrations existed skip unchanged files, so
+	// they have routes but no aggregates. Re-extract once per process.
+	if !hasRegistrations && hasScriptRoutes && w.markExpressBackfill(workspaceHash) {
+		log.Info().Msg("express mounts: re-extracting graph edges for pre-existing routes")
+		w.ReextractEdgesForWorkspace(ctx, workspaceHash)
+		return
+	}
 
 	res := graph.ResolveExpressMounts(edges)
 

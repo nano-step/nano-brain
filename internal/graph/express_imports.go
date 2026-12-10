@@ -122,6 +122,52 @@ func expressHandlerRef(bt *gotreesitter.BoundTree, args *gotreesitter.Node, lang
 	return ""
 }
 
+// expressRegistration describes one route or mount call for the per-file
+// aggregate. Unlike the legacy http edge it keeps a root "/" path (as "") and
+// dynamic mount prefixes, since mount composition needs both.
+func expressRegistration(bt *gotreesitter.BoundTree, call, args *gotreesitter.Node, lang *gotreesitter.Language, method, receiver string, imports map[string]importBinding, ic ImportContext, relFile string, conditionals [][2]uint32) map[string]any {
+	first := tsArgNode(args, lang, 0)
+	if first == nil {
+		return nil
+	}
+	path, literal := "", false
+	if t := first.Type(lang); t == "string" || (t == "template_string" && !strings.Contains(bt.NodeText(first), "${")) {
+		path, literal = cleanRoutePath(strings.Trim(bt.NodeText(first), "\"'`")), true
+	}
+	handler := tsExtractHandlerName(bt, call, lang, method, path)
+	if method != "USE" {
+		if !literal {
+			return nil
+		}
+		reg := map[string]any{"type": "route", "method": method, "path": path, "receiver": receiver, "handler": handler}
+		if ref := expressHandlerRef(bt, args, lang, imports, ic, relFile); IsCanonicalJSCallTarget(ref) {
+			reg["handler_ref"] = ref
+		}
+		return reg
+	}
+	file, local := expressMountTarget(bt, args, lang, imports, ic, relFile)
+	if file == "" && local == "" {
+		return nil
+	}
+	reg := map[string]any{"type": "mount", "path": path, "receiver": receiver}
+	if !literal {
+		if file == "" || !expressDynamicPrefixArg(first, lang) {
+			return nil
+		}
+		reg["dynamic"] = true
+	}
+	if file != "" {
+		reg["mount_file"] = file
+	}
+	if local != "" {
+		reg["mount_local"] = local
+	}
+	if expressIsConditional(call, conditionals) {
+		reg["conditional"] = true
+	}
+	return reg
+}
+
 // expressDynamicPrefixArg reports whether the first use() argument could be a
 // mount prefix held in a variable (as opposed to a middleware call or inline
 // function, which would make use(mw, handler) look like a dynamic mount).

@@ -33,7 +33,22 @@ func mountFixtureEdges(t *testing.T, files map[string]string) []graph.Edge {
 		}
 		all = append(all, edges...)
 	}
-	return all
+	// graph_edges identity is (source, target, type): mimic the upsert so a
+	// repeated local key + handler name from two files keeps only the last row.
+	last := map[string]int{}
+	for i, e := range all {
+		if e.Kind == graph.EdgeHTTP {
+			last[e.SourceNode+"\x00"+e.TargetNode] = i
+		}
+	}
+	deduped := all[:0:0]
+	for i, e := range all {
+		if e.Kind == graph.EdgeHTTP && last[e.SourceNode+"\x00"+e.TargetNode] != i {
+			continue
+		}
+		deduped = append(deduped, e)
+	}
+	return deduped
 }
 
 const (
@@ -254,5 +269,78 @@ func TestResolveExpressMounts_ClearsStaleUnresolvedFlag(t *testing.T) {
 		if _, ok := e.Metadata["mount"]; ok {
 			t.Errorf("flag not cleared: %+v", e)
 		}
+	}
+}
+
+func TestResolveExpressMounts_SameHandlerNameInTwoRoutersKeepsBoth(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js":          mountApp,
+		"api/routes/items.js": "import express from 'express';\nimport ctrl from '../ctrl';\nconst router = express.Router();\nrouter.get('/data', ctrl.list);\nexport default router;\n",
+		"api/routes/users.js": "import express from 'express';\nimport ctrl from '../ctrl';\nconst router = express.Router();\nrouter.get('/data', ctrl.list);\nexport default router;\n",
+	}))
+	for _, key := range []string{"GET /api/v1/items/data", "GET /api/v1/users/data"} {
+		if got := derivedHandlers(res, key); len(got) != 1 || got[0] != "ctrl.list" {
+			t.Errorf("%s handlers = %v", key, got)
+		}
+	}
+}
+
+func TestResolveExpressMounts_RootPaths(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js":          "import express from 'express';\nimport index from './routes';\nconst app = express();\napp.use('/api', index);\n",
+		"api/routes/index.js": "import express from 'express';\nimport items from './items';\nconst router = express.Router();\nrouter.use('/', items);\nrouter.get('/', listRoot);\nexport default router;\n",
+		"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nrouter.get('/', listItems);\nrouter.get('/x', getX);\nexport default router;\n",
+	}))
+	for key, want := range map[string]string{
+		"GET /api":   "api/routes/index.js::listRoot",
+		"GET /api/x": "api/routes/items.js::getX",
+	} {
+		got := derivedHandlers(res, key)
+		if len(got) == 0 || got[0] != want {
+			t.Errorf("%s handlers = %v, want %s", key, got, want)
+		}
+	}
+	if got := derivedHandlers(res, "GET /api"); len(got) != 2 {
+		t.Errorf("GET /api must carry both root handlers (index and items), got %v", got)
+	}
+}
+
+func TestResolveExpressMounts_UnresolvedAncestorIsNotARoot(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js":          "import express from 'express';\nimport api from './routes';\nconst app = express();\napp.use(process.env.API_PREFIX, api);\n",
+		"api/routes/index.js": "import express from 'express';\nimport items from './items';\nconst router = express.Router();\nrouter.use('/items', items);\nexport default router;\n",
+		"api/routes/items.js": mountItems,
+	}))
+	if len(res.Routes) != 0 {
+		t.Fatalf("a route under a dynamic ancestor must not get a shorter resolved URL: %+v", res.Routes)
+	}
+	var flagged int
+	for _, e := range res.MountUpdates {
+		if e.Metadata["mount"] == "unresolved" {
+			flagged++
+		}
+	}
+	if flagged != 2 {
+		t.Errorf("want both items routes flagged unresolved, got %d: %+v", flagged, res.MountUpdates)
+	}
+}
+
+func TestResolveExpressMounts_MountedLegacyKeysAreAliased(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js": mountApp + "app.get('/health', getHealth);\n", "api/routes/items.js": mountItems, "api/routes/users.js": mountUsers,
+	}))
+	aliased := map[string]bool{}
+	for _, e := range res.MountUpdates {
+		if e.Metadata["mount"] == "aliased" {
+			aliased[e.SourceNode+" -> "+e.TargetNode] = true
+		}
+	}
+	for _, k := range []string{"GET /data -> getItemsData", "GET /data -> getUserData", "GET /:id -> getItem"} {
+		if !aliased[k] {
+			t.Errorf("%s not flagged aliased: %v", k, aliased)
+		}
+	}
+	if len(aliased) != 3 {
+		t.Errorf("only mounted routes are aliased, got %v", aliased)
 	}
 }

@@ -39,3 +39,22 @@ func TestBuildFlow_UnjoinedIntegrationStaysLeaf(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildFlow_CallerSkipsAliasedLegacyRoute(t *testing.T) {
+	const caller = "web/api.js::loadData"
+	edges := []graph.Edge{
+		{SourceNode: caller, TargetNode: "GET /data", Kind: graph.EdgeIntegration, SourceFile: "web/api.js"},
+		{SourceNode: "GET /data", TargetNode: "appData", Kind: graph.EdgeHTTP, SourceFile: "api/app.js"},
+		{SourceNode: "GET /data", TargetNode: "routerData", Kind: graph.EdgeHTTP, SourceFile: "api/routes/items.js", Metadata: map[string]any{"mount": "aliased"}},
+	}
+	f := flow.BuildFlow(edges, caller, 4, 10)
+	var handlers []string
+	for _, n := range f.Nodes {
+		if n.Role == flow.RoleHandler {
+			handlers = append(handlers, n.ID)
+		}
+	}
+	if len(handlers) != 1 || handlers[0] != "appData" {
+		t.Fatalf("caller flow handlers = %v, want only the unmounted route", handlers)
+	}
+}

@@ -98,11 +98,13 @@ func TestExpressMountPrefixResolution(t *testing.T) {
 	q := sqlc.New(db)
 	root := t.TempDir()
 	writeFixture(t, root, map[string]string{
-		"api/package.json":     `{"dependencies":{"express":"^4.18.0"}}`,
-		"api/app.js":           "import express from 'express';\nimport itemsRouter from './routes/items';\nimport usersRouter from './routes/users';\nconst app = express();\napp.use('/api/v1/items', itemsRouter);\napp.use('/api/v1/users', usersRouter);\n",
-		"api/routes/items.js":  "import express from 'express';\nconst router = express.Router();\nfunction getItemsData(req, res) { res.json([]); }\nfunction getItem(req, res) { res.json({}); }\nrouter.get('/data', getItemsData);\nrouter.get('/:id', getItem);\nexport default router;\n",
-		"api/routes/users.js":  "import express from 'express';\nconst router = express.Router();\nfunction getUserData(req, res) { res.json([]); }\nrouter.get('/data', getUserData);\nexport default router;\n",
-		"web/network/items.js": "import axios from 'axios';\nexport function getItems() { return axios.get('/api/v1/items/data'); }\nexport function getItem(id) { return axios.get(`/api/v1/items/${id}?expand=1`); }\n",
+		"api/package.json":      `{"dependencies":{"express":"^4.18.0"}}`,
+		"api/app.js":            "import express from 'express';\nimport itemsRouter from './routes/items';\nimport usersRouter from './routes/users';\nconst app = express();\napp.use('/api/v1/items', itemsRouter);\napp.use('/api/v1/users', usersRouter);\nimport ordersRouter from './routes/orders';\nimport billingRouter from './routes/billing';\napp.use('/api/v1/orders', ordersRouter);\napp.use('/api/v1/billing', billingRouter);\n",
+		"api/routes/items.js":   "import express from 'express';\nconst router = express.Router();\nfunction getItemsData(req, res) { res.json([]); }\nfunction getItem(req, res) { res.json({}); }\nrouter.get('/data', getItemsData);\nrouter.get('/:id', getItem);\nexport default router;\n",
+		"api/routes/users.js":   "import express from 'express';\nconst router = express.Router();\nfunction getUserData(req, res) { res.json([]); }\nrouter.get('/data', getUserData);\nexport default router;\n",
+		"api/routes/orders.js":  "import express from 'express';\nimport ctrl from '../ctrl';\nconst router = express.Router();\nrouter.get('/summary', ctrl.summary);\nrouter.get('/', ctrl.list);\nexport default router;\n",
+		"api/routes/billing.js": "import express from 'express';\nimport ctrl from '../ctrl';\nconst router = express.Router();\nrouter.get('/summary', ctrl.summary);\nexport default router;\n",
+		"web/network/items.js":  "import axios from 'axios';\nexport function getItems() { return axios.get('/api/v1/items/data'); }\nexport function getItem(id) { return axios.get(`/api/v1/items/${id}?expand=1`); }\n",
 	})
 	ws, err := storage.WorkspaceHash(root)
 	if err != nil {
@@ -174,6 +176,14 @@ func TestExpressMountPrefixResolution(t *testing.T) {
 		}
 	})
 
+	t.Run("same local key and handler name in two routers keeps both", func(t *testing.T) {
+		for _, key := range []string{"GET /api/v1/orders/summary", "GET /api/v1/billing/summary", "GET /api/v1/orders"} {
+			if got := flowHandlers(t, edges, key); len(got) != 1 {
+				t.Errorf("%s handlers = %v", key, got)
+			}
+		}
+	})
+
 	t.Run("router-local key still resolves and rerun is idempotent", func(t *testing.T) {
 		if got := flowHandlers(t, edges, "GET /data"); len(got) != 2 {
 			t.Errorf("legacy local key handlers = %v, want both (unchanged behavior)", got)
@@ -181,6 +191,18 @@ func TestExpressMountPrefixResolution(t *testing.T) {
 		w.ReextractEdgesForWorkspace(ctx, ws)
 		if again := workspaceEdges(t, q, ws); len(again) != len(edges) {
 			t.Errorf("edge count changed on rerun: %d vs %d", len(edges), len(again))
+		}
+	})
+
+	t.Run("workspace indexed before registrations existed is backfilled once", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, `DELETE FROM graph_edges
+			WHERE workspace_id = resolve_workspace_short_id($1)
+			  AND (metadata->>'derived' = 'express-mount' OR metadata->>'kind' = 'express_registrations')`, ws); err != nil {
+			t.Fatal(err)
+		}
+		w.resolveExpressMounts(ctx, ws)
+		if got := flowHandlers(t, workspaceEdges(t, q, ws), "GET /api/v1/items/data"); len(got) != 1 {
+			t.Errorf("backfill did not restore mounted routes: %v", got)
 		}
 	})
 

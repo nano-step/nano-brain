@@ -110,6 +110,16 @@ func GraphFlowchart(q FlowchartQuerier, flowCfg config.FlowConfig, logger zerolo
 	}
 }
 
+// handlerSymbol reduces an http edge target to the name a stored CFG entry is
+// matched by: the symbol of a source-scoped "file::symbol" target, otherwise
+// the final dotted segment of a legacy bare target.
+func handlerSymbol(target string) string {
+	if graph.IsCanonicalJSCallTarget(target) {
+		return target[strings.LastIndex(target, "::")+2:]
+	}
+	return lastDottedSegment(target)
+}
+
 // resolveFlowchartHandler maps a request entry to a handler name to look up.
 // If the entry matches an HTTP edge source (a route like "POST /purchase"),
 // the edge's target handler is used and method/path are extracted. Otherwise
@@ -125,7 +135,7 @@ func resolveFlowchartHandler(ctx context.Context, q FlowchartQuerier, workspace,
 	for _, e := range rawEdges {
 		if graph.EdgeKind(e.EdgeType) == graph.EdgeHTTP && e.SourceNode == entry {
 			method, path = parseRoute(e.SourceNode, e.Metadata)
-			return lastDottedSegment(e.TargetNode), method, path, nil
+			return handlerSymbol(e.TargetNode), method, path, nil
 		}
 	}
 
