@@ -9,7 +9,10 @@ import (
 // watcher can delete and rebuild them on each pass.
 const ExpressMountMarker = "express-mount"
 
-const maxMountDepth = 8
+const (
+	maxMountDepth       = 8
+	maxPrefixesPerRoute = 64
+)
 
 // ExpressMountResult is the output of ResolveExpressMounts.
 type ExpressMountResult struct {
@@ -95,6 +98,7 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 		}
 		return out
 	}
+	capped := false
 	var prefixes func(n mountNode, depth int, onPath map[mountNode]bool) []string
 	prefixes = func(n mountNode, depth int, onPath map[mountNode]bool) []string {
 		in := incoming(n, false)
@@ -110,6 +114,10 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 		var out []string
 		for _, m := range in {
 			for _, p := range prefixes(m.from, depth+1, onPath) {
+				if len(out) >= maxPrefixesPerRoute {
+					capped = true
+					return out
+				}
 				if !seen[p+m.prefix] {
 					seen[p+m.prefix] = true
 					out = append(out, p+m.prefix)
@@ -124,8 +132,9 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 	var joinable []routeKey
 	seenLink := map[string]bool{}
 	for _, r := range routes {
+		capped = false
 		r.prefixes = prefixes(r.node, 0, map[mountNode]bool{})
-		r.flagged = len(incoming(r.node, true)) > 0
+		r.flagged = capped || len(incoming(r.node, true)) > 0
 		localKept := r.flagged
 		linkFile := ""
 		if ref := metaString(r.edge.Metadata, "handler_ref"); ref != "" {

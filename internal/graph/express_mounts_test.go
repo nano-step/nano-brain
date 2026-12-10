@@ -218,6 +218,27 @@ func TestResolveExpressMounts_IgnoresOwnDerivedEdgesAndCycles(t *testing.T) {
 	}
 }
 
+func TestResolveExpressMounts_CapsPrefixesPerRoute(t *testing.T) {
+	files := map[string]string{"api/leaf.js": "import express from 'express';\nconst router = express.Router();\nrouter.get('/x', leafX);\nexport default router;\n"}
+	var app strings.Builder
+	app.WriteString("import express from 'express';\nimport leaf from './leaf';\nconst app = express();\n")
+	for i := 0; i < 100; i++ {
+		app.WriteString("app.use('/m" + strings.Repeat("a", i%7) + string(rune('a'+i%26)) + string(rune('a'+i/26)) + "', leaf);\n")
+	}
+	files["api/app.js"] = app.String()
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, files))
+	if len(res.Routes) > 64 {
+		t.Errorf("derived routes not capped: %d", len(res.Routes))
+	}
+	flagged := false
+	for _, e := range res.MountUpdates {
+		flagged = flagged || e.Metadata["mount"] == "unresolved"
+	}
+	if !flagged {
+		t.Error("capped route must be flagged unresolved")
+	}
+}
+
 func TestResolveExpressMounts_ClearsStaleUnresolvedFlag(t *testing.T) {
 	edges := mountFixtureEdges(t, map[string]string{"api/routes/items.js": mountItems})
 	for i := range edges {
