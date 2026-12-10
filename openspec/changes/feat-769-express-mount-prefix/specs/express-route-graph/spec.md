@@ -49,6 +49,12 @@ With the express framework detected, the indexer SHALL write an http edge keyed 
 - GIVEN the caller `/items/foo-${id}`
 - THEN it joins `GET /items/foo-123` and does not join `GET /items/bar-123`
 
+#### Scenario: Upgrade of a pre-existing index
+- GIVEN a workspace indexed before registrations existed, including an unchanged prefixless mount-only router file
+- WHEN the mount pass runs
+- THEN the workspace is fully re-extracted once and the nested routes get their mounted keys
+- AND if that re-extraction was incomplete (an unreadable file, an interrupted walk) it is retried on a later pass
+
 #### Scenario: Derived edges never replace real edges
 - GIVEN a real edge with the same source, target and type as a derived route edge
 - THEN the real edge keeps its metadata and owner file across repeated passes and across deletion of the router file's edges

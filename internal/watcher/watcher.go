@@ -130,9 +130,9 @@ type Watcher struct {
 	// still re-extracts every source file in the owning workspace.
 	contextualReextract map[string]bool
 
-	// expressBackfilled records workspaces already re-extracted once for
-	// Express mount registrations (#769).
-	expressBackfilled map[string]bool
+	// expressBackfillAt records when each workspace last attempted the
+	// Express extraction upgrade (#769), to rate-limit retries.
+	expressBackfillAt map[string]time.Time
 	// watchedDirs tracks every directory currently registered with fsnotify.
 	// fsnotify is non-recursive, so each subdirectory must be added individually
 	// for edits inside it to fire events (issue #497). Physical watches are
@@ -639,7 +639,7 @@ func (w *Watcher) processDirty(ctx context.Context) {
 		touched[col.workspaceHash] = true
 	}
 	for _, workspace := range workspaces {
-		w.reextractEdges(ctx, workspace)
+		_, _ = w.reextractEdges(ctx, workspace)
 		touched[workspace] = true
 	}
 	w.resolveExpressMountsOnce(ctx, touched)
@@ -1994,7 +1994,7 @@ func (w *Watcher) deleteStaleSymbolSpanDocs(ctx context.Context, col watchedColl
 // that were not admitted, reconciling orphans left by earlier index runs or by
 // files that became gitignored/oversized/deleted.
 func (w *Watcher) ReextractEdgesForWorkspace(ctx context.Context, workspaceHash string) int {
-	count := w.reextractEdges(ctx, workspaceHash)
+	count, _ := w.reextractEdges(ctx, workspaceHash)
 	if w.graphRegistry != nil {
 		w.resolveExpressMounts(ctx, workspaceHash)
 	}
@@ -2002,9 +2002,11 @@ func (w *Watcher) ReextractEdgesForWorkspace(ctx context.Context, workspaceHash 
 }
 
 // reextractEdges is ReextractEdgesForWorkspace without the Express mount pass.
-func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) int {
+// complete is false when a file could not be read or the walk or ctx stopped
+// early, so callers can retry instead of recording the workspace as extracted.
+func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (count int, complete bool) {
 	if w.graphRegistry == nil {
-		return 0
+		return 0, false
 	}
 
 	w.mu.Lock()
@@ -2016,7 +2018,7 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) int 
 	}
 	w.mu.Unlock()
 
-	var count int
+	unreadable := false
 	admitted := make(map[string]bool)
 	sweepSafe := true
 	for _, col := range cols {
@@ -2068,6 +2070,7 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) int 
 			admitted[path] = true
 			content, err := os.ReadFile(path)
 			if err != nil {
+				unreadable = true
 				return nil
 			}
 			w.extractAndUpsertEdges(ctx, col, path, content)
@@ -2088,7 +2091,11 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) int 
 	if sweepSafe {
 		w.sweepOrphanGraphRows(ctx, workspaceHash, admitted)
 	}
-	return count
+	complete = sweepSafe && !unreadable && ctx.Err() == nil
+	if complete {
+		w.recordExpressExtraction(ctx, workspaceHash)
+	}
+	return count, complete
 }
 
 // sweepOrphanGraphRows deletes graph_edges and function_flowcharts for the
@@ -2102,10 +2109,11 @@ func (w *Watcher) sweepOrphanGraphRows(ctx context.Context, workspaceHash string
 	if len(admitted) == 0 {
 		return
 	}
-	keep := make([]string, 0, len(admitted))
+	keep := make([]string, 0, len(admitted)+1)
 	for f := range admitted {
 		keep = append(keep, f)
 	}
+	keep = append(keep, expressVersionFile)
 
 	edgeRes, err := w.db.ExecContext(ctx,
 		`DELETE FROM graph_edges ge

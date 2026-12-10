@@ -2,7 +2,8 @@ package watcher
 
 import (
 	"context"
-	"path/filepath"
+	"encoding/json"
+	"time"
 
 	"github.com/nano-brain/nano-brain/internal/graph"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
@@ -19,27 +20,80 @@ VALUES (
 )
 ON CONFLICT (workspace_id, source_node_id, target_node_id, edge_type) DO NOTHING`
 
-func isScriptFile(path string) bool {
-	switch filepath.Ext(path) {
-	case ".js", ".jsx", ".ts", ".tsx":
-		return true
-	}
-	return false
+// expressExtractionVersion is bumped whenever the Express extractor starts
+// emitting data an older index lacks. A workspace whose recorded version is
+// behind gets one full re-extraction, since unchanged files skip extraction
+// and mount-only files leave no legacy edge to detect them by.
+const (
+	expressExtractionVersion = 1
+	expressVersionFile       = "<express-extraction-version>"
+	expressVersionKind       = "express_extraction_version"
+)
+
+// expressBackfillRetry limits how often a failed upgrade is retried.
+var expressBackfillRetry = time.Minute
+
+const recordExpressVersionSQL = `INSERT INTO graph_edges (workspace_id, source_node_id, target_node_id, edge_type, source_file_id, metadata)
+VALUES (
+    ensure_workspace_short_id($1::text),
+    intern_graph_node($2::text),
+    intern_graph_node($3::text),
+    'contains',
+    intern_graph_node($2::text),
+    $4
+)
+ON CONFLICT (workspace_id, source_node_id, target_node_id, edge_type) DO UPDATE
+    SET metadata = EXCLUDED.metadata`
+
+// expressVersionCurrent reports whether the workspace was fully extracted at
+// the current Express extraction version. A lookup error counts as current so
+// a database hiccup never triggers a full re-extraction.
+func (w *Watcher) expressVersionCurrent(ctx context.Context, workspaceHash string) bool {
+	var n int
+	err := w.db.QueryRowContext(ctx,
+		`SELECT count(*) FROM graph_edge_views
+		 WHERE workspace_hash = $1 AND edge_type = 'contains' AND source_file = $2
+		   AND (metadata->>'version')::int >= $3`,
+		workspaceHash, expressVersionFile, expressExtractionVersion).Scan(&n)
+	return err != nil || n > 0
 }
 
-// markExpressBackfill reports true the first time it is called for a
-// workspace in this process.
-func (w *Watcher) markExpressBackfill(workspaceHash string) bool {
+// recordExpressExtraction stores the current version after a complete
+// re-extraction of an Express workspace.
+func (w *Watcher) recordExpressExtraction(ctx context.Context, workspaceHash string) {
+	if w.db == nil || !w.workspaceHasExpress(workspaceHash) {
+		return
+	}
+	meta, _ := json.Marshal(map[string]any{"kind": expressVersionKind, "version": expressExtractionVersion})
+	if _, err := w.db.ExecContext(ctx, recordExpressVersionSQL,
+		workspaceHash, expressVersionFile, expressVersionFile+"::express", meta); err != nil {
+		w.logger.Warn().Err(err).Str("workspace", workspaceHash).Msg("express mounts: record extraction version failed")
+	}
+}
+
+// upgradeExpressExtraction runs the one-off full re-extraction for a workspace
+// behind the current version. The version is recorded only by a complete run
+// (see reextractEdges), so a failed or partial attempt is retried on a later
+// pass, at most once per expressBackfillRetry.
+func (w *Watcher) upgradeExpressExtraction(ctx context.Context, workspaceHash string) {
+	if w.expressVersionCurrent(ctx, workspaceHash) {
+		return
+	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.expressBackfilled[workspaceHash] {
-		return false
+	if w.expressBackfillAt == nil {
+		w.expressBackfillAt = make(map[string]time.Time)
 	}
-	if w.expressBackfilled == nil {
-		w.expressBackfilled = make(map[string]bool)
+	if last, ok := w.expressBackfillAt[workspaceHash]; ok && time.Since(last) < expressBackfillRetry {
+		w.mu.Unlock()
+		return
 	}
-	w.expressBackfilled[workspaceHash] = true
-	return true
+	w.expressBackfillAt[workspaceHash] = time.Now()
+	w.mu.Unlock()
+
+	w.logger.Info().Str("workspace", workspaceHash).Msg("express mounts: re-extracting graph edges for the Express extraction upgrade")
+	if _, complete := w.reextractEdges(ctx, workspaceHash); !complete {
+		w.logger.Warn().Str("workspace", workspaceHash).Msg("express mounts: re-extraction incomplete, will retry")
+	}
 }
 
 func (w *Watcher) workspaceHasExpress(workspaceHash string) bool {
@@ -70,6 +124,8 @@ func (w *Watcher) resolveExpressMounts(ctx context.Context, workspaceHash string
 	}
 	log := w.logger.With().Str("workspace", workspaceHash).Logger()
 
+	w.upgradeExpressExtraction(ctx, workspaceHash)
+
 	rows, err := w.db.QueryContext(ctx,
 		`SELECT source_node, target_node, edge_type, source_file, metadata
 		 FROM graph_edge_views
@@ -82,7 +138,6 @@ func (w *Watcher) resolveExpressMounts(ctx context.Context, workspaceHash string
 		return
 	}
 	var edges []graph.Edge
-	aggregated, routeFiles := map[string]bool{}, map[string]bool{}
 	for rows.Next() {
 		var ge sqlc.GraphEdgeView
 		if err := rows.Scan(&ge.SourceNode, &ge.TargetNode, &ge.EdgeType, &ge.SourceFile, &ge.Metadata); err != nil {
@@ -92,14 +147,6 @@ func (w *Watcher) resolveExpressMounts(ctx context.Context, workspaceHash string
 		}
 		e := sqlcGraphEdgeToGraphEdge(ge)
 		edges = append(edges, e)
-		switch e.Kind {
-		case graph.EdgeContains:
-			aggregated[e.SourceFile] = true
-		case graph.EdgeHTTP:
-			if isScriptFile(e.SourceFile) && e.Metadata["derived"] != graph.ExpressMountMarker {
-				routeFiles[e.SourceFile] = true
-			}
-		}
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -107,19 +154,6 @@ func (w *Watcher) resolveExpressMounts(ctx context.Context, workspaceHash string
 		return
 	}
 	rows.Close()
-
-	// Workspaces indexed before registrations existed skip unchanged files, so
-	// some route files have no aggregate (a changed file may already have one
-	// while its unchanged siblings do not). Re-extract once per process.
-	missing := false
-	for f := range routeFiles {
-		missing = missing || !aggregated[f]
-	}
-	if missing && w.markExpressBackfill(workspaceHash) {
-		log.Info().Msg("express mounts: re-extracting graph edges for pre-existing routes")
-		w.ReextractEdgesForWorkspace(ctx, workspaceHash)
-		return
-	}
 
 	res := graph.ResolveExpressMounts(edges)
 

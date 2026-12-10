@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,6 +91,20 @@ func containsNode(nodes []string, sub string) bool {
 		}
 	}
 	return false
+}
+
+// deleteMountState puts a workspace back into its pre-upgrade shape: derived
+// rows and the extraction version are gone, and so are the registration
+// aggregates of the files matching aggFilter (an SQL condition on sf.node_key).
+func deleteMountState(t *testing.T, db *sql.DB, ws, aggFilter string) {
+	t.Helper()
+	if _, err := db.ExecContext(context.Background(), `DELETE FROM graph_edges ge USING graph_nodes sf
+		WHERE ge.workspace_id = resolve_workspace_short_id($1) AND ge.source_file_id = sf.id
+		  AND (ge.metadata->>'derived' = 'express-mount'
+		    OR ge.metadata->>'kind' = 'express_extraction_version'
+		    OR (ge.metadata->>'kind' = 'express_registrations' AND (`+aggFilter+`)))`, ws); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestExpressMountPrefixResolution(t *testing.T) {
@@ -197,11 +212,7 @@ func TestExpressMountPrefixResolution(t *testing.T) {
 	})
 
 	t.Run("workspace indexed before registrations existed is backfilled once", func(t *testing.T) {
-		if _, err := db.ExecContext(ctx, `DELETE FROM graph_edges
-			WHERE workspace_id = resolve_workspace_short_id($1)
-			  AND (metadata->>'derived' = 'express-mount' OR metadata->>'kind' = 'express_registrations')`, ws); err != nil {
-			t.Fatal(err)
-		}
+		deleteMountState(t, db, ws, "TRUE")
 		w.resolveExpressMounts(ctx, ws)
 		if got := flowHandlers(t, workspaceEdges(t, q, ws), "GET /api/v1/items/data"); len(got) != 1 {
 			t.Errorf("backfill did not restore mounted routes: %v", got)
@@ -289,33 +300,67 @@ func TestExpressMountPassRunsOncePerTick(t *testing.T) {
 	}
 }
 
-func TestExpressMountBackfillsMixedWorkspace(t *testing.T) {
-	f := newMountFixture(t, map[string]string{
-		"api/package.json":    `{"dependencies":{"express":"^4.18.0"}}`,
-		"api/app.js":          "import express from 'express';\nimport itemsRouter from './routes/items';\nconst app = express();\napp.use('/api/v1/items', itemsRouter);\n",
-		"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nfunction getData(req, res) {}\nrouter.get('/data', getData);\nexport default router;\n",
-	}, zerolog.Nop())
+// mountOnlyFixture has a prefixless mount-only router (index.js: just
+// router.use(child)), which leaves no legacy http edge behind.
+var mountOnlyFiles = map[string]string{
+	"api/package.json":    `{"dependencies":{"express":"^4.18.0"}}`,
+	"api/app.js":          "import express from 'express';\nimport index from './routes';\nconst app = express();\napp.use('/api', index);\n",
+	"api/routes/index.js": "import express from 'express';\nconst child = require('./items');\nconst router = express.Router();\nrouter.use(child);\nexport default router;\n",
+	"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nfunction getX(req, res) {}\nrouter.get('/x', getX);\nexport default router;\n",
+}
+
+func TestExpressMountBackfillsMountOnlyFile(t *testing.T) {
+	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
 	ctx := context.Background()
 	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
-	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/v1/items/data"); len(got) != 1 {
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/x"); len(got) != 1 {
 		t.Fatalf("setup: %v", got)
 	}
 
-	// Mixed state: app.js is upgraded (has its aggregate), items.js still has only
-	// its pre-upgrade http edge.
-	if _, err := f.db.ExecContext(ctx, `DELETE FROM graph_edges ge USING graph_nodes sf
-		WHERE ge.workspace_id = resolve_workspace_short_id($1) AND ge.source_file_id = sf.id
-		  AND (ge.metadata->>'derived' = 'express-mount'
-		    OR (ge.metadata->>'kind' = 'express_registrations' AND sf.node_key = 'api/routes/items.js'))`, f.ws); err != nil {
+	// Mixed pre-upgrade state: the parent and the child already have aggregates,
+	// the unchanged mount-only file does not and owns no legacy http edge.
+	deleteMountState(t, f.db, f.ws, "sf.node_key = 'api/routes/index.js'")
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/x"); len(got) != 1 {
+		t.Errorf("mount-only router file was never backfilled, child stays at the wrong URL: %v", got)
+	}
+}
+
+func TestExpressMountBackfillRetriesAfterIncompleteAttempt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file permissions do not stop root")
+	}
+	old := expressBackfillRetry
+	expressBackfillRetry = 0
+	t.Cleanup(func() { expressBackfillRetry = old })
+
+	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
+	ctx := context.Background()
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	deleteMountState(t, f.db, f.ws, "sf.node_key = 'api/routes/index.js'")
+
+	blocked := filepath.Join(f.root, "api/routes/index.js")
+	if err := os.Chmod(blocked, 0o000); err != nil {
 		t.Fatal(err)
 	}
-	f.w.mu.Lock()
-	f.w.expressBackfilled = nil
-	f.w.mu.Unlock()
-
+	t.Cleanup(func() { _ = os.Chmod(blocked, 0o644) })
 	f.w.resolveExpressMounts(ctx, f.ws)
-	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/v1/items/data"); len(got) != 1 {
-		t.Errorf("unchanged router file was never backfilled: %v", got)
+	if f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Fatal("an attempt that could not read a file must not record the extraction version")
+	}
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/x"); len(got) != 0 {
+		t.Fatalf("setup: the unreadable mount-only file should still be missing, got %v", got)
+	}
+
+	if err := os.Chmod(blocked, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/x"); len(got) != 1 {
+		t.Errorf("the failed attempt was never retried: %v", got)
+	}
+	if !f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Error("a complete re-extraction must record the extraction version")
 	}
 }
 
@@ -356,4 +401,77 @@ func TestExpressMountDerivedEdgesKeepRealEdges(t *testing.T) {
 	}
 	f.w.resolveExpressMounts(ctx, f.ws)
 	check("after the router file's edges were deleted")
+	if n := derivedEdgeCount(t, f.q, f.ws); n != 0 {
+		t.Errorf("%d derived rows survived deletion of the router file's edges", n)
+	}
+}
+
+func derivedEdgeCount(t *testing.T, q *sqlc.Queries, ws string) int {
+	t.Helper()
+	n := 0
+	for _, e := range workspaceEdges(t, q, ws) {
+		if e.Metadata["derived"] == graph.ExpressMountMarker {
+			n++
+		}
+	}
+	return n
+}
+
+func TestExpressMountDerivedImportsEdgeKeepsRealImportsEdge(t *testing.T) {
+	f := newMountFixture(t, map[string]string{
+		"api/package.json":    `{"dependencies":{"express":"^4.18.0"}}`,
+		"api/app.js":          "import express from 'express';\nimport itemsRouter from './routes/items';\nconst app = express();\napp.use('/api/v1/items', itemsRouter);\n",
+		"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nfunction getData(req, res) {}\nrouter.get('/data', getData);\nexport default router;\n",
+		"web/a.js":            "import axios from 'axios';\nexport function f() { return axios.get('/api/v1/items/data'); }\n",
+	}, zerolog.Nop())
+	ctx := context.Background()
+
+	const key, handlerFile = "GET /api/v1/items/data", "api/routes/items.js"
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	deleteMountState(t, f.db, f.ws, "FALSE")
+	f.w.recordExpressExtraction(ctx, f.ws)
+	real, _ := json.Marshal(map[string]any{"origin": "real"})
+	if err := f.q.UpsertGraphEdge(ctx, sqlc.UpsertGraphEdgeParams{
+		WorkspaceHash: f.ws, SourceNode: key, TargetNode: handlerFile, EdgeType: string(graph.EdgeImports),
+		SourceFile: "api/app.js", Metadata: real,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	importsEdge := func() *graph.Edge {
+		for _, e := range workspaceEdges(t, f.q, f.ws) {
+			e := e
+			if e.Kind == graph.EdgeImports && e.SourceNode == key && e.TargetNode == handlerFile {
+				return &e
+			}
+		}
+		return nil
+	}
+	check := func(when string) {
+		t.Helper()
+		e := importsEdge()
+		if e == nil {
+			t.Fatalf("%s: the real imports edge is gone", when)
+		}
+		if e.Metadata["origin"] != "real" || e.Metadata["derived"] != nil || e.SourceFile != "api/app.js" {
+			t.Errorf("%s: real imports edge was taken over: source_file=%s metadata=%v", when, e.SourceFile, e.Metadata)
+		}
+	}
+
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if derivedEdgeCount(t, f.q, f.ws) == 0 {
+		t.Fatal("setup: expected derived routes and joins for the mounted router")
+	}
+	check("first pass")
+	f.w.resolveExpressMounts(ctx, f.ws)
+	f.w.resolveExpressMounts(ctx, f.ws)
+	check("repeated passes")
+
+	if err := f.q.DeleteGraphEdgesByFile(ctx, sqlc.DeleteGraphEdgesByFileParams{WorkspaceHash: f.ws, SourceFile: handlerFile}); err != nil {
+		t.Fatal(err)
+	}
+	f.w.resolveExpressMounts(ctx, f.ws)
+	check("after the router file's edges were deleted")
+	if n := derivedEdgeCount(t, f.q, f.ws); n != 0 {
+		t.Errorf("%d derived rows survived deletion of the router file's edges", n)
+	}
 }
