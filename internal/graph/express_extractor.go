@@ -12,6 +12,7 @@ import (
 )
 
 var _ Extractor = (*ExpressExtractor)(nil)
+var _ ImportResolvingExtractor = (*ExpressExtractor)(nil)
 
 type ExpressExtractor struct {
 	logger zerolog.Logger
@@ -32,6 +33,10 @@ func (e *ExpressExtractor) RequiresFrameworks() []string {
 }
 
 func (e *ExpressExtractor) ExtractEdges(filePath string, content []byte) ([]Edge, error) {
+	return e.ExtractEdgesWithImportContext(filePath, content, ImportContext{})
+}
+
+func (e *ExpressExtractor) ExtractEdgesWithImportContext(filePath string, content []byte, ic ImportContext) ([]Edge, error) {
 	ext := filepath.Ext(filePath)
 	lang := grammars.TypescriptLanguage()
 	langStr := "typescript"
@@ -56,6 +61,33 @@ func (e *ExpressExtractor) ExtractEdges(filePath string, content []byte) ([]Edge
 
 	var edges []Edge
 	seen := make(map[string]bool)
+	imports := expressImportSpecifiers(rootNode, lang, bt, content)
+	conditionals := expressConditionalRanges(rootNode, lang)
+	var registrations []any
+
+	addMiddleware := func(n *gotreesitter.Node, handler string) {
+		for _, mw := range tsExtractMiddleware(bt, n, lang) {
+			edgeKey := "middleware:" + mw + "->" + handler
+			if !seen[edgeKey] {
+				seen[edgeKey] = true
+				edges = append(edges, Edge{
+					SourceNode: mw,
+					TargetNode: handler,
+					Kind:       EdgeMiddleware,
+					SourceFile: relFile,
+					Line:       lineForByte(content, n.StartByte()),
+					Language:   langStr,
+				})
+			}
+		}
+	}
+
+	addRegistration := func(n, argsNode *gotreesitter.Node, method, receiver string) {
+		if reg := expressRegistration(bt, n, argsNode, lang, method, receiver, imports, ic, relFile, conditionals); reg != nil {
+			reg["line"] = lineForByte(content, n.StartByte())
+			registrations = append(registrations, reg)
+		}
+	}
 
 	extractHTTP := func(n *gotreesitter.Node) {
 		method := tsExtractHTTPMethod(bt, n, lang)
@@ -74,6 +106,7 @@ func (e *ExpressExtractor) ExtractEdges(filePath string, content []byte) ([]Edge
 		// tsExtractPath would otherwise misread the middleware reference as an
 		// (unresolvable) path argument and skip the call entirely.
 		if method == "USE" && tsCountArgs(argsNode, lang) == 1 {
+			addRegistration(n, argsNode, method, receiver)
 			arg := tsArgNode(argsNode, lang, 0)
 			if arg == nil {
 				return
@@ -101,9 +134,16 @@ func (e *ExpressExtractor) ExtractEdges(filePath string, content []byte) ([]Edge
 			return
 		}
 
+		addRegistration(n, argsNode, method, receiver)
+
 		path := tsExtractPath(bt, n, lang)
 		if path == "" {
 			e.logger.Warn().Str("file", filePath).Str("method", method).Msg("empty path in route")
+			if method != "USE" {
+				if handler := tsExtractHandlerName(bt, n, lang, method, path); !strings.HasPrefix(handler, "<anonymous_") {
+					addMiddleware(n, handler)
+				}
+			}
 			return
 		}
 		if strings.HasPrefix(path, "<var:") {
@@ -112,7 +152,6 @@ func (e *ExpressExtractor) ExtractEdges(filePath string, content []byte) ([]Edge
 		}
 
 		handler := tsExtractHandlerName(bt, n, lang, method, path)
-		middleware := tsExtractMiddleware(bt, n, lang)
 
 		source := strings.TrimSpace(method + " " + path)
 		if seen[source] {
@@ -130,20 +169,7 @@ func (e *ExpressExtractor) ExtractEdges(filePath string, content []byte) ([]Edge
 			Metadata:   map[string]any{"method": method, "path": path},
 		})
 
-		for _, mw := range middleware {
-			edgeKey := "middleware:" + mw + "->" + handler
-			if !seen[edgeKey] {
-				seen[edgeKey] = true
-				edges = append(edges, Edge{
-					SourceNode: mw,
-					TargetNode: handler,
-					Kind:       EdgeMiddleware,
-					SourceFile: relFile,
-					Line:       lineForByte(content, n.StartByte()),
-					Language:   langStr,
-				})
-			}
-		}
+		addMiddleware(n, handler)
 	}
 
 	walkNodes(rootNode, lang, "call_expression", func(n *gotreesitter.Node) {
@@ -176,6 +202,16 @@ func (e *ExpressExtractor) ExtractEdges(filePath string, content []byte) ([]Edge
 		}
 	})
 
+	if len(registrations) > 0 {
+		edges = append(edges, Edge{
+			SourceNode: relFile,
+			TargetNode: relFile + "::<express-registrations>",
+			Kind:       EdgeContains,
+			SourceFile: relFile,
+			Language:   langStr,
+			Metadata:   map[string]any{"kind": ExpressRegistrationsKind, "registrations": registrations},
+		})
+	}
 	if len(edges) == 0 {
 		return nil, nil
 	}

@@ -1,0 +1,568 @@
+//go:build integration
+
+package watcher
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/nano-brain/nano-brain/internal/config"
+	"github.com/nano-brain/nano-brain/internal/flow"
+	"github.com/nano-brain/nano-brain/internal/graph"
+	"github.com/nano-brain/nano-brain/internal/storage"
+	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
+	"github.com/nano-brain/nano-brain/internal/symbol"
+	"github.com/nano-brain/nano-brain/internal/testutil"
+	"github.com/rs/zerolog"
+)
+
+func writeFixture(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		p := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func workspaceEdges(t *testing.T, q *sqlc.Queries, ws string) []graph.Edge {
+	t.Helper()
+	rows, err := q.ListAllEdgesByWorkspace(context.Background(), ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edges := make([]graph.Edge, 0, len(rows))
+	for _, r := range rows {
+		edges = append(edges, sqlcGraphEdgeToGraphEdge(r))
+	}
+	return edges
+}
+
+func flowHandlers(t *testing.T, edges []graph.Edge, entry string) []string {
+	t.Helper()
+	var out []string
+	for _, n := range flow.BuildFlow(edges, entry, 4, 10).Nodes {
+		if n.Role == flow.RoleHandler {
+			out = append(out, n.ID)
+		}
+	}
+	return out
+}
+
+func impactNodes(t *testing.T, q *sqlc.Queries, ws, node string, maxDepth int) []string {
+	t.Helper()
+	seen := map[string]bool{node: true}
+	var out []string
+	frontier := symbol.ExpandImpactFrontier([]string{node})
+	for depth := 1; depth <= maxDepth && len(frontier) > 0; depth++ {
+		rows, err := q.GetImpactorsByTargets(context.Background(), sqlc.GetImpactorsByTargetsParams{WorkspaceHash: ws, Column2: frontier})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var next []string
+		for _, r := range rows {
+			if !seen[r.SourceNode] {
+				seen[r.SourceNode] = true
+				out = append(out, r.SourceNode)
+				next = append(next, r.SourceNode)
+			}
+		}
+		frontier = symbol.ExpandImpactFrontier(next)
+	}
+	return out
+}
+
+func containsNode(nodes []string, sub string) bool {
+	for _, n := range nodes {
+		if strings.Contains(n, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// deleteMountState puts a workspace back into its pre-upgrade shape: derived
+// rows and the extraction version are gone, and so are the registration
+// aggregates of the files matching aggFilter (an SQL condition on sf.node_key).
+func deleteMountState(t *testing.T, db *sql.DB, ws, aggFilter string) {
+	t.Helper()
+	if _, err := db.ExecContext(context.Background(), `DELETE FROM graph_edges ge USING graph_nodes sf
+		WHERE ge.workspace_id = resolve_workspace_short_id($1) AND ge.source_file_id = sf.id
+		  AND (ge.metadata->>'derived' = 'express-mount'
+		    OR ge.metadata->>'kind' = 'express_extraction_version'
+		    OR (ge.metadata->>'kind' = 'express_registrations' AND (`+aggFilter+`)))`, ws); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExpressMountPrefixResolution(t *testing.T) {
+	ctx := context.Background()
+	pool := testutil.SetupTestDB(t)
+	db := stdlib.OpenDBFromPool(pool)
+	t.Cleanup(func() { _ = db.Close() })
+	q := sqlc.New(db)
+	root := t.TempDir()
+	writeFixture(t, root, map[string]string{
+		"api/package.json":      `{"dependencies":{"express":"^4.18.0"}}`,
+		"api/app.js":            "import express from 'express';\nimport itemsRouter from './routes/items';\nimport usersRouter from './routes/users';\nconst app = express();\napp.use('/api/v1/items', itemsRouter);\napp.use('/api/v1/users', usersRouter);\nimport ordersRouter from './routes/orders';\nimport billingRouter from './routes/billing';\napp.use('/api/v1/orders', ordersRouter);\napp.use('/api/v1/billing', billingRouter);\n",
+		"api/routes/items.js":   "import express from 'express';\nconst router = express.Router();\nfunction getItemsData(req, res) { res.json([]); }\nfunction getItem(req, res) { res.json({}); }\nrouter.get('/data', getItemsData);\nrouter.get('/:id', getItem);\nexport default router;\n",
+		"api/routes/users.js":   "import express from 'express';\nconst router = express.Router();\nfunction getUserData(req, res) { res.json([]); }\nrouter.get('/data', getUserData);\nexport default router;\n",
+		"api/routes/orders.js":  "import express from 'express';\nimport ctrl from '../ctrl';\nconst router = express.Router();\nrouter.get('/summary', ctrl.summary);\nrouter.get('/', ctrl.list);\nexport default router;\n",
+		"api/routes/billing.js": "import express from 'express';\nimport ctrl from '../ctrl';\nconst router = express.Router();\nrouter.get('/summary', ctrl.summary);\nexport default router;\n",
+		"web/network/items.js":  "import axios from 'axios';\nexport function getItems() { return axios.get('/api/v1/items/data'); }\nexport function getItem(id) { return axios.get(`/api/v1/items/${id}?expand=1`); }\n",
+	})
+	ws, err := storage.WorkspaceHash(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.UpsertWorkspace(ctx, sqlc.UpsertWorkspaceParams{Hash: ws, Path: root, Name: "express-mounts-fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	expressEx, err := graph.NewExpressExtractor(zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	integEx, err := graph.NewJSIntegrationExtractor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(db, q, zerolog.Nop(), config.Config{Storage: config.StorageConfig{MaxFileSize: 1 << 20}}).
+		WithGraphRegistry(graph.NewRegistry(expressEx, integEx), q).
+		WithFrameworkDetector(graph.NewFrameworkDetector(graph.DefaultRules))
+	if err := w.WatchWithFilter("code", root, ws, "**/*", nil, []string{".js"}); err != nil {
+		t.Fatal(err)
+	}
+	w.ReextractEdgesForWorkspace(ctx, ws)
+	edges := workspaceEdges(t, q, ws)
+
+	t.Run("distinct routes, own handler only", func(t *testing.T) {
+		if got := flowHandlers(t, edges, "GET /api/v1/items/data"); len(got) != 1 || got[0] != "api/routes/items.js::getItemsData" {
+			t.Errorf("items flow handlers = %v", got)
+		}
+		if got := flowHandlers(t, edges, "GET /api/v1/users/data"); len(got) != 1 || got[0] != "api/routes/users.js::getUserData" {
+			t.Errorf("users flow handlers = %v", got)
+		}
+	})
+
+	t.Run("impact from handler reaches the frontend caller", func(t *testing.T) {
+		got := impactNodes(t, q, ws, "api/routes/items.js::getItemsData", 3)
+		if !containsNode(got, "web/network/items.js") {
+			t.Errorf("static caller not in impact: %v", got)
+		}
+	})
+
+	t.Run("impact from the handler file reaches the frontend caller", func(t *testing.T) {
+		got := impactNodes(t, q, ws, "api/routes/items.js", 3)
+		if !containsNode(got, "web/network/items.js::getItems") || !containsNode(got, "web/network/items.js::getItem") {
+			t.Errorf("file-level impact misses callers: %v", got)
+		}
+	})
+
+	t.Run("param route matches template caller", func(t *testing.T) {
+		got := impactNodes(t, q, ws, "api/routes/items.js::getItem", 3)
+		if !containsNode(got, "web/network/items.js") || !containsNode(got, "${id}") {
+			t.Errorf("template caller not in impact: %v", got)
+		}
+	})
+
+	t.Run("flow from caller continues into handler", func(t *testing.T) {
+		var entry string
+		for _, e := range edges {
+			if e.Kind == graph.EdgeIntegration && e.TargetNode == "GET /api/v1/items/data" {
+				entry = e.SourceNode
+			}
+		}
+		if entry == "" {
+			t.Fatal("no integration edge for the static caller")
+		}
+		got := flowHandlers(t, edges, entry)
+		if len(got) != 1 || got[0] != "api/routes/items.js::getItemsData" {
+			t.Errorf("caller flow handlers = %v", got)
+		}
+	})
+
+	t.Run("same local key and handler name in two routers keeps both", func(t *testing.T) {
+		for _, key := range []string{"GET /api/v1/orders/summary", "GET /api/v1/billing/summary", "GET /api/v1/orders"} {
+			if got := flowHandlers(t, edges, key); len(got) != 1 {
+				t.Errorf("%s handlers = %v", key, got)
+			}
+		}
+	})
+
+	t.Run("router-local key still resolves and rerun is idempotent", func(t *testing.T) {
+		if got := flowHandlers(t, edges, "GET /data"); len(got) != 2 {
+			t.Errorf("legacy local key handlers = %v, want both (unchanged behavior)", got)
+		}
+		w.ReextractEdgesForWorkspace(ctx, ws)
+		if again := workspaceEdges(t, q, ws); len(again) != len(edges) {
+			t.Errorf("edge count changed on rerun: %d vs %d", len(edges), len(again))
+		}
+	})
+
+	t.Run("workspace indexed before registrations existed is backfilled once", func(t *testing.T) {
+		deleteMountState(t, db, ws, "TRUE")
+		w.resolveExpressMounts(ctx, ws)
+		if got := flowHandlers(t, workspaceEdges(t, q, ws), "GET /api/v1/items/data"); len(got) != 1 {
+			t.Errorf("backfill did not restore mounted routes: %v", got)
+		}
+	})
+
+	t.Run("changed prefix in app file is picked up live", func(t *testing.T) {
+		writeFixture(t, root, map[string]string{
+			"api/app.js": "import express from 'express';\nimport itemsRouter from './routes/items';\nimport usersRouter from './routes/users';\nconst app = express();\napp.use('/api/v2/items', itemsRouter);\napp.use('/api/v1/users', usersRouter);\n",
+		})
+		w.handleFSEventForTest(ctx, filepath.Join(root, "api/app.js"), fsnotify.Write)
+		live := workspaceEdges(t, q, ws)
+		if got := flowHandlers(t, live, "GET /api/v2/items/data"); len(got) != 1 {
+			t.Errorf("v2 key missing: %v", got)
+		}
+		for _, e := range live {
+			if e.Kind == graph.EdgeHTTP && e.SourceNode == "GET /api/v1/items/data" {
+				t.Errorf("stale derived key survived: %+v", e)
+			}
+		}
+	})
+}
+
+type mountFixture struct {
+	w    *Watcher
+	q    *sqlc.Queries
+	db   *sql.DB
+	ws   string
+	root string
+}
+
+func newMountFixture(t *testing.T, files map[string]string, logger zerolog.Logger) mountFixture {
+	t.Helper()
+	pool := testutil.SetupTestDB(t)
+	db := stdlib.OpenDBFromPool(pool)
+	t.Cleanup(func() { _ = db.Close() })
+	q := sqlc.New(db)
+	root := t.TempDir()
+	writeFixture(t, root, files)
+	ws, err := storage.WorkspaceHash(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.UpsertWorkspace(context.Background(), sqlc.UpsertWorkspaceParams{Hash: ws, Path: root, Name: "express-mounts-fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	expressEx, err := graph.NewExpressExtractor(zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	integEx, err := graph.NewJSIntegrationExtractor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(db, q, logger, config.Config{Storage: config.StorageConfig{MaxFileSize: 1 << 20}}).
+		WithGraphRegistry(graph.NewRegistry(expressEx, integEx), q).
+		WithFrameworkDetector(graph.NewFrameworkDetector(graph.DefaultRules))
+	if err := w.WatchWithFilter("code", root, ws, "**/*", nil, []string{".js"}); err != nil {
+		t.Fatal(err)
+	}
+	return mountFixture{w, q, db, ws, root}
+}
+
+const mountLogMsg = "express mount resolution complete"
+
+func TestExpressMountPassRunsOncePerTick(t *testing.T) {
+	var buf bytes.Buffer
+	f := newMountFixture(t, map[string]string{
+		"api/package.json":    `{"dependencies":{"express":"^4.18.0"}}`,
+		"api/app.js":          "import express from 'express';\nimport itemsRouter from './routes/items';\nconst app = express();\napp.use('/api/v1/items', itemsRouter);\n",
+		"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nrouter.get('/data', getData);\nexport default router;\n",
+	}, zerolog.New(&buf))
+	ctx := context.Background()
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	buf.Reset()
+
+	writeFixture(t, f.root, map[string]string{"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nrouter.get('/data', getData);\nrouter.get('/more', getMore);\nexport default router;\n"})
+	f.w.handleFSEventForTest(ctx, filepath.Join(f.root, "api/routes/items.js"), fsnotify.Write)
+
+	if n := strings.Count(buf.String(), mountLogMsg); n != 1 {
+		t.Fatalf("mount pass ran %d times in one tick (scan + contextual re-extract), want 1:\n%s", n, buf.String())
+	}
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/v1/items/more"); len(got) != 1 {
+		t.Errorf("tick did not compose the new route: %v", got)
+	}
+}
+
+// mountOnlyFixture has a prefixless mount-only router (index.js: just
+// router.use(child)), which leaves no legacy http edge behind.
+var mountOnlyFiles = map[string]string{
+	"api/package.json":    `{"dependencies":{"express":"^4.18.0"}}`,
+	"api/app.js":          "import express from 'express';\nimport index from './routes';\nconst app = express();\napp.use('/api', index);\n",
+	"api/routes/index.js": "import express from 'express';\nconst child = require('./items');\nconst router = express.Router();\nrouter.use(child);\nexport default router;\n",
+	"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nfunction getX(req, res) {}\nrouter.get('/x', getX);\nexport default router;\n",
+}
+
+func TestExpressMountBackfillsMountOnlyFile(t *testing.T) {
+	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
+	ctx := context.Background()
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/x"); len(got) != 1 {
+		t.Fatalf("setup: %v", got)
+	}
+
+	// Mixed pre-upgrade state: the parent and the child already have aggregates,
+	// the unchanged mount-only file does not and owns no legacy http edge.
+	deleteMountState(t, f.db, f.ws, "sf.node_key = 'api/routes/index.js'")
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/x"); len(got) != 1 {
+		t.Errorf("mount-only router file was never backfilled, child stays at the wrong URL: %v", got)
+	}
+}
+
+func TestExpressMountBackfillRetriesAfterIncompleteAttempt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file permissions do not stop root")
+	}
+	old := expressBackfillRetry
+	expressBackfillRetry = 0
+	t.Cleanup(func() { expressBackfillRetry = old })
+
+	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
+	ctx := context.Background()
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	deleteMountState(t, f.db, f.ws, "sf.node_key = 'api/routes/index.js'")
+
+	blocked := filepath.Join(f.root, "api/routes/index.js")
+	if err := os.Chmod(blocked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(blocked, 0o644) })
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Fatal("an attempt that could not read a file must not record the extraction version")
+	}
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/x"); len(got) != 0 {
+		t.Fatalf("setup: the unreadable mount-only file should still be missing, got %v", got)
+	}
+
+	if err := os.Chmod(blocked, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/x"); len(got) != 1 {
+		t.Errorf("the failed attempt was never retried: %v", got)
+	}
+	if !f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Error("a complete re-extraction must record the extraction version")
+	}
+}
+
+func TestExpressMountDerivedEdgesKeepRealEdges(t *testing.T) {
+	f := newMountFixture(t, map[string]string{
+		"api/package.json":    `{"dependencies":{"express":"^4.18.0"}}`,
+		"api/app.js":          "import express from 'express';\nimport itemsRouter from './routes/items';\nconst app = express();\napp.get('/api/v1/items/data', ctrl.list);\napp.use('/api/v1/items', itemsRouter);\n",
+		"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nrouter.get('/data', ctrl.list);\nexport default router;\n",
+	}, zerolog.Nop())
+	ctx := context.Background()
+	realEdge := func() *graph.Edge {
+		for _, e := range workspaceEdges(t, f.q, f.ws) {
+			e := e
+			if e.Kind == graph.EdgeHTTP && e.SourceNode == "GET /api/v1/items/data" && e.TargetNode == "ctrl.list" {
+				return &e
+			}
+		}
+		return nil
+	}
+	check := func(when string) {
+		t.Helper()
+		e := realEdge()
+		if e == nil {
+			t.Fatalf("%s: the real app.js route edge is gone", when)
+		}
+		if e.Metadata["derived"] != nil || e.SourceFile != "api/app.js" {
+			t.Errorf("%s: real edge was taken over by the derived pass: source_file=%s metadata=%v", when, e.SourceFile, e.Metadata)
+		}
+	}
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	check("first pass")
+	f.w.resolveExpressMounts(ctx, f.ws)
+	f.w.resolveExpressMounts(ctx, f.ws)
+	check("repeated passes")
+
+	if err := f.q.DeleteGraphEdgesByFile(ctx, sqlc.DeleteGraphEdgesByFileParams{WorkspaceHash: f.ws, SourceFile: "api/routes/items.js"}); err != nil {
+		t.Fatal(err)
+	}
+	f.w.resolveExpressMounts(ctx, f.ws)
+	check("after the router file's edges were deleted")
+	if n := derivedEdgeCount(t, f.q, f.ws); n != 0 {
+		t.Errorf("%d derived rows survived deletion of the router file's edges", n)
+	}
+}
+
+func derivedEdgeCount(t *testing.T, q *sqlc.Queries, ws string) int {
+	t.Helper()
+	n := 0
+	for _, e := range workspaceEdges(t, q, ws) {
+		if e.Metadata["derived"] == graph.ExpressMountMarker {
+			n++
+		}
+	}
+	return n
+}
+
+func TestExpressMountDerivedImportsEdgeKeepsRealImportsEdge(t *testing.T) {
+	f := newMountFixture(t, map[string]string{
+		"api/package.json":    `{"dependencies":{"express":"^4.18.0"}}`,
+		"api/app.js":          "import express from 'express';\nimport itemsRouter from './routes/items';\nconst app = express();\napp.use('/api/v1/items', itemsRouter);\n",
+		"api/routes/items.js": "import express from 'express';\nconst router = express.Router();\nfunction getData(req, res) {}\nrouter.get('/data', getData);\nexport default router;\n",
+		"web/a.js":            "import axios from 'axios';\nexport function f() { return axios.get('/api/v1/items/data'); }\n",
+	}, zerolog.Nop())
+	ctx := context.Background()
+
+	const key, handlerFile = "GET /api/v1/items/data", "api/routes/items.js"
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	deleteMountState(t, f.db, f.ws, "FALSE")
+	f.w.recordExpressExtraction(ctx, f.ws)
+	real, _ := json.Marshal(map[string]any{"origin": "real"})
+	if err := f.q.UpsertGraphEdge(ctx, sqlc.UpsertGraphEdgeParams{
+		WorkspaceHash: f.ws, SourceNode: key, TargetNode: handlerFile, EdgeType: string(graph.EdgeImports),
+		SourceFile: "api/app.js", Metadata: real,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	importsEdge := func() *graph.Edge {
+		for _, e := range workspaceEdges(t, f.q, f.ws) {
+			e := e
+			if e.Kind == graph.EdgeImports && e.SourceNode == key && e.TargetNode == handlerFile {
+				return &e
+			}
+		}
+		return nil
+	}
+	check := func(when string) {
+		t.Helper()
+		e := importsEdge()
+		if e == nil {
+			t.Fatalf("%s: the real imports edge is gone", when)
+		}
+		if e.Metadata["origin"] != "real" || e.Metadata["derived"] != nil || e.SourceFile != "api/app.js" {
+			t.Errorf("%s: real imports edge was taken over: source_file=%s metadata=%v", when, e.SourceFile, e.Metadata)
+		}
+	}
+
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if derivedEdgeCount(t, f.q, f.ws) == 0 {
+		t.Fatal("setup: expected derived routes and joins for the mounted router")
+	}
+	check("first pass")
+	f.w.resolveExpressMounts(ctx, f.ws)
+	f.w.resolveExpressMounts(ctx, f.ws)
+	check("repeated passes")
+
+	if err := f.q.DeleteGraphEdgesByFile(ctx, sqlc.DeleteGraphEdgesByFileParams{WorkspaceHash: f.ws, SourceFile: handlerFile}); err != nil {
+		t.Fatal(err)
+	}
+	f.w.resolveExpressMounts(ctx, f.ws)
+	check("after the router file's edges were deleted")
+	if n := derivedEdgeCount(t, f.q, f.ws); n != 0 {
+		t.Errorf("%d derived rows survived deletion of the router file's edges", n)
+	}
+}
+
+const failMiddlewareInserts = `
+CREATE OR REPLACE FUNCTION zz_fail_middleware() RETURNS trigger AS $$
+BEGIN RAISE EXCEPTION 'injected persistence failure'; END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER zz_fail_middleware BEFORE INSERT ON graph_edges
+FOR EACH ROW WHEN (NEW.edge_type = 'middleware') EXECUTE FUNCTION zz_fail_middleware();`
+
+func injectPersistenceFailure(t *testing.T, db *sql.DB) (restore func()) {
+	t.Helper()
+	if _, err := db.ExecContext(context.Background(), failMiddlewareInserts); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if _, err := db.ExecContext(context.Background(), `DROP TRIGGER zz_fail_middleware ON graph_edges`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestExpressMountDoesNotRecordVersionAfterPersistenceFailure(t *testing.T) {
+	old := expressBackfillRetry
+	expressBackfillRetry = 0
+	t.Cleanup(func() { expressBackfillRetry = old })
+
+	var buf bytes.Buffer
+	f := newMountFixture(t, mountOnlyFiles, zerolog.New(&buf))
+	ctx := context.Background()
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	deleteMountState(t, f.db, f.ws, "sf.node_key = 'api/routes/index.js'")
+
+	restore := injectPersistenceFailure(t, f.db)
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Fatal("a file whose edges could not be persisted must not let the upgrade record the extraction version")
+	}
+	if !strings.Contains(buf.String(), "express mounts: file could not be re-extracted") {
+		t.Errorf("failing path was not logged at warn level:\n%s", buf.String())
+	}
+
+	restore()
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if !f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Error("the next pass must retry and record the version")
+	}
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/x"); len(got) != 1 {
+		t.Errorf("retry did not restore the mounted route: %v", got)
+	}
+}
+
+func TestExpressMountBackfillBacksOffBetweenFailures(t *testing.T) {
+	oldBase, oldMax := expressBackfillRetry, expressBackfillMax
+	expressBackfillRetry, expressBackfillMax = time.Hour, 100*time.Hour
+	t.Cleanup(func() { expressBackfillRetry, expressBackfillMax = oldBase, oldMax })
+
+	var buf bytes.Buffer
+	f := newMountFixture(t, mountOnlyFiles, zerolog.New(&buf))
+	ctx := context.Background()
+	f.w.ReextractEdgesForWorkspace(ctx, f.ws)
+	deleteMountState(t, f.db, f.ws, "sf.node_key = 'api/routes/index.js'")
+	injectPersistenceFailure(t, f.db)
+
+	attempts := func() int {
+		return strings.Count(buf.String(), "re-extracting graph edges for the Express extraction upgrade")
+	}
+	failures := func() int {
+		f.w.mu.Lock()
+		defer f.w.mu.Unlock()
+		return f.w.expressBackfill[f.ws].failures
+	}
+
+	f.w.resolveExpressMounts(ctx, f.ws)
+	f.w.resolveExpressMounts(ctx, f.ws)
+	if attempts() != 1 || failures() != 1 {
+		t.Fatalf("second pass inside the backoff window must not retry: attempts=%d failures=%d", attempts(), failures())
+	}
+
+	for want := 2; want <= 3; want++ {
+		f.w.mu.Lock()
+		f.w.expressBackfill[f.ws].last = time.Now().Add(-expressBackfillDelay(want-1) - time.Minute)
+		f.w.mu.Unlock()
+		f.w.resolveExpressMounts(ctx, f.ws)
+		if failures() != want || attempts() != want {
+			t.Fatalf("after the window elapsed: attempts=%d failures=%d, want %d", attempts(), failures(), want)
+		}
+	}
+	if expressBackfillDelay(3) != 4*time.Hour {
+		t.Errorf("delay after 3 failures = %v, want 4h", expressBackfillDelay(3))
+	}
+}

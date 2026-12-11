@@ -85,6 +85,9 @@ func resolveHandlerName(targetNode string) string {
 	if strings.Contains(targetNode, "#") {
 		return targetNode
 	}
+	if graph.IsCanonicalJSCallTarget(targetNode) {
+		return targetNode[strings.LastIndex(targetNode, "::")+2:]
+	}
 	return lastDottedSegment(targetNode)
 }
 

@@ -274,6 +274,9 @@ func BuildFlow(edges []graph.Edge, entry string, maxDepth, maxFanout int) Flow {
 	handlerSet := make(map[string]bool)
 	for _, h := range handlerNames {
 		handlerSet[h] = true
+		if graph.IsCanonicalJSCallTarget(h) {
+			handlerSet[symbolPart(h)] = true
+		}
 	}
 	for _, e := range edges {
 		if e.Kind != graph.EdgeMiddleware {
@@ -298,6 +301,28 @@ func BuildFlow(edges []graph.Edge, entry string, maxDepth, maxFanout int) Flow {
 	queue := make([]bfsItem, 0, len(handlerNames))
 	for _, h := range handlerNames {
 		queue = append(queue, bfsItem{bareName: h, depth: 0})
+	}
+
+	// followRoute continues from an http_call integration leaf into the
+	// handler it was joined to: the target is itself a route key, or a
+	// reconcile edge written by the Express mount pass points it at one.
+	followRoute := func(target string, depth int) {
+		keys := []string{target}
+		for _, e := range idx.bySource[target] {
+			if e.Kind == graph.EdgeReconcile && e.Metadata["kind"] == "http_join" {
+				keys = append(keys, e.TargetNode)
+			}
+		}
+		for _, key := range keys {
+			for _, e := range idx.bySource[key] {
+				if e.Kind != graph.EdgeHTTP || e.Metadata["mount"] == "aliased" {
+					continue
+				}
+				addNode(FlowNode{ID: e.TargetNode, Name: e.TargetNode, Role: RoleHandler})
+				addEdge(FlowEdge{From: target, To: e.TargetNode, Kind: "http"})
+				queue = append(queue, bfsItem{bareName: e.TargetNode, depth: depth + 1})
+			}
+		}
 	}
 
 	for len(queue) > 0 {
@@ -328,7 +353,7 @@ func BuildFlow(edges []graph.Edge, entry string, maxDepth, maxFanout int) Flow {
 		fileByID := make(map[string]string)
 		fileSet := make(map[string]bool)
 		for _, e := range sourceNodes {
-			if e.Kind == graph.EdgeCalls || e.Kind == graph.EdgeReconcile {
+			if e.Kind == graph.EdgeCalls || e.Kind == graph.EdgeReconcile || e.Kind == graph.EdgeIntegration {
 				sourceNodeIDs[e.SourceNode] = true
 				fileByID[e.SourceNode] = e.SourceFile
 				fileSet[e.SourceFile] = true
@@ -386,6 +411,7 @@ func BuildFlow(edges []graph.Edge, entry string, maxDepth, maxFanout int) Flow {
 						addNode(FlowNode{ID: target, Name: target, Role: RoleIntegration})
 					}
 					addEdge(FlowEdge{From: item.bareName, To: target, Kind: "integration", Line: e.Line, Conditional: edgeConditional(e), ConditionLabel: edgeConditionLabel(e)})
+					followRoute(target, item.depth)
 					continue
 				}
 
@@ -404,6 +430,7 @@ func BuildFlow(edges []graph.Edge, entry string, maxDepth, maxFanout int) Flow {
 								addNode(FlowNode{ID: target, Name: target, Role: RoleIntegration})
 							}
 							addEdge(FlowEdge{From: item.bareName, To: target, Kind: "integration", Line: out.Line, Conditional: edgeConditional(out), ConditionLabel: edgeConditionLabel(out)})
+							followRoute(target, item.depth)
 							continue
 						}
 						if out.Kind == graph.EdgeReconcile {

@@ -129,6 +129,10 @@ type Watcher struct {
 	// It is drained with the debounce batch, so a removed or unparsable event
 	// still re-extracts every source file in the owning workspace.
 	contextualReextract map[string]bool
+
+	// expressBackfill tracks failed Express extraction upgrade attempts per
+	// workspace (#769), to back retries off.
+	expressBackfill map[string]*expressBackfillState
 	// watchedDirs tracks every directory currently registered with fsnotify.
 	// fsnotify is non-recursive, so each subdirectory must be added individually
 	// for edits inside it to fire events (issue #497). Physical watches are
@@ -623,6 +627,7 @@ func (w *Watcher) processDirty(ctx context.Context) {
 	})
 	sort.Strings(workspaces)
 
+	touched := map[string]bool{}
 	for _, k := range keys {
 		w.mu.Lock()
 		col, ok := w.collections[k]
@@ -630,10 +635,26 @@ func (w *Watcher) processDirty(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		w.scanCollection(ctx, col)
+		w.scanCollectionNoMounts(ctx, col)
+		touched[col.workspaceHash] = true
 	}
 	for _, workspace := range workspaces {
-		w.ReextractEdgesForWorkspace(ctx, workspace)
+		w.reextractEdges(ctx, workspace)
+		touched[workspace] = true
+	}
+	w.resolveExpressMountsOnce(ctx, touched)
+}
+
+// resolveExpressMountsOnce runs the Express mount pass once for each workspace
+// a tick touched, after all of that tick's extraction and Ruby passes.
+func (w *Watcher) resolveExpressMountsOnce(ctx context.Context, touched map[string]bool) {
+	workspaces := make([]string, 0, len(touched))
+	for ws := range touched {
+		workspaces = append(workspaces, ws)
+	}
+	sort.Strings(workspaces)
+	for _, ws := range workspaces {
+		w.resolveExpressMounts(ctx, ws)
 	}
 }
 
@@ -654,9 +675,12 @@ func (w *Watcher) processAll(ctx context.Context) {
 	}
 	w.mu.Unlock()
 
+	touched := map[string]bool{}
 	for _, col := range cols {
-		w.scanCollection(ctx, col)
+		w.scanCollectionNoMounts(ctx, col)
+		touched[col.workspaceHash] = true
 	}
+	w.resolveExpressMountsOnce(ctx, touched)
 }
 
 // watchDir registers an fsnotify watch on dir unless it is already watched.
@@ -783,6 +807,13 @@ func (w *Watcher) recordStartupAdmission(col watchedCollection, path string) {
 }
 
 func (w *Watcher) scanCollection(ctx context.Context, col watchedCollection) {
+	w.scanCollectionNoMounts(ctx, col)
+	w.resolveExpressMounts(ctx, col.workspaceHash)
+}
+
+// scanCollectionNoMounts is scanCollection without the Express mount pass, so
+// a tick that touches several collections of one workspace runs the pass once.
+func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollection) {
 	w.warmFileCacheFromDB(ctx, col)
 	col = col.withRealRoot()
 
@@ -1621,7 +1652,7 @@ func buildEdgeMetadata(e graph.Edge) ([]byte, error) {
 	return json.Marshal(merged)
 }
 
-func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollection, filePath string, content []byte) {
+func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollection, filePath string, content []byte) error {
 	relPath, err := filepath.Rel(col.dirPath, filePath)
 	if err != nil {
 		relPath = filePath
@@ -1642,13 +1673,13 @@ func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollecti
 	edges, err := w.graphRegistry.ExtractEdgesForFrameworksWithImports(relFile, content, col.detectedFrameworks, ic)
 	if err != nil {
 		w.logger.Warn().Err(err).Str("file", filePath).Msg("graph edge extraction failed")
-		return
+		return fmt.Errorf("extract graph edges for %s: %w", filePath, err)
 	}
 
 	tx, err := w.db.BeginTx(ctx, nil)
 	if err != nil {
 		w.logger.Warn().Err(err).Str("file", filePath).Msg("graph tx begin failed")
-		return
+		return fmt.Errorf("begin graph tx for %s: %w", filePath, err)
 	}
 	defer tx.Rollback() //nolint:errcheck
 
@@ -1659,7 +1690,7 @@ func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollecti
 			SourceFile:    sf,
 		}); err != nil {
 			w.logger.Warn().Err(err).Str("file", filePath).Msg("graph edge delete failed")
-			return
+			return fmt.Errorf("delete graph edges for %s: %w", filePath, err)
 		}
 	}
 
@@ -1674,19 +1705,20 @@ func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollecti
 			Metadata:      meta,
 		}); err != nil {
 			w.logger.Warn().Err(err).Str("edge", e.SourceNode+"->"+e.TargetNode).Msg("graph edge upsert failed, rolling back")
-			return
+			return fmt.Errorf("upsert graph edge for %s: %w", filePath, err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		w.logger.Warn().Err(err).Str("file", filePath).Msg("graph tx commit failed")
-		return
+		return fmt.Errorf("commit graph edges for %s: %w", filePath, err)
 	}
 
 	w.logger.Info().
 		Str("file", filePath).
 		Int("edges", len(edges)).
 		Msg("graph edges extracted")
+	return nil
 }
 
 // extractAndUpsertCFGs extracts per-function control-flow graphs for a JS/TS
@@ -1963,8 +1995,20 @@ func (w *Watcher) deleteStaleSymbolSpanDocs(ctx context.Context, col watchedColl
 // that were not admitted, reconciling orphans left by earlier index runs or by
 // files that became gitignored/oversized/deleted.
 func (w *Watcher) ReextractEdgesForWorkspace(ctx context.Context, workspaceHash string) int {
+	res := w.reextractEdges(ctx, workspaceHash)
+	if w.graphRegistry != nil {
+		w.resolveExpressMounts(ctx, workspaceHash)
+	}
+	return res.Count
+}
+
+// reextractEdges is ReextractEdgesForWorkspace without the Express mount pass.
+// A file that could not be read or persisted, or a walk or ctx that stopped
+// early, makes the result incomplete so callers can retry instead of recording
+// the workspace as extracted.
+func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res reextractResult) {
 	if w.graphRegistry == nil {
-		return 0
+		return reextractResult{}
 	}
 
 	w.mu.Lock()
@@ -1976,7 +2020,8 @@ func (w *Watcher) ReextractEdgesForWorkspace(ctx context.Context, workspaceHash 
 	}
 	w.mu.Unlock()
 
-	var count int
+	count := 0
+	var failed []string
 	admitted := make(map[string]bool)
 	sweepSafe := true
 	for _, col := range cols {
@@ -1992,6 +2037,7 @@ func (w *Watcher) ReextractEdgesForWorkspace(ctx context.Context, workspaceHash 
 				// still returns nil overall. Disable the sweep for this run so those
 				// files' existing graph rows are not deleted as false orphans.
 				sweepSafe = false
+				failed = append(failed, path)
 				return nil
 			}
 			if adm.ignore(path, d.IsDir()) {
@@ -2028,9 +2074,13 @@ func (w *Watcher) ReextractEdgesForWorkspace(ctx context.Context, workspaceHash 
 			admitted[path] = true
 			content, err := os.ReadFile(path)
 			if err != nil {
+				failed = append(failed, path)
 				return nil
 			}
-			w.extractAndUpsertEdges(ctx, col, path, content)
+			if err := w.extractAndUpsertEdges(ctx, col, path, content); err != nil {
+				failed = append(failed, path)
+				return nil
+			}
 			if w.graphRegistry.HasControlFlowExtractors() {
 				w.extractAndUpsertCFGs(ctx, col, path, content)
 			}
@@ -2048,7 +2098,20 @@ func (w *Watcher) ReextractEdgesForWorkspace(ctx context.Context, workspaceHash 
 	if sweepSafe {
 		w.sweepOrphanGraphRows(ctx, workspaceHash, admitted)
 	}
-	return count
+	complete := sweepSafe && len(failed) == 0 && ctx.Err() == nil
+	if complete {
+		w.recordExpressExtraction(ctx, workspaceHash)
+	}
+	return reextractResult{Count: count, Complete: complete, Failed: failed}
+}
+
+// reextractResult reports a full edge re-extraction. Complete is false when a
+// file could not be read or persisted, the walk stopped early or ctx ended;
+// Failed lists the paths behind it.
+type reextractResult struct {
+	Count    int
+	Complete bool
+	Failed   []string
 }
 
 // sweepOrphanGraphRows deletes graph_edges and function_flowcharts for the
@@ -2062,10 +2125,11 @@ func (w *Watcher) sweepOrphanGraphRows(ctx context.Context, workspaceHash string
 	if len(admitted) == 0 {
 		return
 	}
-	keep := make([]string, 0, len(admitted))
+	keep := make([]string, 0, len(admitted)+1)
 	for f := range admitted {
 		keep = append(keep, f)
 	}
+	keep = append(keep, expressVersionFile)
 
 	edgeRes, err := w.db.ExecContext(ctx,
 		`DELETE FROM graph_edges ge
