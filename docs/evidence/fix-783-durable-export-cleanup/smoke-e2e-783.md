@@ -1,6 +1,6 @@
 # Smoke: durable export cleanup
 
-Date: 2026-12-11. The server used an isolated HOME, a temporary export directory,
+Date: 2026-12-11, after rebasing onto the merged subagent transcript work. The server used an isolated HOME, a temporary export directory,
 an isolated schema in `nanobrain_test`, and port 3199. An ephemeral local fake
 completion provider returned the input transcript. Workspace names, hashes, and
 temporary paths below are placeholders. Port 3199 was checked before startup.
@@ -42,3 +42,12 @@ SMOKE PASS
 The server and fake provider were stopped by the smoke process's EXIT trap,
 which also dropped the isolated test schema. The smoke did not use the dev
 database or the server on port 3100.
+
+An additional pre-rebase startup check used a fresh isolated test schema and seeded one
+queued real file. With summarization, disk writes, and Claude harvesting all
+disabled, a `serve --unsafe-no-auth --serve-only` process left the file present
+and `/api/status` returned `"export_cleanup_pending":1`. After stopping that
+process and starting `serve --unsafe-no-auth` with the same configuration and
+database, the worker removed the file on startup; the directory was `total 0`
+and status returned `"export_cleanup_pending":0`. The check printed
+`MODES SMOKE PASS` and stopped both owned server processes via its trap.

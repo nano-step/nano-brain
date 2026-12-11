@@ -73,6 +73,9 @@ func TestEnsureSummaryOnDisk_BackfillsAndIsIdempotent(t *testing.T) {
 		CreatedAt:     createdAt,
 		WorkspaceHash: wsHash,
 	}
+	if err := NewPersister(pgDB, nil, false, outputDir, zerolog.Nop()).Save(ctx, summaryMarkdown, meta); err != nil {
+		t.Fatal(err)
+	}
 
 	// Construct persister with writeToDisk=true.
 	p := NewPersister(pgDB, nil, true, outputDir, zerolog.Nop())

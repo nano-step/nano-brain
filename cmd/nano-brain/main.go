@@ -565,7 +565,9 @@ func startServer(configPath string) {
 
 	g, gctx := errgroup.WithContext(ctx)
 	exportCleanup := summarize.NewExportCleanup(db, cfg.Summarization.OutputDir, logger)
-	g.Go(func() error { return exportCleanup.Run(gctx) })
+	if !cfg.Server.ServeOnly {
+		g.Go(func() error { return exportCleanup.Run(gctx) })
+	}
 
 	g.Go(func() error {
 		if err := srv.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {

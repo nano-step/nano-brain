@@ -114,8 +114,8 @@ type harvesterStatusResponse struct {
 }
 
 type statusResponse struct {
-	ExportCleanupPending int64                   `json:"export_cleanup_pending"`
-	ExportCleanupStuck   int64                   `json:"export_cleanup_stuck"`
+	ExportCleanupPending *int64                  `json:"export_cleanup_pending,omitempty"`
+	ExportCleanupStuck   *int64                  `json:"export_cleanup_stuck,omitempty"`
 	PGStatus             string                  `json:"pg_status"`
 	MigrationVersion     int                     `json:"migration_version"`
 	EmbeddingQueueDepth  int                     `json:"embedding_queue_depth"`
@@ -213,10 +213,13 @@ func (h *Health) Status(c echo.Context) error {
 		resp.EmbeddingQueueDepth = h.queue.Depth()
 	}
 	if h.exportCleanupDB != nil {
-		err := h.exportCleanupDB.QueryRowContext(c.Request().Context(), `SELECT count(*) FILTER (WHERE NOT stuck), count(*) FILTER (WHERE stuck) FROM pending_export_removals`).Scan(&resp.ExportCleanupPending, &resp.ExportCleanupStuck)
+		var pending, stuck int64
+		err := h.exportCleanupDB.QueryRowContext(c.Request().Context(), `SELECT count(*) FILTER (WHERE NOT stuck), count(*) FILTER (WHERE stuck) FROM pending_export_removals`).Scan(&pending, &stuck)
 		if err != nil {
 			h.logger.Warn().Err(err).Msg("failed to count pending export removals")
-			return echo.NewHTTPError(http.StatusServiceUnavailable, "failed to count pending export removals")
+		} else {
+			resp.ExportCleanupPending = &pending
+			resp.ExportCleanupStuck = &stuck
 		}
 	}
 

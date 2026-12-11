@@ -19,9 +19,10 @@ import (
 const exportCleanupMaxAttempts = 10
 
 type ExportCleanup struct {
-	db        *sql.DB
-	outputDir string
-	logger    zerolog.Logger
+	db           *sql.DB
+	outputDir    string
+	logger       zerolog.Logger
+	beforeRemove func(string)
 }
 
 func NewExportCleanup(db *sql.DB, outputDir string, logger zerolog.Logger) *ExportCleanup {
@@ -33,14 +34,51 @@ func (s *ExportCleanup) QueueInTx(ctx context.Context, tx *sql.Tx, workspace, se
 	if s.outputDir == "" {
 		return nil
 	}
-	var name string
-	if err := tx.QueryRowContext(ctx, `SELECT name FROM workspaces WHERE hash = $1`, workspace).Scan(&name); err != nil {
-		return fmt.Errorf("lookup export workspace: %w", err)
-	}
-	folder := filepath.Join(s.outputDir, WorkspaceFolderName(name, workspace))
 	marker := "--claude-" + Slugify("Claude Code Session "+sessionID) + "--" + hashPrefix(workspace, 12)
 	sum := sha256.Sum256([]byte(content))
 	digest := hex.EncodeToString(sum[:])
+	entries, err := os.ReadDir(s.outputDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return queueExport(ctx, tx, s.outputDir, "root:"+workspace+":"+marker, workspace, sessionID, digest)
+	}
+	var collisions int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM workspaces WHERE left(hash, $1) = $2 AND hash <> $3`, len(hashPrefix(workspace, 12)), hashPrefix(workspace, 12), workspace).Scan(&collisions); err != nil {
+		return fmt.Errorf("check export workspace identity: %w", err)
+	}
+	if collisions > 0 {
+		return queueExport(ctx, tx, s.outputDir, "root:"+workspace+":"+marker, workspace, sessionID, digest)
+	}
+	for _, entry := range entries {
+		if !matchesWorkspaceFolder(entry.Name(), workspace) || !mayBeExportFolder(entry) {
+			continue
+		}
+		if err := queueFolderExports(ctx, tx, filepath.Join(s.outputDir, entry.Name()), marker, workspace, sessionID, digest); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func matchesWorkspaceFolder(name, workspace string) bool {
+	suffix := "-" + hashPrefix(workspace, 12)
+	return len(name) > len(suffix) && strings.HasSuffix(name, suffix)
+}
+
+func mayBeExportFolder(entry os.DirEntry) bool {
+	if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+		return true
+	}
+	if entry.Type() != 0 {
+		return false
+	}
+	info, err := entry.Info()
+	return err != nil || info.IsDir()
+}
+
+func queueFolderExports(ctx context.Context, tx *sql.Tx, folder, marker, workspace, sessionID, digest string) error {
 	entries, err := os.ReadDir(folder)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -93,12 +131,12 @@ func queueExport(ctx context.Context, tx *sql.Tx, path, marker, workspace, sessi
 		stuck = CASE WHEN $5 = ANY(pending_export_removals.content_sha256) THEN pending_export_removals.stuck ELSE false END,
 		next_attempt_at = CASE WHEN $5 = ANY(pending_export_removals.content_sha256) THEN pending_export_removals.next_attempt_at ELSE now() END,
 		last_error = CASE WHEN $5 = ANY(pending_export_removals.content_sha256) THEN pending_export_removals.last_error ELSE '' END
-		WHERE pending_export_removals.workspace_hash = $3 AND pending_export_removals.session_id = $4`, path, marker, workspace, sessionID, digest)
+		WHERE pending_export_removals.workspace_hash = $3`, path, marker, workspace, sessionID, digest)
 	if err != nil {
 		return fmt.Errorf("queue export cleanup: %w", err)
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return fmt.Errorf("export path already queued for another session: %s", path)
+		return fmt.Errorf("export path already queued for another workspace: %s", path)
 	}
 	return nil
 }
@@ -148,19 +186,54 @@ func (s *ExportCleanup) processOne(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	unlock, acquired := acquireExportMutex(workspace, true)
+	if !acquired {
+		return false, nil
+	}
+	defer unlock()
 	var locked bool
+	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext('summary-export-workspace'))`, workspace).Scan(&locked); err != nil {
+		return false, err
+	}
+	if !locked {
+		return false, nil
+	}
 	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2))`, workspace, sessionID).Scan(&locked); err != nil {
 		return false, err
 	}
 	if !locked {
 		return false, nil
 	}
-	var currentHash string
-	err = tx.QueryRowContext(ctx, `SELECT content_hash FROM document_views WHERE workspace_hash=$1 AND source_path=$2`, workspace, "summary://claude/"+sessionID).Scan(&currentHash)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	rows, err := tx.QueryContext(ctx, `SELECT content_hash, source_path FROM document_views WHERE workspace_hash=$1 AND content_hash = ANY($2::text[])`, workspace, pq.Array(hashes))
+	if err != nil {
 		return false, err
 	}
-	err = removeQueuedExport(path, marker, hashes, currentHash)
+	currentHashes := make(map[string][]string)
+	for rows.Next() {
+		var hash, sourcePath string
+		if err := rows.Scan(&hash, &sourcePath); err != nil {
+			rows.Close()
+			return false, err
+		}
+		currentHashes[hash] = append(currentHashes[hash], sourcePath)
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	var collisions int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM workspaces WHERE left(hash, $1) = $2 AND hash <> $3`, len(hashPrefix(workspace, 12)), hashPrefix(workspace, 12), workspace).Scan(&collisions); err != nil {
+		return false, err
+	}
+	if collisions > 0 {
+		err = fmt.Errorf("workspace export suffix is ambiguous")
+	} else if strings.HasPrefix(marker, "root:"+workspace+":") {
+		err = removeQueuedRoot(path, strings.TrimPrefix(marker, "root:"+workspace+":"), workspace, hashes, currentHashes, s.beforeRemove)
+	} else {
+		err = removeQueuedExport(path, marker, hashes, currentHashes, s.beforeRemove)
+	}
 	if err == nil {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM pending_export_removals WHERE path=$1 AND filename_marker=$2`, path, marker); err != nil {
 			return false, err
@@ -183,9 +256,28 @@ func (s *ExportCleanup) processOne(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-func removeQueuedExport(path, marker string, hashes []string, currentHash string) error {
+func removeQueuedRoot(root, marker, workspace string, hashes []string, currentHashes map[string][]string, beforeRemove func(string)) error {
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read export root: %w", err)
+	}
+	var failures []error
+	for _, entry := range entries {
+		if matchesWorkspaceFolder(entry.Name(), workspace) && mayBeExportFolder(entry) {
+			if err := removeQueuedExport(filepath.Join(root, entry.Name()), marker, hashes, currentHashes, beforeRemove); err != nil {
+				failures = append(failures, err)
+			}
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func removeQueuedExport(path, marker string, hashes []string, currentHashes map[string][]string, beforeRemove func(string)) error {
 	if marker == "" {
-		return removeMatchingExport(path, hashes, currentHash, false)
+		return removeMatchingExport(path, hashes, currentHashes, false, beforeRemove)
 	}
 	entries, err := os.ReadDir(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -194,18 +286,19 @@ func removeQueuedExport(path, marker string, hashes []string, currentHash string
 	if err != nil {
 		return fmt.Errorf("read export directory: %w", err)
 	}
+	var failures []error
 	for _, entry := range entries {
 		if entry.IsDir() || !matchesExport(entry.Name(), marker) {
 			continue
 		}
-		if err := removeMatchingExport(filepath.Join(path, entry.Name()), hashes, currentHash, true); err != nil {
-			return err
+		if err := removeMatchingExport(filepath.Join(path, entry.Name()), hashes, currentHashes, true, beforeRemove); err != nil {
+			failures = append(failures, err)
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
-func removeMatchingExport(path string, hashes []string, currentHash string, skipDifferent bool) error {
+func removeMatchingExport(path string, hashes []string, currentHashes map[string][]string, skipDifferent bool, beforeRemove func(string)) error {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -215,11 +308,16 @@ func removeMatchingExport(path string, hashes []string, currentHash string, skip
 	}
 	sum := sha256.Sum256(data)
 	actual := hex.EncodeToString(sum[:])
-	if actual == currentHash {
-		return fmt.Errorf("export belongs to current session content")
+	for _, sourcePath := range currentHashes[actual] {
+		if !filepath.IsAbs(sourcePath) || filepath.Clean(sourcePath) != filepath.Clean(path) {
+			return fmt.Errorf("export content is referenced by a current workspace document: %s", path)
+		}
 	}
 	for _, hash := range hashes {
 		if actual == hash {
+			if beforeRemove != nil {
+				beforeRemove(path)
+			}
 			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("remove export: %w", err)
 			}

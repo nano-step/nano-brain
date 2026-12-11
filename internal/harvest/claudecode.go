@@ -402,6 +402,11 @@ func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionI
 	}
 	sort.Strings(orderedOwners)
 	for _, owner := range orderedOwners {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext('summary-export-workspace'))`, owner); err != nil {
+			return fmt.Errorf("lock workspace exports: %w", err)
+		}
+	}
+	for _, owner := range orderedOwners {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`, owner, sessionID); err != nil {
 			return fmt.Errorf("lock session export: %w", err)
 		}

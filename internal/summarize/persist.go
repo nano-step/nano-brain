@@ -86,6 +86,9 @@ func (p *Persister) Save(ctx context.Context, summaryMarkdown string, meta Sessi
 func (p *Persister) SaveInTx(ctx context.Context, tx *sql.Tx, summaryMarkdown string, meta SessionMetadata) (func(), error) {
 	tq := sqlc.New(tx)
 	noop := func() {}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext('summary-export-workspace'))`, meta.WorkspaceHash); err != nil {
+		return noop, fmt.Errorf("persist: lock workspace exports: %w", err)
+	}
 
 	if _, err := tq.GetWorkspaceByHash(ctx, meta.WorkspaceHash); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -140,7 +143,7 @@ func (p *Persister) SaveInTx(ctx context.Context, tx *sql.Tx, summaryMarkdown st
 		p.logger.Debug().Str("source_path", sourcePath).Msg("summary content unchanged")
 		return func() {
 			if p.writeToDisk && p.outputDir != "" {
-				p.persistToDisk(ctx, summaryMarkdown, meta, docRow.ID, sqlc.New(p.db))
+				p.persistToDisk(ctx, summaryMarkdown, meta)
 			}
 		}, nil
 	}
@@ -177,7 +180,7 @@ func (p *Persister) SaveInTx(ctx context.Context, tx *sql.Tx, summaryMarkdown st
 
 	return func() {
 		if p.writeToDisk && p.outputDir != "" {
-			p.persistToDisk(ctx, summaryMarkdown, meta, docRow.ID, sqlc.New(p.db))
+			p.persistToDisk(ctx, summaryMarkdown, meta)
 		}
 
 		if p.linkResolver != nil && p.linkExtractor != nil {
@@ -215,7 +218,29 @@ func (p *Persister) SaveInTx(ctx context.Context, tx *sql.Tx, summaryMarkdown st
 // its content is byte-for-byte identical to summaryMarkdown, the function
 // returns without rewriting. This prevents per-cycle rewrites when the
 // harvester calls EnsureSummaryOnDisk on unchanged sessions.
-func (p *Persister) persistToDisk(ctx context.Context, summaryMarkdown string, meta SessionMetadata, _ uuid.UUID, q *sqlc.Queries) {
+func (p *Persister) persistToDisk(ctx context.Context, summaryMarkdown string, meta SessionMetadata) {
+	err := WithExportWriteLock(ctx, p.db, meta.WorkspaceHash, func(tx *sql.Tx) error {
+		q := sqlc.New(tx)
+		current, err := q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{SourcePath: buildSourcePath(meta), WorkspaceHash: meta.WorkspaceHash})
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("lookup current summary: %w", err)
+		}
+		sum := sha256.Sum256([]byte(summaryMarkdown))
+		if current.ContentHash != hex.EncodeToString(sum[:]) {
+			return nil
+		}
+		p.persistToDiskLocked(ctx, summaryMarkdown, meta, q)
+		return nil
+	})
+	if err != nil {
+		p.logger.Warn().Err(err).Str("workspace_hash", meta.WorkspaceHash).Msg("disk persist: export lock failed")
+	}
+}
+
+func (p *Persister) persistToDiskLocked(ctx context.Context, summaryMarkdown string, meta SessionMetadata, q *sqlc.Queries) {
 	ws, err := q.GetWorkspaceByHash(ctx, meta.WorkspaceHash)
 	var wsName string
 	if err == nil {
@@ -260,7 +285,7 @@ func (p *Persister) EnsureSummaryOnDisk(ctx context.Context, summaryMarkdown str
 	if !p.writeToDisk || p.outputDir == "" {
 		return
 	}
-	p.persistToDisk(ctx, summaryMarkdown, meta, uuid.Nil, sqlc.New(p.db))
+	p.persistToDisk(ctx, summaryMarkdown, meta)
 }
 
 // RemoveSummaryFromDisk deletes the exports of a stored document the harvester
