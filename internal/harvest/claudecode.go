@@ -645,6 +645,10 @@ func (h *ClaudeCodeHarvester) prepareOwnerPlan(ctx context.Context, sessionID, s
 			h.logger.Warn().Err(err).Str("session", sessionID).Msg("summarization failed, falling back to raw")
 			return rawWrite(harvestFallback), nil
 		}
+		// A provider can return text PostgreSQL refuses (an embedded NUL). Clean
+		// it here, as the raw writer does, so one unstorable summary cannot roll
+		// back the other owners' writes.
+		summary = sanitizeText(summary)
 		return ownerWrite{res: harvestSummary, doc: doc, apply: func(ctx context.Context, tx *sql.Tx) (func(), []uuid.UUID, error) {
 			after, err := p.PersistPreparedInTx(ctx, tx, summary, smeta)
 			return after, nil, err

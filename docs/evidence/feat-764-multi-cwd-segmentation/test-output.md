@@ -1,85 +1,95 @@
 # Test output for #764 (after review round 4)
 
-Head: see the commit that adds this file. `go build ./... && go test -race -short -count=1 ./...`
+`go build ./... && go test -race -short -count=1 ./...`
 
 ```
-ok  	github.com/nano-brain/nano-brain/cmd/nano-brain	18.676s
-ok  	github.com/nano-brain/nano-brain/internal/bench	1.387s
-ok  	github.com/nano-brain/nano-brain/internal/chunk	1.354s
-ok  	github.com/nano-brain/nano-brain/internal/chunker	2.736s
-ok  	github.com/nano-brain/nano-brain/internal/clientauth	1.388s
-ok  	github.com/nano-brain/nano-brain/internal/codesummarize	1.425s
-ok  	github.com/nano-brain/nano-brain/internal/config	2.450s
-ok  	github.com/nano-brain/nano-brain/internal/embed	1.467s
-ok  	github.com/nano-brain/nano-brain/internal/evalbench	1.452s
-ok  	github.com/nano-brain/nano-brain/internal/eventbus	1.605s
-ok  	github.com/nano-brain/nano-brain/internal/flow	1.609s
-ok  	github.com/nano-brain/nano-brain/internal/graph	5.185s
-ok  	github.com/nano-brain/nano-brain/internal/harvest	1.675s
-ok  	github.com/nano-brain/nano-brain/internal/health	1.329s
-ok  	github.com/nano-brain/nano-brain/internal/health/doctor	1.368s
-ok  	github.com/nano-brain/nano-brain/internal/intelligence	1.310s
-ok  	github.com/nano-brain/nano-brain/internal/links	1.314s
-ok  	github.com/nano-brain/nano-brain/internal/mcp	1.922s
-ok  	github.com/nano-brain/nano-brain/internal/migrate	1.455s
-ok  	github.com/nano-brain/nano-brain/internal/openapigen	2.511s
-ok  	github.com/nano-brain/nano-brain/internal/redact	1.333s
-ok  	github.com/nano-brain/nano-brain/internal/search	1.364s
-ok  	github.com/nano-brain/nano-brain/internal/search/hyde	1.459s
-ok  	github.com/nano-brain/nano-brain/internal/search/preprocess	1.576s
-ok  	github.com/nano-brain/nano-brain/internal/search/reranking	1.356s
-ok  	github.com/nano-brain/nano-brain/internal/server	3.557s
-ok  	github.com/nano-brain/nano-brain/internal/server/handlers	2.761s
-ok  	github.com/nano-brain/nano-brain/internal/server/middleware	10.128s
-ok  	github.com/nano-brain/nano-brain/internal/storage	1.361s
-ok  	github.com/nano-brain/nano-brain/internal/summarize	2.857s
-ok  	github.com/nano-brain/nano-brain/internal/symbol	5.549s
-ok  	github.com/nano-brain/nano-brain/internal/telemetry	1.431s
-ok  	github.com/nano-brain/nano-brain/internal/timefilter	1.332s
-ok  	github.com/nano-brain/nano-brain/internal/tsparse	1.966s
-ok  	github.com/nano-brain/nano-brain/internal/watcher	1.797s
+ok  	github.com/nano-brain/nano-brain/cmd/nano-brain	20.920s
+ok  	github.com/nano-brain/nano-brain/internal/bench	1.541s
+ok  	github.com/nano-brain/nano-brain/internal/chunk	1.549s
+ok  	github.com/nano-brain/nano-brain/internal/chunker	2.875s
+ok  	github.com/nano-brain/nano-brain/internal/clientauth	1.542s
+ok  	github.com/nano-brain/nano-brain/internal/codesummarize	1.576s
+ok  	github.com/nano-brain/nano-brain/internal/config	2.714s
+ok  	github.com/nano-brain/nano-brain/internal/embed	1.659s
+ok  	github.com/nano-brain/nano-brain/internal/evalbench	1.634s
+ok  	github.com/nano-brain/nano-brain/internal/eventbus	1.764s
+ok  	github.com/nano-brain/nano-brain/internal/flow	1.641s
+ok  	github.com/nano-brain/nano-brain/internal/graph	8.547s
+ok  	github.com/nano-brain/nano-brain/internal/harvest	1.820s
+ok  	github.com/nano-brain/nano-brain/internal/health	1.345s
+ok  	github.com/nano-brain/nano-brain/internal/health/doctor	1.364s
+ok  	github.com/nano-brain/nano-brain/internal/intelligence	1.313s
+ok  	github.com/nano-brain/nano-brain/internal/links	1.357s
+ok  	github.com/nano-brain/nano-brain/internal/mcp	2.241s
+ok  	github.com/nano-brain/nano-brain/internal/migrate	1.545s
+ok  	github.com/nano-brain/nano-brain/internal/openapigen	2.907s
+ok  	github.com/nano-brain/nano-brain/internal/redact	1.397s
+ok  	github.com/nano-brain/nano-brain/internal/search	1.424s
+ok  	github.com/nano-brain/nano-brain/internal/search/hyde	1.483s
+ok  	github.com/nano-brain/nano-brain/internal/search/preprocess	1.621s
+ok  	github.com/nano-brain/nano-brain/internal/search/reranking	1.384s
+ok  	github.com/nano-brain/nano-brain/internal/server	5.985s
+ok  	github.com/nano-brain/nano-brain/internal/server/handlers	2.905s
+ok  	github.com/nano-brain/nano-brain/internal/server/middleware	13.222s
+ok  	github.com/nano-brain/nano-brain/internal/storage	1.380s
+ok  	github.com/nano-brain/nano-brain/internal/summarize	5.334s
+ok  	github.com/nano-brain/nano-brain/internal/symbol	8.354s
+ok  	github.com/nano-brain/nano-brain/internal/telemetry	1.454s
+ok  	github.com/nano-brain/nano-brain/internal/timefilter	1.358s
+ok  	github.com/nano-brain/nano-brain/internal/tsparse	3.058s
+ok  	github.com/nano-brain/nano-brain/internal/watcher	2.229s
 ```
 
 `go test -race -tags=integration -count=1 ./...` (database `nanobrain_test`; `NANO_BRAIN_TEST_SERVER_URL=http://127.0.0.1:1` so the live-server acceptance tests skip)
 
 ```
-ok  	github.com/nano-brain/nano-brain/cmd/nano-brain	34.895s
-ok  	github.com/nano-brain/nano-brain/internal/bench	1.366s
-ok  	github.com/nano-brain/nano-brain/internal/chunk	1.342s
-ok  	github.com/nano-brain/nano-brain/internal/chunker	2.809s
-ok  	github.com/nano-brain/nano-brain/internal/clientauth	1.382s
-ok  	github.com/nano-brain/nano-brain/internal/codesummarize	9.578s
-ok  	github.com/nano-brain/nano-brain/internal/config	2.502s
-ok  	github.com/nano-brain/nano-brain/internal/embed	2.515s
-ok  	github.com/nano-brain/nano-brain/internal/evalbench	1.429s
-ok  	github.com/nano-brain/nano-brain/internal/eventbus	1.580s
-ok  	github.com/nano-brain/nano-brain/internal/flow	4.278s
-ok  	github.com/nano-brain/nano-brain/internal/graph	5.415s
-ok  	github.com/nano-brain/nano-brain/internal/harvest	34.043s
-ok  	github.com/nano-brain/nano-brain/internal/health	1.322s
-ok  	github.com/nano-brain/nano-brain/internal/health/doctor	1.369s
-ok  	github.com/nano-brain/nano-brain/internal/intelligence	1.330s
-ok  	github.com/nano-brain/nano-brain/internal/links	2.115s
-ok  	github.com/nano-brain/nano-brain/internal/mcp	40.154s
-ok  	github.com/nano-brain/nano-brain/internal/migrate	1.448s
-ok  	github.com/nano-brain/nano-brain/internal/openapigen	2.624s
-ok  	github.com/nano-brain/nano-brain/internal/redact	1.424s
-ok  	github.com/nano-brain/nano-brain/internal/search	4.748s
-ok  	github.com/nano-brain/nano-brain/internal/search/hyde	1.470s
-ok  	github.com/nano-brain/nano-brain/internal/search/preprocess	1.589s
-ok  	github.com/nano-brain/nano-brain/internal/search/reranking	1.371s
-ok  	github.com/nano-brain/nano-brain/internal/server	6.496s
-ok  	github.com/nano-brain/nano-brain/internal/server/handlers	18.553s
-ok  	github.com/nano-brain/nano-brain/internal/server/middleware	10.967s
-ok  	github.com/nano-brain/nano-brain/internal/storage	20.821s
-ok  	github.com/nano-brain/nano-brain/internal/storage/sqlc	1.935s
-ok  	github.com/nano-brain/nano-brain/internal/summarize	11.502s
-ok  	github.com/nano-brain/nano-brain/internal/symbol	6.021s
-ok  	github.com/nano-brain/nano-brain/internal/telemetry	1.438s
-ok  	github.com/nano-brain/nano-brain/internal/testutil	3.033s
-ok  	github.com/nano-brain/nano-brain/internal/timefilter	1.418s
-ok  	github.com/nano-brain/nano-brain/internal/tsparse	2.137s
-ok  	github.com/nano-brain/nano-brain/internal/watcher	22.291s
+ok  	github.com/nano-brain/nano-brain/cmd/nano-brain	48.889s
+ok  	github.com/nano-brain/nano-brain/internal/bench	1.519s
+ok  	github.com/nano-brain/nano-brain/internal/chunk	1.480s
+ok  	github.com/nano-brain/nano-brain/internal/chunker	3.971s
+ok  	github.com/nano-brain/nano-brain/internal/clientauth	1.510s
+ok  	github.com/nano-brain/nano-brain/internal/codesummarize	19.917s
+ok  	github.com/nano-brain/nano-brain/internal/config	3.742s
+ok  	github.com/nano-brain/nano-brain/internal/embed	3.645s
+ok  	github.com/nano-brain/nano-brain/internal/evalbench	1.723s
+ok  	github.com/nano-brain/nano-brain/internal/eventbus	1.598s
+ok  	github.com/nano-brain/nano-brain/internal/flow	6.283s
+ok  	github.com/nano-brain/nano-brain/internal/graph	6.534s
+ok  	github.com/nano-brain/nano-brain/internal/harvest	52.140s
+ok  	github.com/nano-brain/nano-brain/internal/health	1.310s
+ok  	github.com/nano-brain/nano-brain/internal/health/doctor	1.450s
+ok  	github.com/nano-brain/nano-brain/internal/intelligence	1.345s
+ok  	github.com/nano-brain/nano-brain/internal/links	2.307s
+ok  	github.com/nano-brain/nano-brain/internal/mcp	61.079s
+ok  	github.com/nano-brain/nano-brain/internal/migrate	1.459s
+ok  	github.com/nano-brain/nano-brain/internal/openapigen	2.891s
+ok  	github.com/nano-brain/nano-brain/internal/redact	1.359s
+ok  	github.com/nano-brain/nano-brain/internal/search	8.730s
+ok  	github.com/nano-brain/nano-brain/internal/search/hyde	1.515s
+ok  	github.com/nano-brain/nano-brain/internal/search/preprocess	1.636s
+ok  	github.com/nano-brain/nano-brain/internal/search/reranking	1.508s
+ok  	github.com/nano-brain/nano-brain/internal/server	10.400s
+ok  	github.com/nano-brain/nano-brain/internal/server/handlers	29.985s
+ok  	github.com/nano-brain/nano-brain/internal/server/middleware	16.286s
+ok  	github.com/nano-brain/nano-brain/internal/storage	34.144s
+ok  	github.com/nano-brain/nano-brain/internal/storage/sqlc	2.595s
+ok  	github.com/nano-brain/nano-brain/internal/summarize	19.278s
+ok  	github.com/nano-brain/nano-brain/internal/symbol	8.527s
+ok  	github.com/nano-brain/nano-brain/internal/telemetry	1.492s
+ok  	github.com/nano-brain/nano-brain/internal/testutil	3.424s
+ok  	github.com/nano-brain/nano-brain/internal/timefilter	1.382s
+ok  	github.com/nano-brain/nano-brain/internal/tsparse	3.735s
+ok  	github.com/nano-brain/nano-brain/internal/watcher	30.009s
+```
+
+## Round 4: NUL in a provider summary, without the sanitize line (before)
+
+```
+--- FAIL: TestSummaryWithNulDoesNotBlockTheReconciliation (0.44s)
+    claudecode_summary_atomic_integration_test.go:208: errors = 1, want 0
+FAIL
+FAIL	github.com/nano-brain/nano-brain/internal/harvest	1.132s
+FAIL
 ```
 
 ## Round 4: summarized-mode atomicity, run against cba18c9 (before the fix)

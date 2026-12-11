@@ -162,3 +162,58 @@ func TestSummarizedReconciliationIsAtomic(t *testing.T) {
 		t.Fatal("a transcript entirely in the child moves from the parent to the child")
 	}
 }
+
+type nulLLM struct{ echoLLM }
+
+func (nulLLM) ChatCompletion(ctx context.Context, sys, user string) (string, summarize.TokenUsage, error) {
+	out, usage, err := echoLLM{}.ChatCompletion(ctx, sys, user)
+	return out + "\x00tail", usage, err
+}
+
+// TestSummaryWithNulDoesNotBlockTheReconciliation: a provider answer PostgreSQL
+// would reject is cleaned before the transaction, so every owner still gets
+// its share.
+func TestSummaryWithNulDoesNotBlockTheReconciliation(t *testing.T) {
+	ctx := context.Background()
+	db := stdlib.OpenDBFromPool(testutil.SetupTestDB(t))
+	t.Cleanup(func() { _ = db.Close() })
+	q := sqlc.New(db)
+	root := t.TempDir()
+	alpha, beta := filepath.Join(root, "alpha"), filepath.Join(root, "beta")
+	hashes := map[string]string{}
+	for name, path := range map[string]string{"alpha": alpha, "beta": beta} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		hash, err := storage.WorkspaceHash(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashes[name] = hash
+		if _, err := q.UpsertWorkspace(ctx, sqlc.UpsertWorkspaceParams{Hash: hash, Path: path, Name: "nul-" + name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseDir := filepath.Join(root, "projects")
+	leaf := filepath.Join(baseDir, harvest.EncodeClaudeProjectsDir(alpha))
+	if err := os.MkdirAll(leaf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	atomicTranscript(t, leaf, "ses_nul", [2]string{alpha, "alphaPart"}, [2]string{beta, "betaPart"})
+
+	persister := summarize.NewPersister(db, nil, false, "", zerolog.Nop())
+	h := harvest.NewClaudeCodeDiscoveryHarvester(db, zerolog.Nop(), func() []string { return []string{baseDir} })
+	h.SetSummarizerForTest(summarize.NewHarvestSummarizer(summarize.NewPipeline(nulLLM{}, nil, 1, zerolog.Nop()), persister, zerolog.Nop()))
+	if _, _, errCount := h.HarvestAll(ctx, nil); errCount != 0 {
+		t.Fatalf("errors = %d, want 0", errCount)
+	}
+	for name, phrase := range map[string]string{"alpha": "alphaPart", "beta": "betaPart"} {
+		row, err := q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{SourcePath: "summary://claude/ses_nul", WorkspaceHash: hashes[name]})
+		if err != nil {
+			t.Fatalf("%s: no document: %v", name, err)
+		}
+		if strings.ContainsRune(row.Content, 0) || !strings.Contains(row.Content, phrase) {
+			t.Fatalf("%s: stored summary must be NUL-free and carry %q", name, phrase)
+		}
+	}
+}
