@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/google/uuid"
 	"github.com/nano-brain/nano-brain/internal/chunk"
@@ -134,18 +133,27 @@ func (p *Persister) Save(ctx context.Context, summaryMarkdown string, meta Sessi
 		return fmt.Errorf("persist: upsert document: %w", err)
 	}
 
+	// The upsert keeps the document id when the summary is replaced in place, so
+	// the previous version's chunks have to go or they stay searchable.
+	if err := tq.DeleteChunksByDocumentID(ctx, sqlc.DeleteChunksByDocumentIDParams{
+		DocumentID:    docRow.ID,
+		WorkspaceHash: meta.WorkspaceHash,
+	}); err != nil {
+		return fmt.Errorf("persist: delete old chunks: %w", err)
+	}
+
 	var chunkIDs []uuid.UUID
 	for i, c := range chunks {
 		chunkHash := sha256.Sum256([]byte(c.Content))
 		chunkID, err := tq.UpsertChunk(ctx, sqlc.UpsertChunkParams{
-			DocumentID:    docRow.ID,
-			WorkspaceHash: meta.WorkspaceHash,
-			ContentHash:   hex.EncodeToString(chunkHash[:]),
-			Content:       c.Content,
-			ChunkIndex:    int32(i),
-			StartLine:     sql.NullInt32{Int32: int32(c.StartLine), Valid: true},
-			EndLine:       sql.NullInt32{Int32: int32(c.EndLine), Valid: true},
-			Metadata:      pqtype.NullRawMessage{},
+			DocumentID:        docRow.ID,
+			WorkspaceHash:     meta.WorkspaceHash,
+			ContentHash:       hex.EncodeToString(chunkHash[:]),
+			Content:           c.Content,
+			ChunkIndex:        int32(i),
+			StartLine:         sql.NullInt32{Int32: int32(c.StartLine), Valid: true},
+			EndLine:           sql.NullInt32{Int32: int32(c.EndLine), Valid: true},
+			Metadata:          pqtype.NullRawMessage{},
 			ChunkType:         "raw",
 			EmbeddingStrategy: "raw_code",
 		})
@@ -248,23 +256,42 @@ func (p *Persister) EnsureSummaryOnDisk(ctx context.Context, summaryMarkdown str
 	p.persistToDisk(ctx, summaryMarkdown, meta, uuid.Nil, sqlc.New(p.db))
 }
 
-// RemoveSummaryFromDisk deletes the exported copies of a summary that is
-// being replaced or removed from the store. It is a no-op when writeToDisk is
-// false or outputDir is empty. Errors are logged, never propagated.
-func (p *Persister) RemoveSummaryFromDisk(ctx context.Context, summaryMarkdown string, meta SessionMetadata) {
+// DrainPendingExportRemovals removes the exports queued in
+// pending_export_removals and forgets each entry once its export is gone (or
+// was never there). With disk export disabled nothing is touched and every
+// entry stays queued for a later cycle. A failed removal stays queued too.
+func (p *Persister) DrainPendingExportRemovals(ctx context.Context) {
 	if !p.writeToDisk || p.outputDir == "" {
 		return
 	}
-	var wsName string
-	if ws, err := sqlc.New(p.db).GetWorkspaceByHash(ctx, meta.WorkspaceHash); err == nil {
-		wsName = ws.Name
+	rows, err := p.db.QueryContext(ctx, `SELECT id, workspace_hash, workspace_name, source, title, content_sha256 FROM pending_export_removals ORDER BY id`)
+	if err != nil {
+		p.logger.Warn().Err(err).Msg("list pending export removals failed")
+		return
 	}
-	title := "Summary: " + meta.Title
-	if meta.Title == "" {
-		title = "Summary: Untitled Session"
+	type entry struct {
+		id                                       int64
+		hash, name, source, title, contentSHA256 string
 	}
-	if _, err := RemoveSummaryExports(p.outputDir, wsName, meta.WorkspaceHash, string(meta.Source), strings.TrimPrefix(title, "Summary: "), []byte(summaryMarkdown)); err != nil {
-		p.logger.Warn().Err(err).Str("session_id", meta.SessionID).Msg("disk export removal failed")
+	var entries []entry
+	for rows.Next() {
+		var e entry
+		if err := rows.Scan(&e.id, &e.hash, &e.name, &e.source, &e.title, &e.contentSHA256); err != nil {
+			p.logger.Warn().Err(err).Msg("scan pending export removal failed")
+			_ = rows.Close()
+			return
+		}
+		entries = append(entries, e)
+	}
+	_ = rows.Close()
+	for _, e := range entries {
+		if _, err := RemoveSummaryExports(p.outputDir, e.name, e.hash, e.source, e.title, e.contentSHA256); err != nil {
+			p.logger.Warn().Err(err).Int64("id", e.id).Msg("disk export removal failed; will retry")
+			continue
+		}
+		if _, err := p.db.ExecContext(ctx, `DELETE FROM pending_export_removals WHERE id = $1`, e.id); err != nil {
+			p.logger.Warn().Err(err).Int64("id", e.id).Msg("forget export removal failed")
+		}
 	}
 }
 

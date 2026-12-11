@@ -416,10 +416,10 @@ func TestClaudeDiscoveryGrowthAcrossBoundaryAndBack(t *testing.T) {
 }
 
 // removingSummarizer stores a summary document like countingSummarizer and
-// records which stored summaries the harvester asked to have removed from disk.
+// counts how often the harvester drains the queue of export removals.
 type removingSummarizer struct {
 	countingSummarizer
-	removed []string
+	drains int
 }
 
 // SummarizeAndPersist keeps the tags the harvester passes, like the real
@@ -433,18 +433,16 @@ func (r *removingSummarizer) SummarizeAndPersist(ctx context.Context, content st
 		Content:       "# summary\nstored",
 		SourcePath:    "summary://claude/" + meta.SessionID,
 		Collection:    "sessions",
-		Tags:          meta.Tags,
+		Tags:          append([]string{"summary", "claude"}, meta.Tags...),
 	})
 	return err
 }
 
-func (r *removingSummarizer) RemoveSummaryFromDisk(_ context.Context, content string, meta SummaryMeta) {
-	r.removed = append(r.removed, meta.WorkspaceHash+"|"+content)
-}
+func (r *removingSummarizer) DrainExportRemovals(context.Context) { r.drains++ }
 
 // TestClaudeDiscoveryReplacedSummaryDocsLoseTheirDiskExports: when a nested
 // workspace takes records from its parent, the parent's stored summary is
-// replaced or removed and the summarizer is told to drop that summary's export.
+// replaced or removed and its export is queued for removal.
 func TestClaudeDiscoveryReplacedSummaryDocsLoseTheirDiskExports(t *testing.T) {
 	f := newSegFixture(t)
 	innerSub := filepath.Join(f.paths["inner"], "src")
@@ -461,10 +459,181 @@ func TestClaudeDiscoveryReplacedSummaryDocsLoseTheirDiskExports(t *testing.T) {
 		t.Fatalf("cycle 2 errors = %d", errCount)
 	}
 	f.assertNoDoc("alpha", "ses_exp")
-	if want := f.hashes["alpha"] + "|# summary\nstored"; len(sum.removed) != 1 || sum.removed[0] != want {
-		t.Fatalf("removed exports = %q, want [%q]", sum.removed, want)
+	var queued int
+	if err := f.db.QueryRow(`SELECT count(*) FROM pending_export_removals WHERE workspace_hash = $1 AND source = 'claude' AND title = 'Claude Code Session ses_exp'`, f.hashes["alpha"]).Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued != 1 || sum.drains == 0 {
+		t.Fatalf("queued removals = %d, drains = %d; want the parent's export queued once and a drain attempted", queued, sum.drains)
 	}
 	if f.doc("inner", "ses_exp") == nil {
 		t.Fatal("child must receive the transcript")
+	}
+}
+
+// failDocWritesFor makes every insert or update of a document in the workspace
+// fail, the way #774's persistence-failure test does, until the returned
+// function is called.
+func (f *segFixture) failDocWritesFor(name string) (restore func()) {
+	f.t.Helper()
+	stmts := []string{
+		`CREATE FUNCTION inject_doc_failure() RETURNS trigger AS $$ BEGIN
+			IF NEW.workspace_hash = '` + f.hashes[name] + `' THEN RAISE EXCEPTION 'injected document write failure'; END IF;
+			RETURN NEW; END $$ LANGUAGE plpgsql`,
+		`CREATE TRIGGER inject_doc_failure BEFORE INSERT OR UPDATE ON documents FOR EACH ROW EXECUTE FUNCTION inject_doc_failure()`,
+	}
+	for _, s := range stmts {
+		if _, err := f.db.ExecContext(f.ctx, s); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	return func() {
+		for _, s := range []string{`DROP TRIGGER inject_doc_failure ON documents`, `DROP FUNCTION inject_doc_failure()`} {
+			if _, err := f.db.ExecContext(f.ctx, s); err != nil {
+				f.t.Fatal(err)
+			}
+		}
+	}
+}
+
+func (f *segFixture) pendingRemovals() int {
+	f.t.Helper()
+	var n int
+	if err := f.db.QueryRowContext(f.ctx, `SELECT count(*) FROM pending_export_removals`).Scan(&n); err != nil {
+		f.t.Fatal(err)
+	}
+	return n
+}
+
+// TestClaudeDiscoveryFailedWriteLeavesPreviousStateIntact: when one owner's new
+// document cannot be written, no other owner's document is replaced or removed,
+// and the next cycle converges.
+func TestClaudeDiscoveryFailedWriteLeavesPreviousStateIntact(t *testing.T) {
+	f := newSegFixture(t)
+	alpha, innerSub := f.paths["alpha"], filepath.Join(f.paths["inner"], "src")
+	f.unregister("inner")
+
+	f.write("ses_split", segTurns(alpha, "parentPart", 3), segTurns(innerSub, "childPart", 3))
+	f.write("ses_allchild", segTurns(innerSub, "onlyChild", 3))
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("cycle 1 errors = %d", errCount)
+	}
+	splitBefore, allChildBefore := f.doc("alpha", "ses_split"), f.doc("alpha", "ses_allchild")
+
+	f.register("inner")
+	restore := f.failDocWritesFor("inner")
+	if _, errCount := f.harvest(); errCount == 0 {
+		t.Fatal("cycle 2 must report the injected write failure")
+	}
+	for session, before := range map[string]*sqlc.DocumentView{"ses_split": splitBefore, "ses_allchild": allChildBefore} {
+		after := f.doc("alpha", session)
+		if after == nil || after.ID != before.ID || after.ContentHash != before.ContentHash || after.Content != before.Content {
+			t.Fatalf("%s: the parent's previous document must be untouched while the child's write fails", session)
+		}
+		f.assertNoDoc("inner", session)
+	}
+	if n := f.pendingRemovals(); n != 0 {
+		t.Fatalf("pending export removals = %d, want 0 after a rolled-back reconciliation", n)
+	}
+
+	restore()
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("cycle 3 errors = %d", errCount)
+	}
+	f.assertContent("inner", "ses_split", []string{"childPart-q1"}, []string{"parentPart"})
+	f.assertContent("alpha", "ses_split", []string{"parentPart-q0"}, []string{"childPart"})
+	f.assertNoDoc("alpha", "ses_allchild")
+	f.assertContent("inner", "ses_allchild", []string{"onlyChild-q0"}, nil)
+}
+
+// TestClaudeDiscoveryRewriteWithSameShapeIsRevised: a transcript rewritten in
+// place with the same line ranges (a compaction, a redaction) replaces the
+// stored documents, while an ordinary append to the open last segment leaves
+// them alone.
+func TestClaudeDiscoveryRewriteWithSameShapeIsRevised(t *testing.T) {
+	f := newSegFixture(t)
+	alpha, beta := f.paths["alpha"], f.paths["beta"]
+
+	f.write("ses_rw", segTurns(alpha, "orig", 3), segTurns(beta, "bOne", 3), segTurns(alpha, "tail", 3))
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("cycle 1 errors = %d", errCount)
+	}
+	f.assertContent("alpha", "ses_rw", []string{"orig-q0", "tail-q1"}, nil)
+	before := f.doc("alpha", "ses_rw")
+
+	// An append to the open last segment keeps the shape of the earlier ones.
+	f.write("ses_rw", segTurns(alpha, "orig", 3), segTurns(beta, "bOne", 3), segTurns(alpha, "tail", 4))
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("cycle 2 errors = %d", errCount)
+	}
+	same := f.doc("alpha", "ses_rw")
+	if same.ContentHash != before.ContentHash || !same.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatal("an append to the open segment must not rewrite the stored document")
+	}
+
+	// The same line ranges with different content in a closed segment.
+	f.write("ses_rw", segTurns(alpha, "edit", 3), segTurns(beta, "bTwo", 3), segTurns(alpha, "tail", 4))
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("cycle 3 errors = %d", errCount)
+	}
+	f.assertContent("alpha", "ses_rw", []string{"edit-q0"}, []string{"orig"})
+	f.assertContent("beta", "ses_rw", []string{"bTwo-q1"}, []string{"bOne"})
+	if f.doc("alpha", "ses_rw").ID != before.ID {
+		t.Fatal("a revised document keeps its id")
+	}
+}
+
+// TestClaudeDiscoveryLegacyUnsignedParentDocumentIsLeftAlone: a document stored
+// before segmentation exists holds a session whose cwd is exactly the parent
+// root (anything with another cwd was skipped), so a nested child that
+// registers later cannot own any of it and the document stays as it is.
+func TestClaudeDiscoveryLegacyUnsignedParentDocumentIsLeftAlone(t *testing.T) {
+	f := newSegFixture(t)
+	alpha := f.paths["alpha"]
+	cwdless := segTurns("", "plain", 2)
+	for _, r := range cwdless {
+		delete(r, "cwd")
+	}
+	f.write("ses_legacy", segTurns(alpha, "legacyRoot", 3))
+	f.write("ses_nocwd", cwdless)
+	for session, body := range map[string]string{"ses_legacy": "legacy body, stored before segmentation", "ses_nocwd": "legacy cwd-less body"} {
+		if _, err := f.q.UpsertDocumentBySourcePath(f.ctx, sqlc.UpsertDocumentBySourcePathParams{
+			WorkspaceHash: f.hashes["alpha"], ContentHash: "legacy-" + session, Title: "Claude Code Session " + session,
+			Content: body, SourcePath: "summary://claude/" + session, Collection: "sessions",
+			Tags: []string{"claude_code", "session", "fallback"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("harvest errors = %d", errCount)
+	}
+	for session, body := range map[string]string{"ses_legacy": "legacy body, stored before segmentation", "ses_nocwd": "legacy cwd-less body"} {
+		d := f.doc("alpha", session)
+		if d == nil || d.Content != body {
+			t.Fatalf("%s: legacy parent document must be kept as it was", session)
+		}
+		f.assertNoDoc("inner", session)
+	}
+}
+
+// TestClaudeDiscoveryRevisedDocumentKeepsItsID: documents revised after a
+// later boundary keep their id, so saved references and supersedes links
+// still resolve.
+func TestClaudeDiscoveryRevisedDocumentKeepsItsID(t *testing.T) {
+	f := newSegFixture(t)
+	alpha, beta := f.paths["alpha"], f.paths["beta"]
+	f.write("ses_id", segTurns(alpha, "idA", 3))
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("cycle 1 errors = %d", errCount)
+	}
+	before := f.doc("alpha", "ses_id")
+	f.write("ses_id", segTurns(alpha, "idA", 3), segTurns(beta, "idB", 3))
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("cycle 2 errors = %d", errCount)
+	}
+	after := f.doc("alpha", "ses_id")
+	if after.ID != before.ID || after.ContentHash == before.ContentHash {
+		t.Fatalf("id kept = %v, content revised = %v; want both true", after.ID == before.ID, after.ContentHash != before.ContentHash)
 	}
 }

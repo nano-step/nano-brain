@@ -1,6 +1,8 @@
 package summarize
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -158,7 +160,12 @@ func TestBuildDiskPath_SameNamedWorkspacesDoNotShareFolderOrFile(t *testing.T) {
 	}
 }
 
-func TestRemoveSummaryExports_OnlyByteIdenticalFilesOfThisWorkspace(t *testing.T) {
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestRemoveSummaryExports_OnlyIdenticalFilesInTheOwnFolder(t *testing.T) {
 	out := t.TempDir()
 	date := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
 	const hashA, hashB = "aaaaaaaaaaaa1111", "bbbbbbbbbbbb2222"
@@ -177,13 +184,13 @@ func TestRemoveSummaryExports_OnlyByteIdenticalFilesOfThisWorkspace(t *testing.T
 		}
 	}
 
-	n, err := RemoveSummaryExports(out, "same-name", hashA, "claude", "Claude Code Session s1", content)
-	if err != nil || n != 2 {
-		t.Fatalf("removed %d, err %v; want 2 (own export and the identical legacy copy)", n, err)
+	n, err := RemoveSummaryExports(out, "same-name", hashA, "claude", "Claude Code Session s1", sha256Hex(content))
+	if err != nil || n != 1 {
+		t.Fatalf("removed %d, err %v; want exactly the own identical export", n, err)
 	}
-	for path, wantExists := range map[string]bool{mine: false, legacy: false, theirs: true, edited: true} {
+	for path, wantExists := range map[string]bool{mine: false, legacy: true, theirs: true, edited: true} {
 		if _, err := os.Stat(path); (err == nil) != wantExists {
-			t.Fatalf("%s exists=%v, want %v", path, err == nil, wantExists)
+			t.Fatalf("%s exists=%v, want %v (legacy folders, other owners and edited files stay)", path, err == nil, wantExists)
 		}
 	}
 }

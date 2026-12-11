@@ -1,7 +1,8 @@
 package summarize
 
 import (
-	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -53,17 +54,6 @@ func WorkspaceFolderName(name, hash string) string {
 	return Slugify(name) + "-" + hashPrefix(hash, 12)
 }
 
-// legacyWorkspaceFolderName is the folder name earlier versions used: the name
-// slug alone. Its files are never written to, moved or deleted by the current
-// layout; they stay readable where they are.
-func legacyWorkspaceFolderName(name string) string {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return ""
-	}
-	return Slugify(name)
-}
-
 // buildDiskPath returns the full filesystem path where a summary should
 // be persisted. The path layout is:
 //
@@ -86,40 +76,40 @@ func BuildDiskPath(outputDir, workspaceName, workspaceHash, source, title string
 }
 
 // RemoveSummaryExports deletes the exported copies of one stored summary. A
-// file is removed only when it sits in this workspace's own export folder (or
-// the legacy name-only folder of earlier versions), carries this source and
-// title in its name, and its bytes equal the stored summary exactly. Anything
-// else, including another workspace's export or a file the user edited, is
-// left alone. It returns the number of files removed.
-func RemoveSummaryExports(outputDir, workspaceName, workspaceHash, source, title string, content []byte) (int, error) {
-	folders := []string{WorkspaceFolderName(workspaceName, workspaceHash)}
-	if legacy := legacyWorkspaceFolderName(workspaceName); legacy != "" {
-		folders = append(folders, legacy)
-	}
+// file is removed only when it sits in this workspace's own export folder,
+// carries this source and title in its name, and its SHA-256 equals
+// contentSHA256 (the stored summary). Folders written by earlier versions (the
+// name slug alone) are never read, written or deleted: they may be shared by
+// same-named workspaces, so no file in them is provably this workspace's. A
+// file the user edited, or another workspace's export, is left alone. It
+// returns the number of files removed.
+func RemoveSummaryExports(outputDir, workspaceName, workspaceHash, source, title, contentSHA256 string) (int, error) {
+	folder := WorkspaceFolderName(workspaceName, workspaceHash)
 	needle := "--" + Slugify(source) + "-" + Slugify(title)
+	entries, err := os.ReadDir(filepath.Join(outputDir, folder))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read export folder: %w", err)
+	}
 	removed := 0
-	for _, folder := range folders {
-		entries, err := os.ReadDir(filepath.Join(outputDir, folder))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") || !strings.Contains(e.Name(), needle) {
+			continue
+		}
+		path := filepath.Join(outputDir, folder, e.Name())
+		existing, err := os.ReadFile(path)
 		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return removed, fmt.Errorf("read export folder: %w", err)
+			continue
 		}
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") || !strings.Contains(e.Name(), needle) {
-				continue
-			}
-			path := filepath.Join(outputDir, folder, e.Name())
-			existing, err := os.ReadFile(path)
-			if err != nil || !bytes.Equal(existing, content) {
-				continue
-			}
-			if err := os.Remove(path); err != nil {
-				return removed, fmt.Errorf("remove export: %w", err)
-			}
-			removed++
+		if sum := sha256.Sum256(existing); hex.EncodeToString(sum[:]) != contentSHA256 {
+			continue
 		}
+		if err := os.Remove(path); err != nil {
+			return removed, fmt.Errorf("remove export: %w", err)
+		}
+		removed++
 	}
 	return removed, nil
 }

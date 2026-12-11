@@ -149,14 +149,57 @@ func TestCwdAttributorCaseVariantOnCaseInsensitiveVolume(t *testing.T) {
 	}
 }
 
-func TestCwdAttributorUnicodeNormalization(t *testing.T) {
+// normalizationSpellings returns the NFC and NFD spellings of one name under a
+// fresh root and whether the filesystem treats them as one directory.
+func normalizationSpellings(t *testing.T) (nfc, nfd string, sameDir bool) {
+	t.Helper()
 	root := t.TempDir()
-	nfc := filepath.Join(root, "caf\u00e9")
-	nfd := filepath.Join(root, "cafe\u0301")
+	nfc = filepath.Join(root, "caf\u00e9")
+	nfd = filepath.Join(root, "cafe\u0301")
 	mkdirs(t, filepath.Join(nfc, "pkg"))
+	infoNFC, err := os.Stat(nfc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoNFD, err := os.Stat(nfd)
+	return nfc, nfd, err == nil && os.SameFile(infoNFC, infoNFD)
+}
+
+// On a filesystem that folds the two spellings (macOS APFS) the NFD spelling
+// of an NFC workspace is the same directory and attributes to it.
+func TestCwdAttributorUnicodeSpellingsOfOneDirectory(t *testing.T) {
+	nfc, nfd, sameDir := normalizationSpellings(t)
+	if !sameDir {
+		t.Skip("filesystem keeps NFC and NFD spellings apart; see TestCwdAttributorNFCAndNFDDirectoriesAreDistinct")
+	}
 	attr := newCwdAttributor([]claudeWorkspaceRef{{hash: "W", path: nfc}})
 	if got := attr.ownerOf(filepath.Join(nfd, "pkg")); got != "W" {
 		t.Fatalf("NFD cwd under NFC root: owner = %q, want W", got)
+	}
+}
+
+// On a normalization-sensitive filesystem (Linux ext4) a transcript from one
+// directory must never attribute to a workspace whose name differs only in
+// Unicode normalization, whether that directory exists or not.
+func TestCwdAttributorNFCAndNFDDirectoriesAreDistinct(t *testing.T) {
+	nfc, nfd, sameDir := normalizationSpellings(t)
+	if sameDir {
+		t.Skip("filesystem folds NFC and NFD spellings into one directory (macOS APFS); runs on Linux CI")
+	}
+	attr := newCwdAttributor([]claudeWorkspaceRef{{hash: "W", path: nfc}})
+	if got := attr.ownerOf(filepath.Join(nfd, "pkg")); got != "" {
+		t.Fatalf("missing NFD cwd attributed to NFC workspace: owner = %q, want none", got)
+	}
+	mkdirs(t, filepath.Join(nfd, "pkg"))
+	if got := attr.ownerOf(filepath.Join(nfd, "pkg")); got != "" {
+		t.Fatalf("existing, distinct NFD directory attributed to NFC workspace: owner = %q, want none", got)
+	}
+	if got := attr.ownerOf(filepath.Join(nfc, "pkg")); got != "W" {
+		t.Fatalf("NFC cwd under NFC root: owner = %q, want W", got)
+	}
+	reverse := newCwdAttributor([]claudeWorkspaceRef{{hash: "D", path: nfd}})
+	if got := reverse.ownerOf(filepath.Join(nfc, "pkg")); got != "" {
+		t.Fatalf("NFC directory attributed to NFD workspace: owner = %q, want none", got)
 	}
 }
 

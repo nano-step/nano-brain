@@ -42,11 +42,11 @@ type cwdAttributor struct {
 func newCwdAttributor(workspaces []claudeWorkspaceRef) *cwdAttributor {
 	a := &cwdAttributor{roots: make(map[string][]claudeWorkspaceRef), cache: make(map[string]string)}
 	for _, ws := range workspaces {
-		canonical := canonicalFilesystemPath(ws.path)
-		if !filepath.IsAbs(canonical) {
+		resolved := resolveFilesystemPath(ws.path)
+		if !filepath.IsAbs(resolved) {
 			continue
 		}
-		key := strings.ToLower(canonical)
+		key := lookupKey(resolved)
 		a.roots[key] = append(a.roots[key], ws)
 	}
 	return a
@@ -62,41 +62,49 @@ func (a *cwdAttributor) ownerOf(cwd string) string {
 	}
 	owner := ""
 	if clean := filepath.Clean(cwd); filepath.IsAbs(clean) {
-		owner = a.resolve(canonicalWithMissingTail(clean))
+		owner = a.resolve(resolveWithMissingTail(clean))
 	}
 	a.cache[cwd] = owner
 	return owner
 }
 
-// canonicalWithMissingTail resolves symlinks in the deepest existing prefix of
+// resolveWithMissingTail resolves symlinks in the deepest existing prefix of
 // an absolute path and appends the missing components lexically. A cwd that
 // was deleted since the transcript was written therefore still walks up the
 // real directory tree: a symlink in its prefix leads into the link's target,
-// never back through the link's lexical parents.
-func canonicalWithMissingTail(p string) string {
+// never back through the link's lexical parents. The spelling the filesystem
+// returned is kept as is, with no Unicode normalization: identity checks need
+// it, since on a normalization-sensitive filesystem the NFC and NFD spellings
+// of a name can be two different directories.
+func resolveWithMissingTail(p string) string {
 	tail := ""
 	for dir := p; ; {
 		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-			return norm.NFC.String(filepath.Join(resolved, tail))
+			return filepath.Join(resolved, tail)
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return norm.NFC.String(p)
+			return p
 		}
 		tail = filepath.Join(filepath.Base(dir), tail)
 		dir = parent
 	}
 }
 
+// lookupKey is the form a path is indexed and looked up under: Unicode NFC and
+// lower case. It only finds candidates; sameFilesystemPath, fed the original
+// spelling, decides whether a candidate is the same directory.
+func lookupKey(p string) string { return strings.ToLower(norm.NFC.String(p)) }
+
 // resolve walks from the cwd up to the filesystem root. The first ancestor
 // that is a registered root is the deepest containing root. A case-folded
 // index hit is confirmed with sameFilesystemPath, so a case-variant spelling
 // matches on a case-insensitive volume while two distinct directories that
 // differ only in case on a case-sensitive one do not.
-func (a *cwdAttributor) resolve(canonical string) string {
-	for dir := canonical; ; {
+func (a *cwdAttributor) resolve(resolved string) string {
+	for dir := resolved; ; {
 		owner, ambiguous := "", false
-		for _, ws := range a.roots[strings.ToLower(dir)] {
+		for _, ws := range a.roots[lookupKey(dir)] {
 			if !sameFilesystemPath(dir, ws.path) {
 				continue
 			}
@@ -300,6 +308,7 @@ type claudeOwnerPlan struct {
 	// the legacy modes.
 	signature string
 	ranges    [][2]int
+	digests   []string
 }
 
 // planClaudeOwners splits a transcript into one plan per attributed owner,
@@ -344,11 +353,12 @@ func planClaudeOwners(sessionID string, msgs []claudeCodeMessage, attr *cwdAttri
 			end = -1
 		}
 		plan.ranges = append(plan.ranges, [2]int{sp.LineStart, end})
+		plan.digests = append(plan.digests, claudeSegmentDigest(msgs, seg.first, seg.last, dropped, end == -1))
 	}
 
 	out := make([]claudeOwnerPlan, 0, len(plans))
 	for _, plan := range plans {
-		plan.signature = claudePlanSignature(plan.ranges)
+		plan.signature = claudePlanSignature(plan.ranges, plan.digests)
 		own := 0
 		for _, sp := range plan.provenance.Segments {
 			own += sp.Kept + sp.BoundaryDropped
@@ -366,11 +376,29 @@ func planClaudeOwners(sessionID string, msgs []claudeCodeMessage, attr *cwdAttri
 	return out
 }
 
-func claudePlanSignature(ranges [][2]int) string {
+// claudeSegmentDigest hashes the content of the kept records of msgs[first..last].
+// With firstOnly (the still-open last segment of a transcript) only the first
+// kept record counts, so an ordinary append does not change the signature
+// while a rewrite of the transcript in place does.
+func claudeSegmentDigest(msgs []claudeCodeMessage, first, last int, dropped []bool, firstOnly bool) string {
+	h := sha256.New()
+	for i := first; i <= last; i++ {
+		if dropped[i] {
+			continue
+		}
+		fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00", msgs[i].Type, msgs[i].Timestamp, msgs[i].Cwd, msgs[i].Message.Role, msgs[i].Message.Content)
+		if firstOnly {
+			break
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))[:12]
+}
+
+func claudePlanSignature(ranges [][2]int, digests []string) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "k=%d", claudeBoundaryRecords)
-	for _, r := range ranges {
-		fmt.Fprintf(h, ";%d-%d", r[0], r[1])
+	for i, r := range ranges {
+		fmt.Fprintf(h, ";%d-%d:%s", r[0], r[1], digests[i])
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }

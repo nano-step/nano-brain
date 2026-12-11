@@ -277,3 +277,144 @@ func TestPersist_ThreeSameNamedOwnersOfOneSessionKeepTheirOwnExports(t *testing.
 	}
 	check()
 }
+
+// queueRemoval records a pending export removal the way the harvester does.
+func queueRemoval(t *testing.T, p *Persister, hash, name, title string, content []byte) {
+	t.Helper()
+	if _, err := p.db.Exec(`INSERT INTO pending_export_removals (workspace_hash, workspace_name, source, title, content_sha256) VALUES ($1, $2, 'claude', $3, $4)`,
+		hash, name, title, sha256Hex(content)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func pendingRemovals(t *testing.T, p *Persister) int {
+	t.Helper()
+	var n int
+	if err := p.db.QueryRow(`SELECT count(*) FROM pending_export_removals`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// TestDrainPendingExportRemovals covers the durable cleanup with real files:
+// a removal that succeeds, one deferred while disk export is disabled, and one
+// that fails and is retried.
+func TestDrainPendingExportRemovals(t *testing.T) {
+	pgDB := setupPersistTestPG(t)
+	ctx := context.Background()
+	const hash = "dddddddddddd-drain"
+	title := "Claude Code Session ses-drain"
+	content := []byte("# stored summary")
+	date := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
+
+	export := func(out string) string {
+		path := BuildDiskPath(out, "drain-ws", hash, "claude", title, date)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("removes the export and forgets the entry", func(t *testing.T) {
+		out := t.TempDir()
+		p := NewPersister(pgDB, nil, true, out, zerolog.Nop())
+		path := export(out)
+		queueRemoval(t, p, hash, "drain-ws", title, content)
+		p.DrainPendingExportRemovals(ctx)
+		if _, err := os.Stat(path); err == nil {
+			t.Fatal("export still on disk")
+		}
+		if n := pendingRemovals(t, p); n != 0 {
+			t.Fatalf("%d entries still queued", n)
+		}
+	})
+
+	t.Run("disk export disabled keeps the entry for later", func(t *testing.T) {
+		out := t.TempDir()
+		off := NewPersister(pgDB, nil, false, out, zerolog.Nop())
+		path := export(out)
+		queueRemoval(t, off, hash, "drain-ws", title, content)
+		off.DrainPendingExportRemovals(ctx)
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal("export removed although disk export is disabled")
+		}
+		if n := pendingRemovals(t, off); n != 1 {
+			t.Fatalf("queued = %d, want 1", n)
+		}
+		on := NewPersister(pgDB, nil, true, out, zerolog.Nop())
+		on.DrainPendingExportRemovals(ctx)
+		if _, err := os.Stat(path); err == nil {
+			t.Fatal("export still on disk after disk export was enabled")
+		}
+		if n := pendingRemovals(t, on); n != 0 {
+			t.Fatalf("%d entries still queued", n)
+		}
+	})
+
+	t.Run("a failed removal is retried", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can remove files from a read-only folder")
+		}
+		out := t.TempDir()
+		p := NewPersister(pgDB, nil, true, out, zerolog.Nop())
+		path := export(out)
+		queueRemoval(t, p, hash, "drain-ws", title, content)
+		dir := filepath.Dir(path)
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		p.DrainPendingExportRemovals(ctx)
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal("export vanished although the folder was read-only")
+		}
+		if n := pendingRemovals(t, p); n != 1 {
+			t.Fatalf("queued = %d, want 1 (failed removal must stay queued)", n)
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p.DrainPendingExportRemovals(ctx)
+		if _, err := os.Stat(path); err == nil {
+			t.Fatal("export still on disk after retry")
+		}
+		if n := pendingRemovals(t, p); n != 0 {
+			t.Fatalf("%d entries still queued after retry", n)
+		}
+	})
+}
+
+// TestSaveReplacesSummaryInPlaceAndDropsOldChunks: a changed summary keeps the
+// document id and leaves none of the previous version's chunks searchable.
+func TestSaveReplacesSummaryInPlaceAndDropsOldChunks(t *testing.T) {
+	pgDB := setupPersistTestPG(t)
+	ctx := context.Background()
+	q := sqlc.New(pgDB)
+	seedWorkspaceForDisk(t, q, "eeeeeeeeeeee-inplace", "inplace-ws")
+	p := NewPersister(pgDB, nil, false, "", zerolog.Nop())
+	meta := SessionMetadata{Source: SourceClaude, SessionID: "ses-inplace", Title: "Claude Code Session ses-inplace",
+		CreatedAt: time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC), WorkspaceHash: "eeeeeeeeeeee-inplace"}
+	if err := p.Save(ctx, "# first\n\noldphrase", meta); err != nil {
+		t.Fatal(err)
+	}
+	var id1 string
+	if err := pgDB.QueryRow(`SELECT id FROM documents WHERE workspace_hash = $1 AND source_path LIKE 'summary://%'`, meta.WorkspaceHash).Scan(&id1); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Save(ctx, "# second\n\nnewphrase", meta); err != nil {
+		t.Fatal(err)
+	}
+	var id2 string
+	var oldChunks, newChunks int
+	if err := pgDB.QueryRow(`SELECT id FROM documents WHERE workspace_hash = $1 AND source_path LIKE 'summary://%'`, meta.WorkspaceHash).Scan(&id2); err != nil {
+		t.Fatal(err)
+	}
+	_ = pgDB.QueryRow(`SELECT count(*) FROM chunk_views WHERE document_id = $1 AND content LIKE '%oldphrase%'`, id2).Scan(&oldChunks)
+	_ = pgDB.QueryRow(`SELECT count(*) FROM chunk_views WHERE document_id = $1 AND content LIKE '%newphrase%'`, id2).Scan(&newChunks)
+	if id1 != id2 || oldChunks != 0 || newChunks == 0 {
+		t.Fatalf("id kept = %v, old chunks = %d, new chunks = %d; want kept, 0, >0", id1 == id2, oldChunks, newChunks)
+	}
+}
