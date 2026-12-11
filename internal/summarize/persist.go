@@ -107,18 +107,6 @@ func (p *Persister) SaveInTx(ctx context.Context, tx *sql.Tx, summaryMarkdown st
 		SourcePath:    sourcePath,
 		WorkspaceHash: meta.WorkspaceHash,
 	})
-	if lookupErr == nil && existing.ContentHash == contentHash {
-		p.logger.Debug().Str("source_path", sourcePath).Msg("summary unchanged, skipping")
-		// Still ensure the summary exists on disk: an unchanged summary that was
-		// persisted before write_to_disk was enabled has no file yet. Idempotent
-		// (persistToDisk skips when the file already matches).
-		return func() {
-			if p.writeToDisk && p.outputDir != "" {
-				p.persistToDisk(ctx, summaryMarkdown, meta, existing.ID, sqlc.New(p.db))
-			}
-		}, nil
-	}
-
 	title := "Summary: " + meta.Title
 	if meta.Title == "" {
 		title = "Summary: Untitled Session"
@@ -147,6 +135,14 @@ func (p *Persister) SaveInTx(ctx context.Context, tx *sql.Tx, summaryMarkdown st
 	})
 	if err != nil {
 		return noop, fmt.Errorf("persist: upsert document: %w", err)
+	}
+	if lookupErr == nil && existing.ContentHash == contentHash {
+		p.logger.Debug().Str("source_path", sourcePath).Msg("summary content unchanged")
+		return func() {
+			if p.writeToDisk && p.outputDir != "" {
+				p.persistToDisk(ctx, summaryMarkdown, meta, docRow.ID, sqlc.New(p.db))
+			}
+		}, nil
 	}
 
 	// The upsert keeps the document id when the summary is replaced in place, so

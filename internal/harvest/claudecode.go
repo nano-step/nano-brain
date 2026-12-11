@@ -47,6 +47,11 @@ type ClaudeCodeHarvester struct {
 	attributor           *cwdAttributor
 	processed            *claudeProcessedFiles
 	summarizer           SessionSummarizer
+	exportCleanup        exportCleanup
+}
+
+type exportCleanup interface {
+	QueueInTx(context.Context, *sql.Tx, string, string, string) error
 }
 
 // harvestTally counts what one transcript produced across its owners.
@@ -352,17 +357,16 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 }
 
 // ownerWrite is one owner's prepared share of a reconciliation. apply is nil
-// when there is nothing to write (the stored document is current, or a
-// summarizer without a prepare step already persisted it).
+// when there is nothing to write because the stored document is current.
 type ownerWrite struct {
-	res   harvestResult
-	doc   *claudeSessionDoc
-	apply func(ctx context.Context, tx *sql.Tx) (after func(), chunkIDs []uuid.UUID, err error)
+	res       harvestResult
+	doc       *claudeSessionDoc
+	content   string
+	workspace string
+	apply     func(ctx context.Context, tx *sql.Tx) (after func(), chunkIDs []uuid.UUID, err error)
 }
 
-// summaryPreparer is the optional summarizer capability the atomic
-// reconciliation needs: produce the summary first, store it inside the
-// caller's transaction later. The production HarvestSummarizer has it.
+// summaryPreparer produces the summary before storing it in the caller's transaction.
 type summaryPreparer interface {
 	PrepareSummary(ctx context.Context, content string, meta SummaryMeta) (string, error)
 	PersistPreparedInTx(ctx context.Context, tx *sql.Tx, summary string, meta SummaryMeta) (func(), error)
@@ -383,6 +387,25 @@ func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionI
 		return fmt.Errorf("begin reconcile tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	owners := make(map[string]bool)
+	for _, w := range writes {
+		if w.apply != nil {
+			owners[w.workspace] = true
+		}
+	}
+	for _, doc := range obsolete {
+		owners[doc.workspace] = true
+	}
+	orderedOwners := make([]string, 0, len(owners))
+	for owner := range owners {
+		orderedOwners = append(orderedOwners, owner)
+	}
+	sort.Strings(orderedOwners)
+	for _, owner := range orderedOwners {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`, owner, sessionID); err != nil {
+			return fmt.Errorf("lock session export: %w", err)
+		}
+	}
 
 	var afters []func()
 	var chunkIDs []uuid.UUID
@@ -391,7 +414,7 @@ func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionI
 		if w.apply == nil {
 			continue
 		}
-		if w.doc != nil {
+		if w.doc != nil && w.doc.content != w.content {
 			stale = append(stale, w.doc)
 		}
 		after, ids, err := w.apply(ctx, tx)
@@ -410,12 +433,20 @@ func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionI
 		}
 		h.logger.Info().Str("session", sessionID).Str("workspace", doc.workspace).Msg("removed session document that no longer owns any record")
 	}
+	if h.exportCleanup != nil {
+		for _, doc := range stale {
+			if err := h.exportCleanup.QueueInTx(ctx, tx, doc.workspace, sessionID, doc.content); err != nil {
+				return err
+			}
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit reconcile tx: %w", err)
 	}
-	// Disk side effects only after the commit. The old exports go first, so a
-	// replacement written at the same path is not mistaken for a collision.
-	h.removeExports(ctx, sessionID, stale)
+	// Disk side effects run only after the commit.
+	if h.exportCleanup == nil {
+		h.removeExports(ctx, sessionID, stale)
+	}
 	for _, after := range afters {
 		after()
 	}
@@ -675,7 +706,7 @@ func (h *ClaudeCodeHarvester) prepareOwnerPlan(ctx context.Context, sessionID, s
 	}
 
 	rawWrite := func(res harvestResult) ownerWrite {
-		return ownerWrite{res: res, doc: doc, apply: func(ctx context.Context, tx *sql.Tx) (func(), []uuid.UUID, error) {
+		return ownerWrite{res: res, doc: doc, content: md, workspace: plan.workspace, apply: func(ctx context.Context, tx *sql.Tx) (func(), []uuid.UUID, error) {
 			ids, err := h.writeRawFallbackTx(ctx, tx, plan, sessionID, md, contentHash, title, sourcePath, ticketTags)
 			if err != nil {
 				return nil, nil, fmt.Errorf("raw fallback failed: %w", err)
@@ -706,21 +737,13 @@ func (h *ClaudeCodeHarvester) prepareOwnerPlan(ctx context.Context, sessionID, s
 		// it here, as the raw writer does, so one unstorable summary cannot roll
 		// back the other owners' writes.
 		summary = sanitizeText(summary)
-		return ownerWrite{res: harvestSummary, doc: doc, apply: func(ctx context.Context, tx *sql.Tx) (func(), []uuid.UUID, error) {
+		return ownerWrite{res: harvestSummary, doc: doc, content: summary, workspace: plan.workspace, apply: func(ctx context.Context, tx *sql.Tx) (func(), []uuid.UUID, error) {
 			after, err := p.PersistPreparedInTx(ctx, tx, summary, smeta)
 			return after, nil, err
 		}}, nil
 	}
 
-	// A summarizer without a prepare step persists on its own transaction.
-	if sumErr := h.summarizer.SummarizeAndPersist(ctx, md, smeta); sumErr != nil {
-		h.logger.Warn().Err(sumErr).Str("session", sessionID).Msg("summarization failed, falling back to raw")
-		return rawWrite(harvestFallback), nil
-	}
-	if doc != nil {
-		h.removeExports(ctx, sessionID, []*claudeSessionDoc{doc})
-	}
-	return ownerWrite{res: harvestSummary}, nil
+	return ownerWrite{}, fmt.Errorf("claude summarizer does not support transactional preparation")
 }
 
 // sameFilesystemPath reports whether two absolute paths are one directory.

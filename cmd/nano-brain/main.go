@@ -564,6 +564,8 @@ func startServer(configPath string) {
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
+	exportCleanup := summarize.NewExportCleanup(db, cfg.Summarization.OutputDir, logger)
+	g.Go(func() error { return exportCleanup.Run(gctx) })
 
 	g.Go(func() error {
 		if err := srv.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -657,6 +659,9 @@ func startServer(configPath string) {
 			logger.Error().Err(ccErr).Msg("claude code harvester init failed")
 		} else {
 			for _, ch := range chs {
+				if discovery, ok := ch.(*harvest.ClaudeCodeDiscoveryHarvester); ok {
+					discovery.WithExportCleanup(exportCleanup)
+				}
 				if hr == nil {
 					hr = harvest.NewRunner(ch, eq, interval, logger)
 				} else {

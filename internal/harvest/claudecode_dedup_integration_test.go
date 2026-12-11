@@ -4,6 +4,7 @@ package harvest
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -24,6 +25,52 @@ import (
 type countingSummarizer struct {
 	db    *sqlc.Queries
 	calls atomic.Int64
+}
+
+type nonTransactionalSummarizer struct{ calls int }
+
+func (s *nonTransactionalSummarizer) SummarizeAndPersist(context.Context, string, SummaryMeta) error {
+	s.calls++
+	return nil
+}
+
+func TestClaudeHarvesterRejectsNonTransactionalSummarizer(t *testing.T) {
+	db := stdlib.OpenDBFromPool(testutil.SetupTestDB(t))
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	dir := t.TempDir()
+	const workspace = "nontransactional-test"
+	if _, err := sqlc.New(db).UpsertWorkspace(ctx, sqlc.UpsertWorkspaceParams{Hash: workspace, Name: "test", Path: dir}); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"type":"user","message":{"role":"user","content":"hello"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "session.jsonl"), []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := &nonTransactionalSummarizer{}
+	h := NewClaudeCodeHarvester(db, zerolog.Nop(), dir, workspace).WithSummarizer(s)
+	_, _, failures := h.HarvestAll(ctx, nil)
+	if failures != 1 || s.calls != 0 {
+		t.Fatalf("failures=%d summarizer calls=%d", failures, s.calls)
+	}
+}
+
+func (c *countingSummarizer) PrepareSummary(_ context.Context, _ string, _ SummaryMeta) (string, error) {
+	c.calls.Add(1)
+	return "# summary\nstored", nil
+}
+
+func (c *countingSummarizer) PersistPreparedInTx(ctx context.Context, tx *sql.Tx, summary string, meta SummaryMeta) (func(), error) {
+	_, err := sqlc.New(tx).UpsertDocumentBySourcePath(ctx, sqlc.UpsertDocumentBySourcePathParams{
+		WorkspaceHash: meta.WorkspaceHash,
+		ContentHash:   "summary-hash-" + meta.SessionID,
+		Title:         "Summary: " + meta.Title,
+		Content:       summary,
+		SourcePath:    "summary://claude/" + meta.SessionID,
+		Collection:    "sessions",
+		Tags:          meta.Tags,
+	})
+	return nil, err
 }
 
 func (c *countingSummarizer) SummarizeAndPersist(ctx context.Context, content string, meta SummaryMeta) error {

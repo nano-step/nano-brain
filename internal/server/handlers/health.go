@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"time"
 
@@ -61,7 +62,10 @@ type Health struct {
 	embedCfg         config.EmbeddingConfig
 	migrationVersion int64
 	harvestStatus    HarvestStatusSnapshot
+	exportCleanupDB  *sql.DB
 }
+
+func (h *Health) SetExportCleanupDB(db *sql.DB) { h.exportCleanupDB = db }
 
 func NewHealth(pool PoolChecker, logger zerolog.Logger, version string, startTime time.Time, queue EmbedQueueInfo, getCfg func() (config.HarvesterConfig, config.IntervalsConfig), counter WorkspaceCounter, embedCfg config.EmbeddingConfig, migrationVersion int64) *Health {
 	return &Health{pool: pool, queue: queue, logger: logger, version: version, startTime: startTime, getCfg: getCfg, counter: counter, embedCfg: embedCfg, migrationVersion: migrationVersion}
@@ -110,17 +114,19 @@ type harvesterStatusResponse struct {
 }
 
 type statusResponse struct {
-	PGStatus             string                    `json:"pg_status"`
-	MigrationVersion     int                       `json:"migration_version"`
-	EmbeddingQueueDepth  int                       `json:"embedding_queue_depth"`
-	ActiveProvider       string                    `json:"active_provider"`
-	WorkspaceCount       int                       `json:"workspace_count"`
-	QueueDepth           int                       `json:"queue_depth"`
-	QueueCapacity        int                       `json:"queue_capacity"`
-	QueueStatus          string                    `json:"queue_status"`
-	QueuePending         int64                     `json:"queue_pending"`
-	HarvesterStatus      harvesterStatusResponse   `json:"harvester_status"`
-	Version              string                    `json:"version,omitempty"`
+	ExportCleanupPending int64                   `json:"export_cleanup_pending"`
+	ExportCleanupStuck   int64                   `json:"export_cleanup_stuck"`
+	PGStatus             string                  `json:"pg_status"`
+	MigrationVersion     int                     `json:"migration_version"`
+	EmbeddingQueueDepth  int                     `json:"embedding_queue_depth"`
+	ActiveProvider       string                  `json:"active_provider"`
+	WorkspaceCount       int                     `json:"workspace_count"`
+	QueueDepth           int                     `json:"queue_depth"`
+	QueueCapacity        int                     `json:"queue_capacity"`
+	QueueStatus          string                  `json:"queue_status"`
+	QueuePending         int64                   `json:"queue_pending"`
+	HarvesterStatus      harvesterStatusResponse `json:"harvester_status"`
+	Version              string                  `json:"version,omitempty"`
 }
 
 // Health godoc
@@ -206,15 +212,22 @@ func (h *Health) Status(c echo.Context) error {
 		resp.QueuePending = h.queue.PendingCount()
 		resp.EmbeddingQueueDepth = h.queue.Depth()
 	}
+	if h.exportCleanupDB != nil {
+		err := h.exportCleanupDB.QueryRowContext(c.Request().Context(), `SELECT count(*) FILTER (WHERE NOT stuck), count(*) FILTER (WHERE stuck) FROM pending_export_removals`).Scan(&resp.ExportCleanupPending, &resp.ExportCleanupStuck)
+		if err != nil {
+			h.logger.Warn().Err(err).Msg("failed to count pending export removals")
+			return echo.NewHTTPError(http.StatusServiceUnavailable, "failed to count pending export removals")
+		}
+	}
 
 	return c.JSON(http.StatusOK, resp)
 }
 
 type versionResponse struct {
-	Version           string `json:"version"`
+	Version          string `json:"version"`
 	MigrationVersion int    `json:"migration_version"`
-	APIMin            int    `json:"api_min"`
-	APIMax            int    `json:"api_max"`
+	APIMin           int    `json:"api_min"`
+	APIMax           int    `json:"api_max"`
 }
 
 // Version godoc
@@ -226,9 +239,9 @@ type versionResponse struct {
 // @Router       /api/version [get]
 func (h *Health) Version(c echo.Context) error {
 	return c.JSON(http.StatusOK, versionResponse{
-		Version:           h.version,
+		Version:          h.version,
 		MigrationVersion: int(h.migrationVersion),
-		APIMin:            1,
-		APIMax:            1,
+		APIMin:           1,
+		APIMax:           1,
 	})
 }
