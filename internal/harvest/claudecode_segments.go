@@ -293,6 +293,13 @@ type claudeOwnerPlan struct {
 	workspace  string
 	msgs       []claudeCodeMessage
 	provenance *claudeProvenance
+	// signature identifies the shape of this owner's share (its segment line
+	// ranges, with the transcript's still-open last segment left open), not its
+	// length: a stored document is replaced when the shape changes and left
+	// alone while a segment merely grows. Empty for whole, unsegmented plans of
+	// the legacy modes.
+	signature string
+	ranges    [][2]int
 }
 
 // planClaudeOwners splits a transcript into one plan per attributed owner,
@@ -332,10 +339,16 @@ func planClaudeOwners(sessionID string, msgs []claudeCodeMessage, attr *cwdAttri
 			sp.Kept++
 		}
 		plan.provenance.Segments = append(plan.provenance.Segments, sp)
+		end := sp.LineEnd
+		if seg.last == len(msgs)-1 {
+			end = -1
+		}
+		plan.ranges = append(plan.ranges, [2]int{sp.LineStart, end})
 	}
 
 	out := make([]claudeOwnerPlan, 0, len(plans))
 	for _, plan := range plans {
+		plan.signature = claudePlanSignature(plan.ranges)
 		own := 0
 		for _, sp := range plan.provenance.Segments {
 			own += sp.Kept + sp.BoundaryDropped
@@ -351,6 +364,15 @@ func planClaudeOwners(sessionID string, msgs []claudeCodeMessage, attr *cwdAttri
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].workspace < out[j].workspace })
 	return out
+}
+
+func claudePlanSignature(ranges [][2]int) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "k=%d", claudeBoundaryRecords)
+	for _, r := range ranges {
+		fmt.Fprintf(h, ";%d-%d", r[0], r[1])
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 func hasConversational(msgs []claudeCodeMessage) bool {

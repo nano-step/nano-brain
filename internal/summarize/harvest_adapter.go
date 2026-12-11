@@ -55,6 +55,22 @@ func (s *HarvestSummarizer) EnsureSummaryOnDisk(ctx context.Context, summaryMark
 	s.persister.EnsureSummaryOnDisk(ctx, summaryMarkdown, sessionMeta)
 }
 
+// RemoveSummaryFromDisk deletes the exported copies of a stored summary the
+// harvester is about to replace or remove, so no stale export keeps content the
+// store no longer holds. Reached through a structural type assertion, hence the
+// same nil guard as EnsureSummaryOnDisk.
+func (s *HarvestSummarizer) RemoveSummaryFromDisk(ctx context.Context, summaryMarkdown string, meta harvest.SummaryMeta) {
+	if s == nil || s.persister == nil {
+		return
+	}
+	s.persister.RemoveSummaryFromDisk(ctx, summaryMarkdown, SessionMetadata{
+		Source:        Source(meta.Source),
+		SessionID:     meta.SessionID,
+		Title:         meta.Title,
+		WorkspaceHash: meta.WorkspaceHash,
+	})
+}
+
 func (s *HarvestSummarizer) SummarizeAndPersist(ctx context.Context, content string, meta harvest.SummaryMeta) error {
 	s.logger.Info().
 		Str("session_id", meta.SessionID).

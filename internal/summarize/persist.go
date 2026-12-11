@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/nano-brain/nano-brain/internal/chunk"
@@ -245,6 +246,26 @@ func (p *Persister) EnsureSummaryOnDisk(ctx context.Context, summaryMarkdown str
 		return
 	}
 	p.persistToDisk(ctx, summaryMarkdown, meta, uuid.Nil, sqlc.New(p.db))
+}
+
+// RemoveSummaryFromDisk deletes the exported copies of a summary that is
+// being replaced or removed from the store. It is a no-op when writeToDisk is
+// false or outputDir is empty. Errors are logged, never propagated.
+func (p *Persister) RemoveSummaryFromDisk(ctx context.Context, summaryMarkdown string, meta SessionMetadata) {
+	if !p.writeToDisk || p.outputDir == "" {
+		return
+	}
+	var wsName string
+	if ws, err := sqlc.New(p.db).GetWorkspaceByHash(ctx, meta.WorkspaceHash); err == nil {
+		wsName = ws.Name
+	}
+	title := "Summary: " + meta.Title
+	if meta.Title == "" {
+		title = "Summary: Untitled Session"
+	}
+	if _, err := RemoveSummaryExports(p.outputDir, wsName, meta.WorkspaceHash, string(meta.Source), strings.TrimPrefix(title, "Summary: "), []byte(summaryMarkdown)); err != nil {
+		p.logger.Warn().Err(err).Str("session_id", meta.SessionID).Msg("disk export removal failed")
+	}
 }
 
 // buildSourcePath returns the canonical source path for summary documents.

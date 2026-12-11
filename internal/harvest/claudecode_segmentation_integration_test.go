@@ -22,6 +22,7 @@ import (
 )
 
 type segFixture struct {
+	db      *sql.DB
 	t       *testing.T
 	ctx     context.Context
 	q       *sqlc.Queries
@@ -40,7 +41,7 @@ func newSegFixture(t *testing.T) *segFixture {
 	pool := testutil.SetupTestDB(t)
 	db := stdlib.OpenDBFromPool(pool)
 	t.Cleanup(func() { _ = db.Close() })
-	f := &segFixture{t: t, ctx: context.Background(), q: sqlc.New(db), hashes: map[string]string{}, paths: map[string]string{}}
+	f := &segFixture{db: db, t: t, ctx: context.Background(), q: sqlc.New(db), hashes: map[string]string{}, paths: map[string]string{}}
 
 	root := t.TempDir()
 	f.paths["alpha"] = filepath.Join(root, "alpha")
@@ -311,10 +312,11 @@ func TestClaudeDiscoverySegmentationGrowthAndLateRegistration(t *testing.T) {
 
 	// Cycle 3: the transcript grows into beta; beta gets a document, others are untouched.
 	f.write("ses_grow", segTurns(alpha, "grA", 3), segTurns(delta, "grD", 3), segTurns(beta, "grB", 3))
-	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
-		t.Fatalf("cycle 3 = %d/%d, want 1/0 (only beta's new document)", harvested, errCount)
+	if harvested, errCount := f.harvest(); harvested != 2 || errCount != 0 {
+		t.Fatalf("cycle 3 = %d/%d, want 2/0 (beta's new document and delta's revised one)", harvested, errCount)
 	}
 	f.assertContent("beta", "ses_grow", []string{"grB-q1"}, []string{"grA", "grD", "grB-q0"})
+	f.assertContent("delta", "ses_grow", []string{"grD-q1"}, []string{"grD-q2", "grD-a2", "grB"})
 	if got := f.doc("alpha", "ses_grow").ContentHash; got != before {
 		t.Fatalf("alpha's existing document was rewritten on growth")
 	}
@@ -338,4 +340,131 @@ func TestClaudeDiscoverySegmentationRestoresAfterWorkspaceReset(t *testing.T) {
 		t.Fatalf("cycle 2 = %d/%d, want 1/0 (document restored)", harvested, errCount)
 	}
 	f.assertContent("alpha", "ses_reset", []string{"rs-q0"}, nil)
+}
+
+func (f *segFixture) unregister(name string) {
+	f.t.Helper()
+	if _, err := f.db.ExecContext(f.ctx, "DELETE FROM workspaces WHERE hash = $1", f.hashes[name]); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *segFixture) register(name string) {
+	f.t.Helper()
+	if _, err := f.q.UpsertWorkspace(f.ctx, sqlc.UpsertWorkspaceParams{Hash: f.hashes[name], Path: f.paths[name], Name: "seg-" + name}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// TestClaudeDiscoveryNestedChildTakesOwnershipFromParent: a nested workspace
+// registered after its parent already stored the transcript must receive its
+// records, and the parent must stop holding them.
+func TestClaudeDiscoveryNestedChildTakesOwnershipFromParent(t *testing.T) {
+	f := newSegFixture(t)
+	alpha, innerSub := f.paths["alpha"], filepath.Join(f.paths["inner"], "src")
+	f.unregister("inner")
+
+	f.write("ses_split", segTurns(alpha, "parentPart", 3), segTurns(innerSub, "childPart", 3))
+	f.write("ses_allchild", segTurns(innerSub, "onlyChild", 3))
+	if harvested, errCount := f.harvest(); harvested != 2 || errCount != 0 {
+		t.Fatalf("cycle 1 = %d/%d, want 2/0 (the parent owns everything while the child is unregistered)", harvested, errCount)
+	}
+	f.assertContent("alpha", "ses_split", []string{"parentPart-q0", "childPart-q1"}, nil)
+	f.assertContent("alpha", "ses_allchild", []string{"onlyChild-q0"}, nil)
+
+	f.register("inner")
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("cycle 2 errors = %d", errCount)
+	}
+	f.assertContent("inner", "ses_split", []string{"childPart-q1", "childPart-a2"}, []string{"parentPart"})
+	f.assertContent("alpha", "ses_split", []string{"parentPart-q0"}, []string{"childPart"})
+	f.assertContent("inner", "ses_allchild", []string{"onlyChild-q0"}, nil)
+	f.assertNoDoc("alpha", "ses_allchild")
+}
+
+// TestClaudeDiscoveryGrowthAcrossBoundaryAndBack: a transcript that starts in
+// one workspace, grows across a boundary and then returns. The records around
+// each boundary must be gone from both workspaces once the boundary is known,
+// and the returning records must not be lost.
+func TestClaudeDiscoveryGrowthAcrossBoundaryAndBack(t *testing.T) {
+	f := newSegFixture(t)
+	alpha, beta := f.paths["alpha"], f.paths["beta"]
+
+	f.write("ses_live", segTurns(alpha, "gA", 3))
+	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
+		t.Fatalf("cycle 1 = %d/%d, want 1/0", harvested, errCount)
+	}
+	f.assertContent("alpha", "ses_live", []string{"gA-q0"}, nil)
+
+	// The transcript crosses into beta: alpha's last two records may carry the
+	// move and must be revised out of the stored document.
+	f.write("ses_live", segTurns(alpha, "gA", 3), segTurns(beta, "gB", 3))
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("cycle 2 errors = %d", errCount)
+	}
+	f.assertContent("alpha", "ses_live", []string{"gA-q0", "gA-a1"}, []string{"gA-q2", "gA-a2", "gB"})
+	f.assertContent("beta", "ses_live", []string{"gB-q1", "gB-a1"}, []string{"gB-q0", "gB-a0", "gA"})
+
+	// It returns to alpha: the returning records arrive in alpha, and beta's
+	// tail, now followed by a boundary, is revised out of beta.
+	f.write("ses_live", segTurns(alpha, "gA", 3), segTurns(beta, "gB", 3), segTurns(alpha, "gR", 3))
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("cycle 3 errors = %d", errCount)
+	}
+	f.assertContent("alpha", "ses_live", []string{"gA-q0", "gA-a1", "gR-q1", "gR-a2", "segment break"}, []string{"gA-q2", "gA-a2", "gR-q0", "gR-a0", "gB"})
+	f.assertContent("beta", "ses_live", []string{"gB-q1", "gB-a1"}, []string{"gB-q0", "gB-q2", "gB-a2", "gA", "gR"})
+}
+
+// removingSummarizer stores a summary document like countingSummarizer and
+// records which stored summaries the harvester asked to have removed from disk.
+type removingSummarizer struct {
+	countingSummarizer
+	removed []string
+}
+
+// SummarizeAndPersist keeps the tags the harvester passes, like the real
+// persister, so the stored summary carries its ownership signature.
+func (r *removingSummarizer) SummarizeAndPersist(ctx context.Context, content string, meta SummaryMeta) error {
+	r.calls.Add(1)
+	_, err := r.db.UpsertDocumentBySourcePath(ctx, sqlc.UpsertDocumentBySourcePathParams{
+		WorkspaceHash: meta.WorkspaceHash,
+		ContentHash:   "summary-hash-" + meta.SessionID,
+		Title:         "Summary: " + meta.Title,
+		Content:       "# summary\nstored",
+		SourcePath:    "summary://claude/" + meta.SessionID,
+		Collection:    "sessions",
+		Tags:          meta.Tags,
+	})
+	return err
+}
+
+func (r *removingSummarizer) RemoveSummaryFromDisk(_ context.Context, content string, meta SummaryMeta) {
+	r.removed = append(r.removed, meta.WorkspaceHash+"|"+content)
+}
+
+// TestClaudeDiscoveryReplacedSummaryDocsLoseTheirDiskExports: when a nested
+// workspace takes records from its parent, the parent's stored summary is
+// replaced or removed and the summarizer is told to drop that summary's export.
+func TestClaudeDiscoveryReplacedSummaryDocsLoseTheirDiskExports(t *testing.T) {
+	f := newSegFixture(t)
+	innerSub := filepath.Join(f.paths["inner"], "src")
+	f.unregister("inner")
+	sum := &removingSummarizer{countingSummarizer: countingSummarizer{db: f.q}}
+	f.h.setSummarizer(sum)
+
+	f.write("ses_exp", segTurns(innerSub, "exp", 3))
+	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
+		t.Fatalf("cycle 1 = %d/%d, want 1/0", harvested, errCount)
+	}
+	f.register("inner")
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("cycle 2 errors = %d", errCount)
+	}
+	f.assertNoDoc("alpha", "ses_exp")
+	if want := f.hashes["alpha"] + "|# summary\nstored"; len(sum.removed) != 1 || sum.removed[0] != want {
+		t.Fatalf("removed exports = %q, want [%q]", sum.removed, want)
+	}
+	if f.doc("inner", "ses_exp") == nil {
+		t.Fatal("child must receive the transcript")
+	}
 }

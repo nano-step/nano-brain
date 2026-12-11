@@ -19,6 +19,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/nano-brain/nano-brain/internal/chunk"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/rs/zerolog"
@@ -228,16 +229,21 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 		return harvestTally{}, fmt.Errorf("parse JSONL: %w", parseErr)
 	}
 
-	plans := h.planOwners(sessionID, msgs)
-	if len(plans) == 0 {
-		h.processed.record(sessionFile, stamp, nil)
+	if len(msgs) == 0 {
 		return harvestTally{skipped: 1}, nil
+	}
+	plans := h.planOwners(sessionID, msgs)
+	existing, err := h.sessionDocs(ctx, sourcePath)
+	if err != nil {
+		return harvestTally{}, err
 	}
 
 	var tally harvestTally
 	var firstErr error
+	planned := make(map[string]bool, len(plans))
 	for _, plan := range plans {
-		res, err := h.harvestOwnerPlan(ctx, sessionID, sourcePath, plan, enqueuer)
+		planned[plan.workspace] = true
+		res, err := h.harvestOwnerPlan(ctx, sessionID, sourcePath, plan, existing[plan.workspace], enqueuer)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -253,6 +259,20 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 			tally.skipped++
 		}
 	}
+	// A workspace that holds a segmented document of this transcript but no
+	// longer owns any record of it (a nested workspace registered since, or a
+	// later boundary swallowed its share) must not keep that document.
+	for workspace, doc := range existing {
+		if planned[workspace] || doc.signature == "" || h.workspacePath == "" {
+			continue
+		}
+		if err := h.removeSessionDoc(ctx, sessionID, workspace, doc); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if len(plans) == 0 {
+		tally.skipped++
+	}
 	if firstErr == nil {
 		owners := make([]string, 0, len(plans))
 		for _, plan := range plans {
@@ -261,6 +281,80 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 		h.processed.record(sessionFile, stamp, owners)
 	}
 	return tally, firstErr
+}
+
+// claudeSessionDoc is a stored document of one transcript in one workspace.
+type claudeSessionDoc struct {
+	id        uuid.UUID
+	content   string
+	signature string
+}
+
+const claudeSignatureTagPrefix = "harvest-sig:"
+
+func claudeSignatureTag(signature string) string { return claudeSignatureTagPrefix + signature }
+
+// sessionDocs lists the documents stored for a transcript, by workspace.
+func (h *ClaudeCodeHarvester) sessionDocs(ctx context.Context, sourcePath string) (map[string]*claudeSessionDoc, error) {
+	rows, err := h.db.QueryContext(ctx, `SELECT id, workspace_hash, content, tags FROM document_views WHERE source_path = $1`, sourcePath)
+	if err != nil {
+		return nil, fmt.Errorf("list session documents: %w", err)
+	}
+	defer rows.Close()
+	docs := make(map[string]*claudeSessionDoc)
+	for rows.Next() {
+		var (
+			doc       claudeSessionDoc
+			workspace string
+			tags      []string
+		)
+		if err := rows.Scan(&doc.id, &workspace, &doc.content, pq.Array(&tags)); err != nil {
+			return nil, fmt.Errorf("scan session document: %w", err)
+		}
+		for _, tag := range tags {
+			if sig, ok := strings.CutPrefix(tag, claudeSignatureTagPrefix); ok {
+				doc.signature = sig
+			}
+		}
+		docs[workspace] = &doc
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list session documents: %w", err)
+	}
+	return docs, nil
+}
+
+// upToDate reports whether a stored document already reflects the plan. A
+// document without a signature predates segmentation and was stored whole, so
+// it stands for a plan that is still whole.
+func (d *claudeSessionDoc) upToDate(plan claudeOwnerPlan) bool {
+	switch {
+	case plan.signature == "", d.signature == plan.signature:
+		return true
+	case d.signature == "":
+		return plan.provenance == nil
+	}
+	return false
+}
+
+// removeSessionDoc deletes a stored document of the transcript together with
+// its chunks (cascade) and, through the summarizer, its disk exports.
+func (h *ClaudeCodeHarvester) removeSessionDoc(ctx context.Context, sessionID, workspace string, doc *claudeSessionDoc) error {
+	if rm, ok := h.summarizer.(interface {
+		RemoveSummaryFromDisk(context.Context, string, SummaryMeta)
+	}); ok {
+		rm.RemoveSummaryFromDisk(ctx, doc.content, sanitizeSummaryMeta(SummaryMeta{
+			Source:        "claude",
+			SessionID:     sessionID,
+			Title:         "Claude Code Session " + sessionID,
+			WorkspaceHash: workspace,
+		}))
+	}
+	if _, err := sqlc.New(h.db).DeleteDocumentByIDAndWorkspace(ctx, sqlc.DeleteDocumentByIDAndWorkspaceParams{ID: doc.id, WorkspaceHash: workspace}); err != nil {
+		return fmt.Errorf("remove obsolete session document: %w", err)
+	}
+	h.logger.Info().Str("session", sessionID).Str("workspace", workspace).Msg("removed session document that no longer owns any record")
+	return nil
 }
 
 // skipIfOwnersPresent is the cheap path for an unchanged transcript: when every
@@ -377,9 +471,18 @@ func (h *ClaudeCodeHarvester) sessionAlreadyHarvested(ctx context.Context, works
 }
 
 // harvestOwnerPlan persists one owner's share of a transcript.
-func (h *ClaudeCodeHarvester) harvestOwnerPlan(ctx context.Context, sessionID, sourcePath string, plan claudeOwnerPlan, enqueuer ChunkEnqueuer) (harvestResult, error) {
-	if skip, err := h.sessionAlreadyHarvested(ctx, plan.workspace, sessionID, sourcePath); err != nil || skip {
-		return harvestSkipped, err
+func (h *ClaudeCodeHarvester) harvestOwnerPlan(ctx context.Context, sessionID, sourcePath string, plan claudeOwnerPlan, doc *claudeSessionDoc, enqueuer ChunkEnqueuer) (harvestResult, error) {
+	if doc != nil && doc.upToDate(plan) {
+		if skip, err := h.sessionAlreadyHarvested(ctx, plan.workspace, sessionID, sourcePath); err != nil || skip {
+			return harvestSkipped, err
+		}
+	} else if doc != nil {
+		// Ownership of this transcript's records changed since the document was
+		// written (a later boundary, a returning owner, a newly registered
+		// nested workspace): replace it instead of keeping stale records.
+		if err := h.removeSessionDoc(ctx, sessionID, plan.workspace, doc); err != nil {
+			return harvestSkipped, err
+		}
 	}
 	msgs := plan.msgs
 	md := renderClaudeCodeMarkdown(sessionID, msgs)
@@ -410,6 +513,9 @@ func (h *ClaudeCodeHarvester) harvestOwnerPlan(ctx context.Context, sessionID, s
 		}
 	}
 	ticketTags := sessionTicketTags(md, branch)
+	if plan.signature != "" {
+		ticketTags = append(ticketTags, claudeSignatureTag(plan.signature))
+	}
 
 	if plan.provenance != nil {
 		h.logger.Info().
@@ -447,49 +553,49 @@ func (h *ClaudeCodeHarvester) harvestOwnerPlan(ctx context.Context, sessionID, s
 	return harvestFallback, nil
 }
 
+// sameFilesystemPath reports whether two absolute paths are one directory.
+// When both exist, filesystem identity (os.SameFile) is the ground truth and
+// decides in both directions: canonical-string equality is not enough, since
+// on a normalization-sensitive filesystem (ext4) two distinct directories can
+// differ only in Unicode normalization (#762). When identity cannot be
+// established because either path is missing, only a byte-identical resolved
+// spelling counts; anything else fails closed (not the same).
 func sameFilesystemPath(a, b string) bool {
-	ca := canonicalFilesystemPath(a)
-	cb := canonicalFilesystemPath(b)
-	if !filepath.IsAbs(ca) || !filepath.IsAbs(cb) {
+	ra := resolveFilesystemPath(a)
+	rb := resolveFilesystemPath(b)
+	if !filepath.IsAbs(ra) || !filepath.IsAbs(rb) {
 		return false
+	}
+	infoA, errA := os.Stat(ra)
+	infoB, errB := os.Stat(rb)
+	if errA == nil && errB == nil {
+		return os.SameFile(infoA, infoB)
 	}
 	if runtime.GOOS == "windows" {
-		if strings.EqualFold(ca, cb) {
-			return true
-		}
-	} else if ca == cb {
-		return true
+		return strings.EqualFold(ra, rb)
 	}
-	// The canonical spellings of one physical directory can still differ in
-	// case on case-insensitive filesystems (default macOS APFS) because
-	// EvalSymlinks does not canonicalize case. When both paths exist,
-	// filesystem identity is the ground truth: os.SameFile is never true for
-	// two distinct directories, so this cannot weaken fail-closed attribution.
-	// When either path does not exist (workspace dirs are often absent), the
-	// string comparison above is all there is and the paths are not equal.
-	infoA, errA := os.Stat(ca)
-	infoB, errB := os.Stat(cb)
-	if errA != nil || errB != nil {
-		return false
-	}
-	return os.SameFile(infoA, infoB)
+	return ra == rb
 }
 
-func canonicalFilesystemPath(p string) string {
+// resolveFilesystemPath cleans a path and resolves its symlinks, keeping the
+// spelling the filesystem returns (no Unicode normalization).
+func resolveFilesystemPath(p string) string {
 	p = filepath.Clean(p)
 	if !filepath.IsAbs(p) {
-		return norm.NFC.String(p)
+		return p
 	}
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
 		p = resolved
 	}
+	return filepath.Clean(p)
+}
+
+func canonicalFilesystemPath(p string) string {
 	// NFC-normalize the final result — deliberately AFTER EvalSymlinks, whose
 	// output may carry the filesystem's own (often NFD on macOS) spelling.
-	// Canonically equivalent Unicode spellings of the same path must compare
-	// equal; this also makes sameFilesystemPath, cwdAttributor
-	// and the discovery grouping keys Unicode-aware, since all of them compare
-	// canonical forms.
-	return norm.NFC.String(filepath.Clean(p))
+	// Canonically equivalent Unicode spellings of the same path then compare
+	// equal as keys; identity questions go through sameFilesystemPath.
+	return norm.NFC.String(resolveFilesystemPath(p))
 }
 
 func (h *ClaudeCodeHarvester) writeRawFallback(

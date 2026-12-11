@@ -265,12 +265,18 @@ func TestEncodeClaudeProjectsDirLongPathNFCNFDEquivalence(t *testing.T) {
 }
 
 func TestSameFilesystemPathUnicodeNormalization(t *testing.T) {
-	// Pure-string comparison on a non-existent path: canonicalization must
-	// normalize Unicode even when EvalSymlinks has nothing to resolve.
+	// Without filesystem identity to consult (neither path exists) two
+	// spellings that differ only in Unicode normalization are not provably one
+	// directory, so they must not match: on a normalization-sensitive
+	// filesystem they can be two distinct directories (#762). Identical
+	// spellings still match.
 	nfc := "/x/caf\u00e9"
 	nfd := "/x/cafe\u0301"
-	if !sameFilesystemPath(nfc, nfd) {
-		t.Errorf("sameFilesystemPath(%q, %q) = false, want true for canonically equivalent spellings", nfc, nfd)
+	if sameFilesystemPath(nfc, nfd) {
+		t.Errorf("sameFilesystemPath(%q, %q) = true, want false (identity unavailable, fail closed)", nfc, nfd)
+	}
+	if !sameFilesystemPath(nfc, nfc) {
+		t.Errorf("sameFilesystemPath(%q, %q) = false, want true for identical spellings", nfc, nfc)
 	}
 }
 
