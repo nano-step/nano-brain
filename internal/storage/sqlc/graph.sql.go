@@ -59,6 +59,15 @@ func (q *Queries) DeleteGraphEdgesByFile(ctx context.Context, arg DeleteGraphEdg
 	return err
 }
 
+const deleteGraphEdgesByWorkspace = `-- name: DeleteGraphEdgesByWorkspace :exec
+DELETE FROM graph_edges WHERE workspace_id = resolve_workspace_short_id($1::text)
+`
+
+func (q *Queries) DeleteGraphEdgesByWorkspace(ctx context.Context, workspaceHash string) error {
+	_, err := q.db.ExecContext(ctx, deleteGraphEdgesByWorkspace, workspaceHash)
+	return err
+}
+
 const deleteReferenceEdgesBySource = `-- name: DeleteReferenceEdgesBySource :exec
 DELETE FROM graph_edges ge
 USING graph_nodes sn

@@ -1229,3 +1229,156 @@ func TestBackfillKeepsStaleDocsWhenSymbolUpsertFails(t *testing.T) {
 		t.Fatalf("DeleteStaleSymbolSpanDocs calls = %d, want 0: failed upserts must keep stale docs", got)
 	}
 }
+
+// TestBackfillContinuesPastResetWorkspace covers the #782 review: a reset of
+// one workspace during the startup symbol backfill stops only that
+// workspace's collection, not the collections of other workspaces.
+func TestBackfillContinuesPastResetWorkspace(t *testing.T) {
+	for i := 0; i < 8; i++ {
+		dirA, dirB := t.TempDir(), t.TempDir()
+		pathA, pathB := filepath.Join(dirA, "a.go"), filepath.Join(dirB, "b.go")
+		for _, p := range []string{pathA, pathB} {
+			if err := os.WriteFile(p, []byte("package x\n\nfunc Foo() {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mq := newMockQuerier()
+		mq.staleRows = []sqlc.ListFilesWithStaleSymbolSpansRow{{FilePath: pathA, ParentIndexed: true}, {FilePath: pathB, ParentIndexed: true}}
+		w := newTestWatcher(mq, 100, 3600)
+		w.WithSymbolRegistry(symbol.NewRegistry(fakeExtractor{ext: ".go"}))
+		if err := w.Watch("code", dirA, "a", "**/*"); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Watch("code", dirB, "b", "**/*"); err != nil {
+			t.Fatal(err)
+		}
+		w.startupAdmitted = map[collectionKey]map[string]bool{
+			{workspaceHash: "a", dirPath: dirA}: {pathA: true},
+			{workspaceHash: "b", dirPath: dirB}: {pathB: true},
+		}
+		// A reset of "a" has started: its leases are cancelled.
+		w.workspaceGate("a").cancel()
+
+		w.backfillSymbolSpans(context.Background())
+
+		if got := mq.upsertDocCalls.Load(); got == 0 {
+			t.Fatal("a reset of workspace a stopped the backfill of workspace b")
+		}
+	}
+}
+
+func TestSkippedStartupBackfillRetriesAfterFailedReset(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(path, []byte("package x\n\nfunc Foo() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mq := newMockQuerier()
+	mq.staleRows = []sqlc.ListFilesWithStaleSymbolSpansRow{{FilePath: path, ParentIndexed: true}}
+	w := newTestWatcher(mq, 100, 3600).WithSymbolRegistry(symbol.NewRegistry(fakeExtractor{ext: ".go"}))
+	if err := w.Watch("code", dir, "a", "**/*"); err != nil {
+		t.Fatal(err)
+	}
+	w.processAll(context.Background())
+	entered, resume := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- w.ResetWorkspace(context.Background(), "a", func(context.Context) error { close(entered); <-resume; return errors.New("wipe failed") })
+	}()
+	<-entered
+	w.backfillSymbolSpans(context.Background())
+	close(resume)
+	if err := <-done; err == nil {
+		t.Fatal("expected reset failure")
+	}
+	w.startupAdmitted = nil
+	w.processDirty(context.Background())
+	if mq.deleteStaleCalls.Load() == 0 {
+		t.Fatalf("retry did not repair admitted stale symbols: pending=%v dirty=%v upserts=%d", w.startupBackfillPending, w.dirty, mq.upsertDocCalls.Load())
+	}
+	other := watchedCollection{workspaceHash: "other", dirPath: t.TempDir()}
+	otherPath := filepath.Join(other.dirPath, "other.go")
+	if err := os.WriteFile(otherPath, []byte("package other\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Watch("code", other.dirPath, other.workspaceHash, "**/*"); err != nil {
+		t.Fatal(err)
+	}
+	w.processWorkspace(context.Background(), other.workspaceHash, []collectionKey{other.key()}, false, false)
+	if w.startupAdmitted != nil {
+		t.Fatalf("admission tracking remained enabled after retry: %v", w.startupAdmitted)
+	}
+	w.startupAdmitted = map[collectionKey]map[string]bool{{workspaceHash: "a", dirPath: dir}: {}}
+	w.recordStartupAdmission(other, filepath.Join(other.dirPath, "other.go"))
+	if _, ok := w.startupAdmitted[other.key()]; ok {
+		t.Fatal("deferred scan tracked an unrelated collection")
+	}
+}
+
+func TestSkippedStartupScanRetriesBackfillAfterResetFails(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(path, []byte("package x\n\nfunc Foo() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mq := newMockQuerier()
+	mq.staleRows = []sqlc.ListFilesWithStaleSymbolSpansRow{{FilePath: path, ParentIndexed: true}}
+	w := newTestWatcher(mq, 100, 3600).WithSymbolRegistry(symbol.NewRegistry(fakeExtractor{ext: ".go"}))
+	if err := w.Watch("code", dir, "a", "**/*"); err != nil {
+		t.Fatal(err)
+	}
+	w.processAll(context.Background())
+	w.startupAdmitted = make(map[collectionKey]map[string]bool)
+	w.startupCollectAll = true
+	entered, resume := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- w.ResetWorkspace(context.Background(), "a", func(context.Context) error { close(entered); <-resume; return errors.New("wipe failed") })
+	}()
+	<-entered
+	w.processAll(context.Background())
+	close(resume)
+	if err := <-done; err == nil {
+		t.Fatal("expected reset failure")
+	}
+	w.backfillSymbolSpans(context.Background())
+	if got := mq.deleteStaleCalls.Load(); got != 0 {
+		t.Fatalf("backfill ran before admission: %d", got)
+	}
+	w.startupAdmitted = nil
+	w.startupCollectAll = false
+	w.processDirty(context.Background())
+	if mq.deleteStaleCalls.Load() == 0 {
+		t.Fatal("dirty scan did not repair stale symbols")
+	}
+}
+
+func TestSuccessfulResetClearsSkippedStartupBackfill(t *testing.T) {
+	dir := t.TempDir()
+	w := newTestWatcher(newMockQuerier(), 100, 3600).WithSymbolRegistry(symbol.NewRegistry(fakeExtractor{ext: ".go"}))
+	if err := w.Watch("code", dir, "a", "**/*"); err != nil {
+		t.Fatal(err)
+	}
+	w.startupAdmitted = make(map[collectionKey]map[string]bool)
+	w.startupCollectAll = true
+	entered, resume := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- w.ResetWorkspace(context.Background(), "a", func(context.Context) error { close(entered); <-resume; return nil })
+	}()
+	<-entered
+	w.processAll(context.Background())
+	close(resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if w.startupBackfillPending[collectionKey{workspaceHash: "a", dirPath: dir}] {
+		t.Fatal("successful reset retained stale backfill state")
+	}
+}

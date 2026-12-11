@@ -3607,7 +3607,7 @@
     },
     "/api/v1/reset-workspace": {
       "post": {
-        "description": "Deletes all documents (and related code-summarization data) for a workspace without removing the workspace registration itself",
+        "description": "Deletes all documents, graph edges, flowcharts and code-summarization data for a workspace without removing the workspace registration itself",
         "requestBody": {
           "content": {
             "application/json": {

@@ -11,6 +11,9 @@ VALUES (
 ON CONFLICT (workspace_id, source_node_id, target_node_id, edge_type) DO UPDATE
     SET metadata = EXCLUDED.metadata, created_at = now();
 
+-- name: DeleteGraphEdgesByWorkspace :exec
+DELETE FROM graph_edges WHERE workspace_id = resolve_workspace_short_id(@workspace_hash::text);
+
 -- name: DeleteGraphEdgesByFile :exec
 DELETE FROM graph_edges ge
 USING graph_nodes sf

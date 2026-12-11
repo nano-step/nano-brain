@@ -2,6 +2,7 @@ package watcher
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -105,7 +106,7 @@ func TestExpressBackfillStateClearedOnLastCollectionUnwatchAndReset(t *testing.T
 	dir := t.TempDir()
 	other := t.TempDir()
 	newWatcher := func() *Watcher {
-		w := &Watcher{collections: map[collectionKey]watchedCollection{
+		w := &Watcher{dirty: map[collectionKey]bool{}, collections: map[collectionKey]watchedCollection{
 			{workspaceHash: "ws", dirPath: dir}:   {workspaceHash: "ws", dirPath: dir},
 			{workspaceHash: "ws", dirPath: other}: {workspaceHash: "ws", dirPath: other},
 		}}
@@ -130,8 +131,13 @@ func TestExpressBackfillStateClearedOnLastCollectionUnwatchAndReset(t *testing.T
 	}
 
 	w = newWatcher()
+	// A backfill runs under the workspace lease, so the gate exists by now.
+	_, release := w.leaseWorkspace(context.Background(), "ws")
+	release()
 	w.finishExpressBackfill("ws", w.expressBackfill["ws"], false)
-	w.ResetWorkspaceState(context.Background(), "ws")
+	if err := w.ResetWorkspace(context.Background(), "ws", func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
 	if _, kept := w.expressBackfill["ws"]; kept {
 		t.Error("a workspace reset must drop the backoff entry")
 	}
@@ -139,7 +145,7 @@ func TestExpressBackfillStateClearedOnLastCollectionUnwatchAndReset(t *testing.T
 
 func TestExpressBackfillStateLifecycleIsRaceFree(t *testing.T) {
 	dir := t.TempDir()
-	w := &Watcher{collections: map[collectionKey]watchedCollection{
+	w := &Watcher{dirty: map[collectionKey]bool{}, collections: map[collectionKey]watchedCollection{
 		{workspaceHash: "ws", dirPath: dir}: {workspaceHash: "ws", dirPath: dir},
 	}}
 	var wg sync.WaitGroup
@@ -153,7 +159,7 @@ func TestExpressBackfillStateLifecycleIsRaceFree(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			w.ResetWorkspaceState(context.Background(), "ws")
+			_ = w.ResetWorkspace(context.Background(), "ws", func(context.Context) error { return nil })
 		}()
 		go func() {
 			defer wg.Done()
@@ -163,55 +169,128 @@ func TestExpressBackfillStateLifecycleIsRaceFree(t *testing.T) {
 	wg.Wait()
 }
 
-func TestExpressBackfillResetKeepsGuardUntilRunningRunExits(t *testing.T) {
-	w := &Watcher{}
-	st, ok := w.beginExpressBackfill("ws")
-	if !ok {
-		t.Fatal("setup: begin failed")
-	}
-	cancelled := make(chan struct{})
-	w.attachExpressBackfillCancel(st, func() { close(cancelled) })
+func TestResetWorkspaceWaitsForLeaseAndCancelsOnlyThatWorkspace(t *testing.T) {
+	w := &Watcher{dirty: map[collectionKey]bool{}}
+	ctx, release := w.leaseWorkspace(context.Background(), "ws")
+	otherCtx, releaseOther := w.leaseWorkspace(context.Background(), "other")
+	defer releaseOther()
 
-	resetDone := make(chan struct{})
+	wiped := make(chan struct{})
+	resetDone := make(chan error, 1)
 	go func() {
-		w.ResetWorkspaceState(context.Background(), "ws")
-		close(resetDone)
+		resetDone <- w.ResetWorkspace(context.Background(), "ws", func(context.Context) error {
+			close(wiped)
+			return nil
+		})
 	}()
-	<-cancelled
-
-	if _, ok := w.beginExpressBackfill("ws"); ok {
-		t.Error("a reset deleted the in-flight guard: a second run could overlap the one still re-extracting")
-	}
+	<-ctx.Done()
 	select {
-	case <-resetDone:
-		t.Error("reset returned while the old run was still running")
+	case <-wiped:
+		t.Fatal("reset wiped the workspace while a writer still held its lease")
 	default:
 	}
 
-	w.finishExpressBackfill("ws", st, false)
-	<-resetDone
-	if _, kept := w.expressBackfill["ws"]; kept {
-		t.Error("reset must drop the entry once the old run has exited")
+	release()
+	if err := <-resetDone; err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := w.beginExpressBackfill("ws"); !ok {
-		t.Error("a new run must be able to start after the reset")
+	if otherCtx.Err() != nil {
+		t.Error("a reset cancelled another workspace's lease")
+	}
+	after, releaseAfter := w.leaseWorkspace(context.Background(), "ws")
+	defer releaseAfter()
+	if after.Err() != nil {
+		t.Error("a lease taken after the reset must not be cancelled")
 	}
 }
 
-func TestExpressBackfillResetDrainIsBounded(t *testing.T) {
-	old := expressDrainTimeout
-	expressDrainTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { expressDrainTimeout = old })
-
-	w := &Watcher{}
-	st, ok := w.beginExpressBackfill("ws")
-	if !ok {
-		t.Fatal("setup: begin failed")
+func TestResetWorkspaceOfUnknownWorkspaceKeepsNoGate(t *testing.T) {
+	w := &Watcher{dirty: map[collectionKey]bool{}}
+	called := false
+	if err := w.ResetWorkspace(context.Background(), "unknown", func(context.Context) error { called = true; return nil }); err != nil || !called {
+		t.Fatalf("wipe must run: called=%v err=%v", called, err)
 	}
-	w.attachExpressBackfillCancel(st, func() {})
+	if len(w.gates) != 0 {
+		t.Errorf("a reset of a workspace the watcher never leased kept %d gate(s)", len(w.gates))
+	}
+}
 
-	w.ResetWorkspaceState(context.Background(), "ws")
-	if w.expressBackfill["ws"] == nil || !w.expressBackfill["ws"].running {
-		t.Error("a run that did not exit keeps its in-flight marker after the bounded wait")
+func TestResetCancellationDoesNotWipeHeldLease(t *testing.T) {
+	w := &Watcher{dirty: map[collectionKey]bool{}}
+	lease, release := w.leaseWorkspace(context.Background(), "ws")
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	wiped := false
+	done := make(chan error, 1)
+	go func() { done <- w.ResetWorkspace(ctx, "ws", func(context.Context) error { wiped = true; return nil }) }()
+	<-lease.Done()
+	cancel()
+	if err := <-done; !errors.Is(err, ErrResetBusy) {
+		t.Fatalf("got %v", err)
+	}
+	if wiped {
+		t.Fatal("wipe ran while writer held the lease")
+	}
+}
+
+func TestResetWakesOnlyAfterGateOpens(t *testing.T) {
+	w := &Watcher{dirty: map[collectionKey]bool{}, hotRegisterCh: make(chan struct{}, 1)}
+	_, release := w.leaseWorkspace(context.Background(), "ws")
+	release()
+	called := false
+	beforeResetWake = func() {
+		called = true
+		_, done, ok := w.tryLeaseWorkspace(context.Background(), "ws")
+		if !ok {
+			t.Error("reset woke scans before opening its gate")
+			return
+		}
+		done()
+	}
+	t.Cleanup(func() { beforeResetWake = nil })
+	if err := w.ResetWorkspace(context.Background(), "ws", func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("missing reset wake")
+	}
+	select {
+	case <-w.hotRegisterCh:
+	default:
+		t.Fatal("missing wake notification")
+	}
+}
+
+func TestUnknownResetDoesNotHoldWatcherMutex(t *testing.T) {
+	w := &Watcher{dirty: map[collectionKey]bool{}}
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		done <- w.ResetWorkspace(context.Background(), "unknown", func(context.Context) error { close(entered); <-release; return nil })
+	}()
+	<-entered
+	registered := make(chan struct{})
+	go func() {
+		w.mu.Lock()
+		w.collections = map[collectionKey]watchedCollection{{workspaceHash: "other"}: {workspaceHash: "other"}}
+		w.mu.Unlock()
+		close(registered)
+	}()
+	<-registered
+	_, finish, ok := w.tryLeaseWorkspace(context.Background(), "other")
+	if !ok {
+		t.Fatal("other workspace blocked")
+	}
+	finish()
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResetWorkspaceWithoutWatcherJustWipes(t *testing.T) {
+	var w *Watcher
+	called := false
+	if err := w.ResetWorkspace(context.Background(), "ws", func(context.Context) error { called = true; return nil }); err != nil || !called {
+		t.Fatalf("nil watcher must run the wipe: called=%v err=%v", called, err)
 	}
 }
