@@ -4,6 +4,7 @@ package harvest
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,19 +60,74 @@ func TestClaudeSubagentAmbiguousParentDropsAndReconciles(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(f.leafDir, "parent", "subagents"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	f.write("parent/subagents/agent-unknown", segTurns("", "private", 4))
+	child := segTurns("", "private", 4)
+	for _, record := range child {
+		record["timestamp"] = "2026-01-01T12:00:00Z"
+	}
+	f.write("parent/subagents/agent-unknown", child)
 	if _, errors := f.harvest(); errors != 0 {
 		t.Fatalf("first harvest errors: %d", errors)
 	}
 	if f.doc("alpha", "parent/subagent/agent-unknown") == nil {
 		t.Fatal("unambiguous parent did not attribute child")
 	}
-	f.write("parent", segTurns(f.paths["alpha"], "parent-a", 4), segTurns(f.paths["beta"], "parent-b", 4))
+	partA, partB := segTurns(f.paths["alpha"], "parent-a", 4), segTurns(f.paths["beta"], "parent-b", 4)
+	for i, record := range partB {
+		record["timestamp"] = fmt.Sprintf("2026-01-01T11:00:%02dZ", i)
+	}
+	f.write("parent", partA, partB)
 	if _, errors := f.harvest(); errors != 0 {
 		t.Fatalf("second harvest errors: %d", errors)
 	}
 	f.assertNoDoc("alpha", "parent/subagent/agent-unknown")
 	f.assertNoDoc("beta", "parent/subagent/agent-unknown")
+}
+
+func TestClaudeSubagentMalformedParentDropsAndRetries(t *testing.T) {
+	f := newSegFixture(t)
+	f.write("parent", segTurns(f.paths["alpha"], "parent", 4))
+	parentPath := filepath.Join(f.leafDir, "parent.jsonl")
+	data, err := os.ReadFile(parentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitN(string(data), "\n", 2)
+	if err := os.WriteFile(parentPath, []byte(lines[0]+"\n{malformed\n"+lines[1]), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(f.leafDir, "parent", "subagents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.write("parent/subagents/agent-explicit", segTurns(f.paths["alpha"], "explicit", 4))
+	f.write("parent/subagents/agent-unknown", segTurns("", "unknown", 4))
+	f.write("parent/subagents/agent-mixed", segTurns(f.paths["alpha"], "allowed", 4), segTurns("", "secret", 4))
+	if _, errors := f.harvest(); errors != 0 {
+		t.Fatalf("harvest errors: %d", errors)
+	}
+	f.assertContent("alpha", "parent/subagent/agent-explicit", []string{"explicit-q0"}, nil)
+	f.assertNoDoc("alpha", "parent/subagent/agent-unknown")
+	f.assertContent("alpha", "parent/subagent/agent-mixed", []string{"allowed-q0"}, []string{"secret"})
+	var metadata map[string]any
+	if err := json.Unmarshal(f.doc("alpha", "parent/subagent/agent-mixed").Metadata.RawMessage, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	segmentation, ok := metadata["segmentation"].(map[string]any)
+	if !ok {
+		t.Fatal("missing segmentation provenance")
+	}
+	omitted, ok := segmentation["omitted"].(map[string]any)
+	if !ok || omitted["unattributed"].(float64) == 0 {
+		t.Fatal("missing unattributed drop count")
+	}
+	childPath := filepath.Join(f.leafDir, "parent", "subagents", "agent-unknown.jsonl")
+	stamp := claudeFileStamp(childPath) + "/" + claudeFileStamp(parentPath)
+	if _, ok := f.h.processed.unchanged(childPath, stamp); ok {
+		t.Fatal("uncertain parent was cached")
+	}
+	mixedPath := filepath.Join(f.leafDir, "parent", "subagents", "agent-mixed.jsonl")
+	if _, ok := f.h.processed.unchanged(mixedPath, claudeFileStamp(mixedPath)+"/"+claudeFileStamp(parentPath)); ok {
+		t.Fatal("mixed uncertain parent was cached")
+	}
 }
 
 func TestClaudeSubagentParentParseFailure(t *testing.T) {

@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 )
 
 const claudeSubagentScanLimit = 1000
@@ -43,7 +42,7 @@ func discoverClaudeSubagents(leaf, parent string) ([]string, bool, error) {
 	}
 	var paths []string
 	for _, e := range entries {
-		if e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".jsonl") {
+		if e.Type().IsRegular() && strings.HasPrefix(e.Name(), "agent-") && strings.HasSuffix(e.Name(), ".jsonl") {
 			paths = append(paths, filepath.Join(dir, e.Name()))
 		}
 	}
@@ -51,8 +50,7 @@ func discoverClaudeSubagents(leaf, parent string) ([]string, bool, error) {
 	return paths, truncated, nil
 }
 
-// inheritClaudeParentCwds gives each cwd-less child record only a parent cwd
-// that is provably associated with its time, or an unattributable sentinel.
+// inheritClaudeParentCwds inherits only an unambiguous single parent owner.
 func (h *ClaudeCodeHarvester) inheritClaudeParentCwds(child, parent []claudeCodeMessage) []claudeCodeMessage {
 	attr := h.attributor
 	if attr == nil {
@@ -65,35 +63,8 @@ func (h *ClaudeCodeHarvester) inheritClaudeParentCwds(child, parent []claudeCode
 			break
 		}
 	}
-	if first == "" && !h.failClosedWithoutCwd {
-		first = h.workspacePath
-	}
-	parentForSegments := append([]claudeCodeMessage(nil), parent...)
-	if first == "" {
-		first = "unattributed"
-	}
-	for i := range parentForSegments {
-		if parentForSegments[i].Cwd == "" {
-			parentForSegments[i].Cwd = first
-		} else {
-			first = parentForSegments[i].Cwd
-		}
-	}
-	var dropped []bool
-	if len(parentForSegments) > 0 {
-		dropped = boundaryDropped(parentForSegments, segmentClaudeTranscript(parentForSegments, attr))
-		first = parentForSegments[0].Cwd
-	}
 	current, unique, uniqueCwd := first, "", ""
-	type point struct {
-		at    time.Time
-		cwd   string
-		owner string
-	}
-	var points []point
-	validTimes := true
-	for index, m := range parent {
-		previous := current
+	for _, m := range parent {
 		if m.Cwd != "" {
 			current = m.Cwd
 		}
@@ -105,22 +76,6 @@ func (h *ClaudeCodeHarvester) inheritClaudeParentCwds(child, parent []claudeCode
 		} else if unique != owner {
 			unique = "?"
 		}
-		if m.Timestamp == "" {
-			if m.Cwd != "" && previous != "" && attr.ownerOf(previous) != owner {
-				validTimes = false
-			}
-			continue
-		}
-		t, err := time.Parse(time.RFC3339Nano, m.Timestamp)
-		if err != nil || (len(points) > 0 && (t.Before(points[len(points)-1].at) || (t.Equal(points[len(points)-1].at) && points[len(points)-1].owner != owner))) {
-			validTimes = false
-			continue
-		}
-		pointCwd := current
-		if dropped[index] || (len(points) > 0 && t.Equal(points[len(points)-1].at) && points[len(points)-1].cwd == "unattributed") {
-			pointCwd = "unattributed"
-		}
-		points = append(points, point{t, pointCwd, owner})
 	}
 	if len(parent) == 0 {
 		unique = "?"
@@ -132,13 +87,6 @@ func (h *ClaudeCodeHarvester) inheritClaudeParentCwds(child, parent []claudeCode
 		cwd := "unattributed"
 		if unique != "" && unique != "?" {
 			cwd = uniqueCwd
-		} else if validTimes {
-			if t, err := time.Parse(time.RFC3339Nano, child[i].Timestamp); err == nil {
-				j := sort.Search(len(points), func(j int) bool { return points[j].at.After(t) })
-				if j > 0 {
-					cwd = points[j-1].cwd
-				}
-			}
 		}
 		if cwd == "" {
 			cwd = "unattributed"

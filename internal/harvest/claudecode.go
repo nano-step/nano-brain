@@ -277,7 +277,7 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 			needsParent = needsParent || msg.Cwd == ""
 		}
 		if needsParent {
-			parent, err := parseJSONLFile(parentFile)
+			parent, err := parseClaudeParentStrict(parentFile)
 			if err != nil {
 				h.logger.Warn().Err(err).Str("file", parentFile).Msg("cannot attribute cwd-less subagent records from parent")
 				cacheable = false
@@ -983,11 +983,36 @@ func (m *claudeCodeMessage) extractText() string {
 // parseJSONLFile reads a Claude Code JSONL session file and returns the messages.
 // Invalid lines are skipped with no error (log + continue pattern).
 func parseJSONLFile(path string) ([]claudeCodeMessage, error) {
+	return parseClaudeJSONL(path, false)
+}
+
+func parseClaudeParentStrict(path string) ([]claudeCodeMessage, error) {
+	return parseClaudeJSONL(path, true)
+}
+
+func parseClaudeJSONL(path string, strict bool) ([]claudeCodeMessage, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	var parentInfo os.FileInfo
+	if strict {
+		info, err := f.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("stat parent JSONL: %w", err)
+		}
+		parentInfo = info
+		if info.Size() > 0 {
+			var last [1]byte
+			if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+				return nil, fmt.Errorf("read parent JSONL tail: %w", err)
+			}
+			if last[0] != '\n' {
+				return nil, fmt.Errorf("incomplete parent JSONL: missing final newline")
+			}
+		}
+	}
 
 	var msgs []claudeCodeMessage
 	scanner := bufio.NewScanner(f)
@@ -1002,9 +1027,15 @@ func parseJSONLFile(path string) ([]claudeCodeMessage, error) {
 		}
 		var msg claudeCodeMessage
 		if err := json.Unmarshal(line, &msg); err != nil {
+			if strict {
+				return nil, fmt.Errorf("invalid parent JSONL line %d: %w", lineNo, err)
+			}
 			continue // skip invalid lines
 		}
 		if msg.Type == "" {
+			if strict {
+				return nil, fmt.Errorf("invalid parent JSONL line %d: missing type", lineNo)
+			}
 			continue
 		}
 		msg.line = lineNo
@@ -1013,6 +1044,15 @@ func parseJSONLFile(path string) ([]claudeCodeMessage, error) {
 
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan JSONL: %w", err)
+	}
+	if strict {
+		info, err := f.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("restat parent JSONL: %w", err)
+		}
+		if info.Size() != parentInfo.Size() || !info.ModTime().Equal(parentInfo.ModTime()) {
+			return nil, fmt.Errorf("parent JSONL changed while parsing")
+		}
 	}
 
 	return msgs, nil

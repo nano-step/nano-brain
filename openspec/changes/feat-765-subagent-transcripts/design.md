@@ -1,12 +1,12 @@
 ## Discovery
 
-Inspect only `<leaf>/<parent>/subagents/*.jsonl` for parent transcript files present directly in the leaf. Do not recurse, follow directory symlinks, or inspect unrelated nested JSONL artifacts. Inspect at most 1,000 directory entries per parent and report truncation. Entries past the bound are not guaranteed to be harvested.
+Inspect only `<leaf>/<parent>/subagents/agent-*.jsonl` for parent transcript files present directly in the leaf. Do not recurse, follow directory symlinks, or inspect unrelated nested JSONL artifacts. Inspect at most 1,000 directory entries per parent and report truncation. Entries past the bound are not guaranteed to be harvested.
 
 ## Attribution
 
-Subagent records with a cwd use the existing deepest-root attribution. For a record without a cwd, use the parent's attribution at that record's timestamp when it can be established; if timing or ownership is ambiguous, drop it. Where all parent records attribute to the same registered owner, that owner is unambiguous even without timestamps. Apply the existing segmentation and K=2 boundary exclusion to the resulting ownership sequence.
+Subagent records with a cwd use the existing deepest-root attribution. A cwd-less record inherits only if the complete parsed parent has exactly one unambiguous registered owner across all its records. Otherwise it is unattributed and dropped; timestamps never establish ownership. Apply the existing segmentation and K=2 boundary exclusion to the resulting ownership sequence.
 
-Parent records in a boundary exclusion window cannot supply inherited ownership; equal timestamps inherit no owner if any parent record at that instant is excluded. Invalid or unordered timestamps prevent timeline attribution, but do not invalidate an otherwise unique parent owner. If the parent cannot be parsed, explicitly attributed child records remain eligible and cwd-less records are dropped; that failure is not cached.
+Parent attribution uses a strict parser: malformed records, incomplete trailing lines, unrecognized records without a type, and read errors fail closed and prevent caching, while explicitly attributed child records remain eligible. A live parent is single-owner only over its parsed prefix; its file stamp invalidates the child cache when it grows, so reconciliation removes or replaces an inherited child document if the parent becomes ambiguous. A completely cwd-less parent is treated as uncertain.
 
 ## Identity and provenance
 

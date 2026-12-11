@@ -61,7 +61,7 @@ func TestClaudeSubagentInheritedCwd(t *testing.T) {
 	}
 	child := []claudeCodeMessage{{Timestamp: "2026-01-01T10:00:30Z"}, {Timestamp: "2026-01-01T11:03:30Z"}, {}, {Cwd: b}, {Timestamp: "2026-01-01T10:03:30Z"}}
 	got := h.inheritClaudeParentCwds(child, parent)
-	for i, want := range []string{a, b, "unattributed", b, "unattributed"} {
+	for i, want := range []string{"unattributed", "unattributed", "unattributed", b, "unattributed"} {
 		if got[i].Cwd != want {
 			t.Errorf("record %d: got %q want %q", i, got[i].Cwd, want)
 		}
@@ -69,6 +69,10 @@ func TestClaudeSubagentInheritedCwd(t *testing.T) {
 	got = h.inheritClaudeParentCwds([]claudeCodeMessage{{}}, parent[:1])
 	if got[0].Cwd != a {
 		t.Fatalf("single owner: got %q", got[0].Cwd)
+	}
+	got = h.inheritClaudeParentCwds([]claudeCodeMessage{{}}, []claudeCodeMessage{{Type: "user"}})
+	if got[0].Cwd != "unattributed" {
+		t.Fatalf("cwd-less parent: got %q", got[0].Cwd)
 	}
 }
 
@@ -90,7 +94,7 @@ func TestClaudeSubagentParentTimestampEdgeCases(t *testing.T) {
 	}
 	child := []claudeCodeMessage{{Timestamp: "2026-01-01T10:02:00Z"}, {Timestamp: "2026-01-01T10:07:00Z"}}
 	got := h.inheritClaudeParentCwds(child, parent)
-	if got[0].Cwd != "unattributed" || got[1].Cwd != b {
+	if got[0].Cwd != "unattributed" || got[1].Cwd != "unattributed" {
 		t.Fatalf("shared boundary timestamp: %q, %q", got[0].Cwd, got[1].Cwd)
 	}
 	parent = parent[:2]
@@ -98,5 +102,34 @@ func TestClaudeSubagentParentTimestampEdgeCases(t *testing.T) {
 	got = h.inheritClaudeParentCwds([]claudeCodeMessage{{}}, parent)
 	if got[0].Cwd != a {
 		t.Fatalf("single owner with out-of-order timestamps: %q", got[0].Cwd)
+	}
+}
+
+func TestClaudeSubagentDiscoveryIgnoresOtherJSONL(t *testing.T) {
+	leaf := t.TempDir()
+	dir := filepath.Join(leaf, "parent", "subagents")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"agent-one.jsonl", "other.jsonl"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paths, _, err := discoverClaudeSubagents(leaf, "parent")
+	if err != nil || len(paths) != 1 || filepath.Base(paths[0]) != "agent-one.jsonl" {
+		t.Fatalf("paths=%v err=%v", paths, err)
+	}
+}
+
+func TestClaudeParentStrictParseRejectsIncompleteAndMalformed(t *testing.T) {
+	for _, body := range []string{`{"type":"user"}` + "\n{broken\n", `{"type":"user"}` + "\n{\"type\":", `{"type":"user"}`} {
+		path := filepath.Join(t.TempDir(), "parent.jsonl")
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseClaudeParentStrict(path); err == nil {
+			t.Fatalf("accepted incomplete or malformed JSONL %q", body)
+		}
 	}
 }
