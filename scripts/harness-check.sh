@@ -489,6 +489,12 @@ phase_in_progress() {
     fi
 }
 
+# Print the first "Change-Type: <type>" line on stdin, lowercased (3.12),
+# for the PR body. Commits use real git trailers instead (newest first).
+harness_declared_ct() {
+    grep -iE '^[[:space:]]*Change-Type:[[:space:]]*[a-z-]+' | head -1 | sed -E 's/^[^:]*:[[:space:]]*//; s/[^a-zA-Z-].*$//' | tr 'A-Z' 'a-z'
+}
+
 phase_pre_merge() {
     [[ "$JSON_OUTPUT" != true ]] && echo "─ PRE-MERGE checks"
     run_phase_hook_before "pre-merge" || return 0
@@ -796,6 +802,7 @@ phase_pre_merge() {
     # 3.12 smoke:e2e evidence for user-feature/bug-fix changes (R19, R20).
     # Only evidence files this branch adds or modifies count: scanning every
     # docs/evidence/smoke-e2e-* made old, unrelated files fail new PRs.
+    # Contents are read from HEAD, so uncommitted edits cannot change the verdict.
     if [[ "$change_type" == "docs" || "$change_type" == "test-only" ]]; then
         add_check "SKIP" "3.12 ${change_type} change — no runtime surface, smoke:e2e not required (R92)"
     elif [[ -z "$cc_base" ]]; then
@@ -803,12 +810,42 @@ phase_pre_merge() {
     else
         smoke_files=$(git -c core.quotePath=false diff --name-only --diff-filter=AMR "$cc_base"...HEAD -- docs/evidence 2>/dev/null \
             | grep -E '(^|/)smoke-e2e-[^/]*$' || true)
-        if [[ -z "$smoke_files" ]]; then
-            add_check "FAIL" "3.12 Branch adds or modifies no docs/evidence/**/smoke-e2e-* file (R19: required for user-feature/bug-fix)" "R19"
+        # Runtime surface = non-test Go source or the shipped npm entry points
+        # changed. Infrastructure, dependency-bump and config-only branches
+        # stay exempt (HARNESS.md).
+        runtime_go=$(printf '%s\n' "$ct_files" | grep -E '\.go$|^npm/.*\.js$' | grep -vE '_test\.go$|\.test\.js$|(^|/)testdata/' || true)
+        # Declared change type (HARNESS.md § Change Types): a "Change-Type:
+        # <type>" commit trailer or PR body line, else the change-type:<type>
+        # label on the PR, else on the issue named by a numeric branch slug.
+        # Offline or no gh: undeclared, which keeps the strict path-based rule.
+        declared_ct=$(git log "$cc_base"..HEAD --format='%(trailers:key=Change-Type,valueonly)' 2>/dev/null \
+            | sed -E 's/[^a-zA-Z-].*$//' | tr 'A-Z' 'a-z' | grep -v '^$' | head -1 || true)
+        if [[ -z "$declared_ct" ]] && cmd_exists gh; then
+            declared_ct=$(gh pr view --json body --jq '.body' 2>/dev/null | harness_declared_ct || true)
+        fi
+        if [[ -z "$declared_ct" ]] && cmd_exists gh; then
+            declared_ct=$(gh pr view --json labels --jq '.labels[].name' 2>/dev/null | sed -n 's/^change-type://p' | head -1 || true)
+        fi
+        if [[ -z "$declared_ct" ]] && cmd_exists gh && [[ "$branch_slug" =~ ^[0-9]+$ ]]; then
+            declared_ct=$(gh issue view "$branch_slug" --json labels --jq '.labels[].name' 2>/dev/null | sed -n 's/^change-type://p' | head -1 || true)
+        fi
+        case "$declared_ct" in
+            user-feature|bug-fix|index-schema|search-quality|refactor|infrastructure|dependency-bump|docs) ;;
+            *) declared_ct="" ;;
+        esac
+        declare_hint="declare it with a 'Change-Type: <type>' commit trailer or the change-type:<type> label"
+        if [[ "$declared_ct" =~ ^(refactor|infrastructure|dependency-bump|docs)$ ]]; then
+            add_check "SKIP" "3.12 Declared change-type $declared_ct — smoke:e2e not required (HARNESS.md § Change Types)"
+        elif [[ -z "$smoke_files" && -n "$declared_ct" ]]; then
+            add_check "FAIL" "3.12 Declared change-type $declared_ct requires a docs/evidence/**/smoke-e2e-* file this branch adds or modifies (R19)" "R19"
+        elif [[ -z "$smoke_files" && -z "$runtime_go" ]]; then
+            add_check "SKIP" "3.12 No runtime source (Go, npm/*.js) changed — smoke:e2e not required"
+        elif [[ -z "$smoke_files" ]]; then
+            add_check "FAIL" "3.12 Runtime source changed, change type undeclared, and the branch adds or modifies no docs/evidence/**/smoke-e2e-* file (R19). For refactor, infrastructure or dependency-bump, $declare_hint" "R19"
         else
             smoke_bad=""
             while IFS= read -r smoke_file; do
-                grep -qE '^(curl|HTTP/[12])' "$smoke_file" 2>/dev/null || smoke_bad="$smoke_bad $smoke_file"
+                git grep -qE '^(curl|HTTP/[12])' HEAD -- ":(literal)$smoke_file" 2>/dev/null || smoke_bad="$smoke_bad $smoke_file"
             done <<< "$smoke_files"
             if [[ -z "$smoke_bad" ]]; then
                 add_check "PASS" "3.12 smoke:e2e evidence with curl/HTTP found (R19, R20)"
