@@ -295,6 +295,12 @@ type claudeProvenance struct {
 	Omitted         claudeOmitted             `json:"omitted"`
 }
 
+// claudeWholeSignature marks a plan that keeps the transcript whole. Such a
+// document stays presence-based, as it always was: the first stored copy wins
+// (two profiles can hold different copies of one session id), so its content is
+// deliberately not part of the signature.
+const claudeWholeSignature = "whole"
+
 // claudeOwnerPlan is what one workspace gets from one transcript. provenance
 // is nil when the transcript was kept whole.
 type claudeOwnerPlan struct {
@@ -367,6 +373,7 @@ func planClaudeOwners(sessionID string, msgs []claudeCodeMessage, attr *cwdAttri
 		if len(plan.provenance.Segments) == 1 && plan.provenance.Segments[0].BoundaryDropped == 0 &&
 			plan.provenance.Omitted == (claudeOmitted{}) {
 			plan.provenance = nil
+			plan.signature = claudeWholeSignature
 		} else if !hasConversational(plan.msgs) {
 			continue
 		}

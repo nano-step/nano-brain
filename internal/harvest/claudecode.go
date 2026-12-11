@@ -374,15 +374,15 @@ func (h *ClaudeCodeHarvester) sessionDocs(ctx context.Context, sourcePath string
 
 // upToDate reports whether a stored document already reflects the plan. A
 // document without a signature predates segmentation and was stored whole, so
-// it stands for a plan that is still whole.
+// it stands for a plan that is still whole, and only for that.
 func (d *claudeSessionDoc) upToDate(plan claudeOwnerPlan) bool {
-	switch {
-	case plan.signature == "", d.signature == plan.signature:
+	switch plan.signature {
+	case "":
 		return true
-	case d.signature == "":
-		return plan.provenance == nil
+	case claudeWholeSignature:
+		return d.signature == "" || d.signature == claudeWholeSignature
 	}
-	return false
+	return d.signature == plan.signature
 }
 
 // rawBatch is the open transaction of a reconciliation that writes raw
