@@ -57,23 +57,45 @@ func (p *Persister) SetLinkExtractor(resolver *links.Resolver, extractor *links.
 	p.linkExtractor = extractor
 }
 
-// Save upserts summaryMarkdown into the document store.
-// It is idempotent: if the content hash matches the stored hash, it skips all work.
+// Save upserts summaryMarkdown into the document store in a transaction of its
+// own. It is idempotent: if the content hash matches the stored hash, it skips
+// all work.
 //
 // Returns ErrWorkspaceNotRegistered if meta.WorkspaceHash is not in the workspaces
 // table (defense-in-depth — issue #238).
 func (p *Persister) Save(ctx context.Context, summaryMarkdown string, meta SessionMetadata) error {
-	q := sqlc.New(p.db)
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("persist: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	afterCommit, err := p.SaveInTx(ctx, tx, summaryMarkdown, meta)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("persist: commit tx: %w", err)
+	}
+	afterCommit()
+	return nil
+}
 
-	if _, err := q.GetWorkspaceByHash(ctx, meta.WorkspaceHash); err != nil {
+// SaveInTx writes the summary inside tx, which the caller commits or rolls
+// back. It returns the side effects that must only run after a successful
+// commit: the disk export, link extraction and chunk enqueueing.
+func (p *Persister) SaveInTx(ctx context.Context, tx *sql.Tx, summaryMarkdown string, meta SessionMetadata) (func(), error) {
+	tq := sqlc.New(tx)
+	noop := func() {}
+
+	if _, err := tq.GetWorkspaceByHash(ctx, meta.WorkspaceHash); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			p.logger.Warn().
 				Str("workspace_hash", meta.WorkspaceHash).
 				Str("session_id", meta.SessionID).
 				Msg("persist: refusing to save summary for unregistered workspace")
-			return fmt.Errorf("%w: %s", ErrWorkspaceNotRegistered, meta.WorkspaceHash)
+			return noop, fmt.Errorf("%w: %s", ErrWorkspaceNotRegistered, meta.WorkspaceHash)
 		}
-		return fmt.Errorf("persist: workspace lookup failed: %w", err)
+		return noop, fmt.Errorf("persist: workspace lookup failed: %w", err)
 	}
 
 	sum := sha256.Sum256([]byte(summaryMarkdown))
@@ -81,7 +103,7 @@ func (p *Persister) Save(ctx context.Context, summaryMarkdown string, meta Sessi
 
 	sourcePath := buildSourcePath(meta)
 
-	existing, lookupErr := q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
+	existing, lookupErr := tq.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
 		SourcePath:    sourcePath,
 		WorkspaceHash: meta.WorkspaceHash,
 	})
@@ -90,10 +112,11 @@ func (p *Persister) Save(ctx context.Context, summaryMarkdown string, meta Sessi
 		// Still ensure the summary exists on disk: an unchanged summary that was
 		// persisted before write_to_disk was enabled has no file yet. Idempotent
 		// (persistToDisk skips when the file already matches).
-		if p.writeToDisk && p.outputDir != "" {
-			p.persistToDisk(ctx, summaryMarkdown, meta, existing.ID, q)
-		}
-		return nil
+		return func() {
+			if p.writeToDisk && p.outputDir != "" {
+				p.persistToDisk(ctx, summaryMarkdown, meta, existing.ID, sqlc.New(p.db))
+			}
+		}, nil
 	}
 
 	title := "Summary: " + meta.Title
@@ -109,16 +132,9 @@ func (p *Persister) Save(ctx context.Context, summaryMarkdown string, meta Sessi
 
 	chunks := chunk.Split(summaryMarkdown, chunk.DefaultConfig())
 
-	tx, err := p.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("persist: begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	baseTags := []string{"summary", string(meta.Source)}
 	docTags := append(baseTags, meta.Tags...)
 
-	tq := sqlc.New(tx)
 	docRow, err := tq.UpsertDocumentBySourcePath(ctx, sqlc.UpsertDocumentBySourcePathParams{
 		WorkspaceHash: meta.WorkspaceHash,
 		ContentHash:   contentHash,
@@ -130,7 +146,7 @@ func (p *Persister) Save(ctx context.Context, summaryMarkdown string, meta Sessi
 		Metadata:      pqtype.NullRawMessage{RawMessage: metaJSON, Valid: true},
 	})
 	if err != nil {
-		return fmt.Errorf("persist: upsert document: %w", err)
+		return noop, fmt.Errorf("persist: upsert document: %w", err)
 	}
 
 	// The upsert keeps the document id when the summary is replaced in place, so
@@ -139,7 +155,7 @@ func (p *Persister) Save(ctx context.Context, summaryMarkdown string, meta Sessi
 		DocumentID:    docRow.ID,
 		WorkspaceHash: meta.WorkspaceHash,
 	}); err != nil {
-		return fmt.Errorf("persist: delete old chunks: %w", err)
+		return noop, fmt.Errorf("persist: delete old chunks: %w", err)
 	}
 
 	var chunkIDs []uuid.UUID
@@ -158,46 +174,41 @@ func (p *Persister) Save(ctx context.Context, summaryMarkdown string, meta Sessi
 			EmbeddingStrategy: "raw_code",
 		})
 		if err != nil {
-			p.logger.Warn().Err(err).Int("chunk", i).Msg("persist: chunk upsert failed")
-			continue
+			return noop, fmt.Errorf("persist: chunk upsert %d: %w", i, err)
 		}
 		chunkIDs = append(chunkIDs, chunkID)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("persist: commit tx: %w", err)
-	}
-
-	if p.writeToDisk && p.outputDir != "" {
-		p.persistToDisk(ctx, summaryMarkdown, meta, docRow.ID, q)
-	}
-
-	if p.linkResolver != nil && p.linkExtractor != nil {
-		p.linkResolver.FlushWorkspace(meta.WorkspaceHash)
-		if err := p.linkExtractor.Extract(ctx, links.Document{
-			ID:         docRow.ID,
-			Workspace:  meta.WorkspaceHash,
-			SourcePath: sourcePath,
-			Title:      title,
-			Content:    summaryMarkdown,
-			Collection: "sessions",
-		}); err != nil {
-			p.logger.Warn().Err(err).Msg("link extractor failed; summary persisted")
+	return func() {
+		if p.writeToDisk && p.outputDir != "" {
+			p.persistToDisk(ctx, summaryMarkdown, meta, docRow.ID, sqlc.New(p.db))
 		}
-	}
 
-	if p.enqueuer != nil {
-		for _, id := range chunkIDs {
-			p.enqueuer.Enqueue(id)
+		if p.linkResolver != nil && p.linkExtractor != nil {
+			p.linkResolver.FlushWorkspace(meta.WorkspaceHash)
+			if err := p.linkExtractor.Extract(ctx, links.Document{
+				ID:         docRow.ID,
+				Workspace:  meta.WorkspaceHash,
+				SourcePath: sourcePath,
+				Title:      title,
+				Content:    summaryMarkdown,
+				Collection: "sessions",
+			}); err != nil {
+				p.logger.Warn().Err(err).Msg("link extractor failed; summary persisted")
+			}
 		}
-	}
 
-	p.logger.Info().
-		Str("source_path", sourcePath).
-		Int("chunks", len(chunkIDs)).
-		Msg("summary persisted")
+		if p.enqueuer != nil {
+			for _, id := range chunkIDs {
+				p.enqueuer.Enqueue(id)
+			}
+		}
 
-	return nil
+		p.logger.Info().
+			Str("source_path", sourcePath).
+			Int("chunks", len(chunkIDs)).
+			Msg("summary persisted")
+	}, nil
 }
 
 // persistToDisk writes the summary markdown to a file under outputDir. Errors

@@ -190,7 +190,10 @@ func TestCwdAttributorNFCAndNFDDirectoriesAreDistinct(t *testing.T) {
 	if got := attr.ownerOf(filepath.Join(nfd, "pkg")); got != "" {
 		t.Fatalf("missing NFD cwd attributed to NFC workspace: owner = %q, want none", got)
 	}
+	// The attributor caches answers by cwd, so the existing-directory direction
+	// needs a fresh one built after the directory exists.
 	mkdirs(t, filepath.Join(nfd, "pkg"))
+	attr = newCwdAttributor([]claudeWorkspaceRef{{hash: "W", path: nfc}})
 	if got := attr.ownerOf(filepath.Join(nfd, "pkg")); got != "" {
 		t.Fatalf("existing, distinct NFD directory attributed to NFC workspace: owner = %q, want none", got)
 	}

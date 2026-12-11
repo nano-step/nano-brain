@@ -239,43 +239,41 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 		return harvestTally{}, err
 	}
 
-	// Reconcile in two steps. Step one writes every owner's share in place (the
-	// upsert keeps the document id, and each write is its own transaction, so a
-	// failed write leaves that owner's previous document untouched). Step two
-	// runs only when every write succeeded: it deletes the documents of owners
-	// that no longer own any record and queues the disk exports of every
-	// replaced or deleted summary for removal, in one transaction.
-	var tally harvestTally
-	var firstErr error
+	// Reconcile in two phases. Preparing runs every LLM call and decides, per
+	// owner, what to write, without touching the store. Committing then runs every
+	// database change of the reconciliation in ONE transaction: the owners'
+	// documents and chunks (replaced in place, the upsert keeps the document id),
+	// the queued export removals, and the deletion of owners that no longer own
+	// any record. A failure anywhere rolls all of it back, so the previous state
+	// is exactly as it was and the next cycle retries. Disk side effects run only
+	// after the commit.
+	writes := make([]ownerWrite, 0, len(plans))
 	planned := make(map[string]bool, len(plans))
-	// Without a summarizer every write is a raw write, so the whole
-	// reconciliation is one transaction and a failure leaves the previous state
-	// exactly as it was. With a summarizer each summary is persisted by its own
-	// transaction (after the LLM call), so only the ordering holds: nothing is
-	// retired unless every write succeeded.
-	var batch *rawBatch
-	if h.summarizer == nil {
-		tx, err := h.db.BeginTx(ctx, nil)
-		if err != nil {
-			return harvestTally{}, fmt.Errorf("begin reconcile tx: %w", err)
-		}
-		defer func() { _ = tx.Rollback() }()
-		batch = &rawBatch{tx: tx}
-	}
 	for _, plan := range plans {
 		planned[plan.workspace] = true
-		doc := existing[plan.workspace]
-		res, err := h.harvestOwnerPlan(ctx, sessionID, sourcePath, plan, doc, enqueuer, batch)
+		w, err := h.prepareOwnerPlan(ctx, sessionID, sourcePath, plan, existing[plan.workspace])
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			if batch != nil {
-				break
-			}
-			continue
+			return harvestTally{}, err
 		}
-		switch res {
+		writes = append(writes, w)
+	}
+	var obsolete []*claudeSessionDoc
+	// A workspace that holds a segmented document of this transcript but no
+	// longer owns any record of it (a nested workspace registered since, or a
+	// later boundary swallowed its share) must not keep that document.
+	for workspace, doc := range existing {
+		if !planned[workspace] && doc.signature != "" && h.workspacePath != "" {
+			doc.workspace = workspace
+			obsolete = append(obsolete, doc)
+		}
+	}
+	if err := h.commitReconciliation(ctx, sessionID, writes, obsolete, enqueuer); err != nil {
+		return harvestTally{}, err
+	}
+
+	var tally harvestTally
+	for _, w := range writes {
+		switch w.res {
 		case harvestSummary:
 			tally.summary++
 		case harvestFallback:
@@ -284,41 +282,89 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 			tally.skipped++
 		}
 	}
-	if firstErr == nil {
-		var obsolete []*claudeSessionDoc
-		// A workspace that holds a segmented document of this transcript but no
-		// longer owns any record of it (a nested workspace registered since, or a
-		// later boundary swallowed its share) must not keep that document.
-		for workspace, doc := range existing {
-			if !planned[workspace] && doc.signature != "" && h.workspacePath != "" {
-				doc.workspace = workspace
-				obsolete = append(obsolete, doc)
-			}
-		}
-		firstErr = h.retireSessionDocs(ctx, sessionID, obsolete, batch)
-	}
-	if firstErr == nil && batch != nil {
-		if err := batch.tx.Commit(); err != nil {
-			firstErr = fmt.Errorf("commit reconcile tx: %w", err)
-		} else {
-			h.enqueueChunks(sessionID, batch.chunkIDs, enqueuer)
-			h.drainExportRemovals(ctx)
-		}
-	}
-	if batch != nil && firstErr != nil {
-		tally = harvestTally{}
-	}
 	if len(plans) == 0 {
 		tally.skipped++
 	}
-	if firstErr == nil {
-		owners := make([]string, 0, len(plans))
-		for _, plan := range plans {
-			owners = append(owners, plan.workspace)
-		}
-		h.processed.record(sessionFile, stamp, owners)
+	owners := make([]string, 0, len(plans))
+	for _, plan := range plans {
+		owners = append(owners, plan.workspace)
 	}
-	return tally, firstErr
+	h.processed.record(sessionFile, stamp, owners)
+	return tally, nil
+}
+
+// ownerWrite is one owner's prepared share of a reconciliation. apply is nil
+// when there is nothing to write (the stored document is current, or a
+// summarizer without a prepare step already persisted it).
+type ownerWrite struct {
+	res   harvestResult
+	doc   *claudeSessionDoc
+	apply func(ctx context.Context, tx *sql.Tx) (after func(), chunkIDs []uuid.UUID, err error)
+}
+
+// summaryPreparer is the optional summarizer capability the atomic
+// reconciliation needs: produce the summary first, store it inside the
+// caller's transaction later. The production HarvestSummarizer has it.
+type summaryPreparer interface {
+	PrepareSummary(ctx context.Context, content string, meta SummaryMeta) (string, error)
+	PersistPreparedInTx(ctx context.Context, tx *sql.Tx, summary string, meta SummaryMeta) (func(), error)
+}
+
+// commitReconciliation runs the database part of a reconciliation in one
+// transaction and the disk side effects after it.
+func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionID string, writes []ownerWrite, obsolete []*claudeSessionDoc, enqueuer ChunkEnqueuer) error {
+	pending := false
+	for _, w := range writes {
+		pending = pending || w.apply != nil
+	}
+	if !pending && len(obsolete) == 0 {
+		return nil
+	}
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin reconcile tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var afters []func()
+	var chunkIDs []uuid.UUID
+	for _, w := range writes {
+		if w.apply == nil {
+			continue
+		}
+		// A document about to be replaced leaves its export behind: queue it.
+		if w.doc != nil {
+			if err := h.queueExportRemoval(ctx, tx, sessionID, w.doc); err != nil {
+				return err
+			}
+		}
+		after, ids, err := w.apply(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if after != nil {
+			afters = append(afters, after)
+		}
+		chunkIDs = append(chunkIDs, ids...)
+	}
+	for _, doc := range obsolete {
+		if err := h.queueExportRemoval(ctx, tx, sessionID, doc); err != nil {
+			return err
+		}
+		if _, err := sqlc.New(tx).DeleteDocumentByIDAndWorkspace(ctx, sqlc.DeleteDocumentByIDAndWorkspaceParams{ID: doc.id, WorkspaceHash: doc.workspace}); err != nil {
+			return fmt.Errorf("remove obsolete session document: %w", err)
+		}
+		h.logger.Info().Str("session", sessionID).Str("workspace", doc.workspace).Msg("removed session document that no longer owns any record")
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit reconcile tx: %w", err)
+	}
+	for _, after := range afters {
+		after()
+	}
+	h.enqueueChunks(sessionID, chunkIDs, enqueuer)
+	h.drainExportRemovals(ctx)
+	return nil
 }
 
 // claudeSessionDoc is a stored document of one transcript in one workspace.
@@ -377,65 +423,21 @@ func (d *claudeSessionDoc) upToDate(plan claudeOwnerPlan) bool {
 	return d.signature == plan.signature
 }
 
-// rawBatch is the open transaction of a reconciliation that writes raw
-// documents only, plus the chunks it created (enqueued after the commit).
-type rawBatch struct {
-	tx       *sql.Tx
-	chunkIDs []uuid.UUID
+type execer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
 // queueExportRemoval records the disk export of a stored document that is
 // about to be replaced or deleted, whatever kind of document it is: the export
 // backfill covers raw documents as well as summaries. The entry is keyed by the
 // stored content, so an edited export is never removed.
-func (h *ClaudeCodeHarvester) queueExportRemoval(ctx context.Context, exec interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}, sessionID string, doc *claudeSessionDoc) error {
+func (h *ClaudeCodeHarvester) queueExportRemoval(ctx context.Context, exec execer, sessionID string, doc *claudeSessionDoc) error {
 	sum := sha256.Sum256([]byte(doc.content))
 	if _, err := exec.ExecContext(ctx, `INSERT INTO pending_export_removals (workspace_hash, workspace_name, source, title, content_sha256)
 		SELECT $1, COALESCE((SELECT name FROM workspaces WHERE hash = $1), ''), 'claude', $2, $3
 		ON CONFLICT DO NOTHING`, doc.workspace, "Claude Code Session "+sessionID, hex.EncodeToString(sum[:])); err != nil {
 		return fmt.Errorf("queue export removal: %w", err)
 	}
-	return nil
-}
-
-// retireSessionDocs deletes the obsolete documents (chunks cascade) and queues
-// their disk exports for removal. With a
-// batch it runs inside the batch's transaction; otherwise it opens its own and
-// then tries the removals once. A removal that cannot be done now stays queued
-// and is retried on later cycles.
-func (h *ClaudeCodeHarvester) retireSessionDocs(ctx context.Context, sessionID string, obsolete []*claudeSessionDoc, batch *rawBatch) error {
-	if len(obsolete) == 0 {
-		return nil
-	}
-	var tx *sql.Tx
-	if batch != nil {
-		tx = batch.tx
-	} else {
-		var err error
-		if tx, err = h.db.BeginTx(ctx, nil); err != nil {
-			return fmt.Errorf("begin retire tx: %w", err)
-		}
-		defer func() { _ = tx.Rollback() }()
-	}
-	tq := sqlc.New(tx)
-	for _, doc := range obsolete {
-		if err := h.queueExportRemoval(ctx, tx, sessionID, doc); err != nil {
-			return err
-		}
-		if _, err := tq.DeleteDocumentByIDAndWorkspace(ctx, sqlc.DeleteDocumentByIDAndWorkspaceParams{ID: doc.id, WorkspaceHash: doc.workspace}); err != nil {
-			return fmt.Errorf("remove obsolete session document: %w", err)
-		}
-		h.logger.Info().Str("session", sessionID).Str("workspace", doc.workspace).Msg("removed session document that no longer owns any record")
-	}
-	if batch != nil {
-		return nil
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit retire tx: %w", err)
-	}
-	h.drainExportRemovals(ctx)
 	return nil
 }
 
@@ -560,30 +562,18 @@ func (h *ClaudeCodeHarvester) sessionAlreadyHarvested(ctx context.Context, works
 	return true, nil
 }
 
-// harvestOwnerPlan persists one owner's share of a transcript.
-func (h *ClaudeCodeHarvester) harvestOwnerPlan(ctx context.Context, sessionID, sourcePath string, plan claudeOwnerPlan, doc *claudeSessionDoc, enqueuer ChunkEnqueuer, batch *rawBatch) (harvestResult, error) {
+// prepareOwnerPlan decides what one owner's share of a transcript needs and
+// runs the LLM call when there is one, without writing to the store. The
+// returned write is applied by commitReconciliation inside its transaction.
+func (h *ClaudeCodeHarvester) prepareOwnerPlan(ctx context.Context, sessionID, sourcePath string, plan claudeOwnerPlan, doc *claudeSessionDoc) (ownerWrite, error) {
 	if doc != nil && doc.upToDate(plan) {
 		if skip, err := h.sessionAlreadyHarvested(ctx, plan.workspace, sessionID, sourcePath); err != nil || skip {
-			return harvestSkipped, err
+			return ownerWrite{res: harvestSkipped}, err
 		}
 	}
 	// A stale document (ownership of this transcript's records changed since it
 	// was written: a later boundary, a returning owner, a newly registered
-	// nested workspace, a rewritten transcript) is replaced in place below. Its
-	// export is queued for removal first, in the reconciliation's transaction
-	// when there is one, so a replacement that commits on its own (a summary)
-	// can never strand the old export if the run is interrupted afterwards.
-	if doc != nil {
-		var exec interface {
-			ExecContext(context.Context, string, ...any) (sql.Result, error)
-		} = h.db
-		if batch != nil {
-			exec = batch.tx
-		}
-		if err := h.queueExportRemoval(ctx, exec, sessionID, doc); err != nil {
-			return harvestSkipped, err
-		}
-	}
+	// nested workspace, a rewritten transcript) is replaced in place.
 	msgs := plan.msgs
 	md := renderClaudeCodeMarkdown(sessionID, msgs)
 
@@ -627,30 +617,52 @@ func (h *ClaudeCodeHarvester) harvestOwnerPlan(ctx context.Context, sessionID, s
 			Msg("persisting segmented transcript")
 	}
 
-	if h.summarizer != nil {
-		smeta := sanitizeSummaryMeta(SummaryMeta{
-			Source:        "claude",
-			SessionID:     sessionID,
-			Title:         title,
-			CreatedAt:     createdAt,
-			Branch:        branch,
-			Tags:          ticketTags,
-			WorkspaceHash: plan.workspace,
-		})
-		if sumErr := h.summarizer.SummarizeAndPersist(ctx, md, smeta); sumErr != nil {
-			h.logger.Warn().Err(sumErr).Str("session", sessionID).Msg("summarization failed, falling back to raw")
-			if fbErr := h.persistRaw(ctx, batch, plan, sessionID, md, contentHash, title, sourcePath, ticketTags, enqueuer); fbErr != nil {
-				return harvestSkipped, fmt.Errorf("raw fallback failed: %w", fbErr)
+	rawWrite := func(res harvestResult) ownerWrite {
+		return ownerWrite{res: res, doc: doc, apply: func(ctx context.Context, tx *sql.Tx) (func(), []uuid.UUID, error) {
+			ids, err := h.writeRawFallbackTx(ctx, tx, plan, sessionID, md, contentHash, title, sourcePath, ticketTags)
+			if err != nil {
+				return nil, nil, fmt.Errorf("raw fallback failed: %w", err)
 			}
-			return harvestFallback, nil
-		}
-		return harvestSummary, nil
+			return nil, ids, nil
+		}}
 	}
 
-	if fbErr := h.persistRaw(ctx, batch, plan, sessionID, md, contentHash, title, sourcePath, ticketTags, enqueuer); fbErr != nil {
-		return harvestSkipped, fmt.Errorf("raw fallback failed: %w", fbErr)
+	if h.summarizer == nil {
+		return rawWrite(harvestFallback), nil
 	}
-	return harvestFallback, nil
+	smeta := sanitizeSummaryMeta(SummaryMeta{
+		Source:        "claude",
+		SessionID:     sessionID,
+		Title:         title,
+		CreatedAt:     createdAt,
+		Branch:        branch,
+		Tags:          ticketTags,
+		WorkspaceHash: plan.workspace,
+	})
+	if p, ok := h.summarizer.(summaryPreparer); ok {
+		summary, err := p.PrepareSummary(ctx, md, smeta)
+		if err != nil {
+			h.logger.Warn().Err(err).Str("session", sessionID).Msg("summarization failed, falling back to raw")
+			return rawWrite(harvestFallback), nil
+		}
+		return ownerWrite{res: harvestSummary, doc: doc, apply: func(ctx context.Context, tx *sql.Tx) (func(), []uuid.UUID, error) {
+			after, err := p.PersistPreparedInTx(ctx, tx, summary, smeta)
+			return after, nil, err
+		}}, nil
+	}
+
+	// A summarizer without a prepare step persists on its own transaction, so
+	// the old export is queued first (it cannot join the reconciliation).
+	if doc != nil {
+		if err := h.queueExportRemoval(ctx, h.db, sessionID, doc); err != nil {
+			return ownerWrite{res: harvestSkipped}, err
+		}
+	}
+	if sumErr := h.summarizer.SummarizeAndPersist(ctx, md, smeta); sumErr != nil {
+		h.logger.Warn().Err(sumErr).Str("session", sessionID).Msg("summarization failed, falling back to raw")
+		return rawWrite(harvestFallback), nil
+	}
+	return ownerWrite{res: harvestSummary}, nil
 }
 
 // sameFilesystemPath reports whether two absolute paths are one directory.
@@ -696,27 +708,6 @@ func canonicalFilesystemPath(p string) string {
 	// Canonically equivalent Unicode spellings of the same path then compare
 	// equal as keys; identity questions go through sameFilesystemPath.
 	return norm.NFC.String(resolveFilesystemPath(p))
-}
-
-// persistRaw writes one owner's raw document inside the reconciliation's
-// transaction when there is one, otherwise in a transaction of its own.
-func (h *ClaudeCodeHarvester) persistRaw(
-	ctx context.Context,
-	batch *rawBatch,
-	plan claudeOwnerPlan,
-	sessionID, md, contentHash, title, sourcePath string,
-	ticketTags []string,
-	enqueuer ChunkEnqueuer,
-) error {
-	if batch == nil {
-		return h.writeRawFallback(ctx, plan, sessionID, md, contentHash, title, sourcePath, ticketTags, enqueuer)
-	}
-	ids, err := h.writeRawFallbackTx(ctx, batch.tx, plan, sessionID, md, contentHash, title, sourcePath, ticketTags)
-	if err != nil {
-		return err
-	}
-	batch.chunkIDs = append(batch.chunkIDs, ids...)
-	return nil
 }
 
 func (h *ClaudeCodeHarvester) writeRawFallback(
