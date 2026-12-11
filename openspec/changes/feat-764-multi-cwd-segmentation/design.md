@@ -34,6 +34,10 @@ When a transcript is not stored whole, the raw document metadata gets `segmentat
 ### 8. Re-parse avoidance
 The old early skip (a document already exists) is only valid with one owner. Path-bound harvesters now remember transcripts they fully processed, keyed by path, size and mtime, in memory for the daemon's lifetime. A grown transcript is re-planned; owners that already have a document are skipped by the per-owner presence check, so existing documents are never overwritten and a new owner reached by the later records is added. After a restart each transcript is parsed once.
 
+### 9. Measured basis for K, and accepted residuals
+On 2477 cwd changes across local transcripts, 2414 (97.5%) first appear on a user record: the tool_result right after the assistant tool_use that ran the command, or the next user prompt. With K = 2 the tool_use that issued the move is therefore inside the dropped window on the earlier side. Residuals accepted: reads of absolute paths in another workspace with no cd are invisible to cwd attribution (as before); both owners' documents carry the same session id, which shows two workspaces shared a session but not where the other lives; a workspace registered at a high directory (for example the home directory) now owns unregistered projects below it that have no deeper root; the disk summary backfill (EnsureSummaryOnDisk) for path-bound harvesters runs once per daemon lifetime per transcript instead of every cycle.
+The processed-file cache is keyed by a fingerprint of the registered workspace set (a new workspace clears it, so records dropped earlier are re-planned) and stamps the file before it is parsed (records appended during processing are picked up next cycle).
+
 ## Rejected
 - Dropping segments that belong to another workspace (the sanctioned fallback): rejected because the leaf harvest already has the records and the registered list, and B's history would otherwise stay unreachable.
 - Boundary by time or by turn id: Claude records carry neither a reliable turn id nor a reliable cwd-change event.

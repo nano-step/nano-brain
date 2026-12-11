@@ -272,3 +272,50 @@ func TestClaudeDiscoverySegmentationSymlinkedRoot(t *testing.T) {
 	}
 	f.assertContent("link", "ses_link", []string{"viaReal-q0", "viaReal-a1"}, nil)
 }
+
+// TestClaudeDiscoverySegmentationGrowthAndLateRegistration covers a transcript
+// that grows after its first harvest and a workspace registered after records
+// for it were already dropped.
+func TestClaudeDiscoverySegmentationGrowthAndLateRegistration(t *testing.T) {
+	f := newSegFixture(t)
+	alpha, beta := f.paths["alpha"], f.paths["beta"]
+	delta := filepath.Join(filepath.Dir(alpha), "delta")
+	if err := os.MkdirAll(delta, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cycle 1: alpha only. The tail in delta belongs to no registered workspace.
+	f.write("ses_grow", segTurns(alpha, "grA", 3), segTurns(delta, "grD", 3))
+	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
+		t.Fatalf("cycle 1 = %d/%d, want 1/0", harvested, errCount)
+	}
+	f.assertContent("alpha", "ses_grow", []string{"grA-q0"}, []string{"grD"})
+	before := f.doc("alpha", "ses_grow").ContentHash
+
+	// Cycle 2: delta is registered afterwards and gets its records without a restart.
+	hash, err := storage.WorkspaceHash(delta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.q.UpsertWorkspace(f.ctx, sqlc.UpsertWorkspaceParams{Hash: hash, Path: delta, Name: "seg-delta"}); err != nil {
+		t.Fatal(err)
+	}
+	f.hashes["delta"] = hash
+	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
+		t.Fatalf("cycle 2 = %d/%d, want 1/0 (only delta's new document)", harvested, errCount)
+	}
+	f.assertContent("delta", "ses_grow", []string{"grD-q1"}, []string{"grA", "grD-q0"})
+	if got := f.doc("alpha", "ses_grow").ContentHash; got != before {
+		t.Fatalf("alpha's existing document was rewritten: %s -> %s", before, got)
+	}
+
+	// Cycle 3: the transcript grows into beta; beta gets a document, others are untouched.
+	f.write("ses_grow", segTurns(alpha, "grA", 3), segTurns(delta, "grD", 3), segTurns(beta, "grB", 3))
+	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
+		t.Fatalf("cycle 3 = %d/%d, want 1/0 (only beta's new document)", harvested, errCount)
+	}
+	f.assertContent("beta", "ses_grow", []string{"grB-q1"}, []string{"grA", "grD", "grB-q0"})
+	if got := f.doc("alpha", "ses_grow").ContentHash; got != before {
+		t.Fatalf("alpha's existing document was rewritten on growth")
+	}
+}

@@ -1,0 +1,21 @@
+## Review Verdict: PASS
+
+Review Verdict: PASS
+
+Reviewer: oh-my-claudecode:code-reviewer (R88 independent reviewer, separate agent from the author)
+Date: 2026-12-11
+Commit reviewed: f0955d3 (branch `feat/764-multi-cwd-segmentation`)
+
+Result: no CRITICAL or HIGH findings. Every traced scenario kept a record inside the workspace its own cwd attributes to, and uncertain cases dropped.
+
+| Finding | Severity | Handling |
+|---|---|---|
+| Processed-file cache ignored changes to the registered workspace set, so a late-registered workspace never got earlier records | MEDIUM | Fixed: cache keyed by a registered-set fingerprint, reset on change. Test: TestClaudeDiscoverySegmentationGrowthAndLateRegistration |
+| Cache stamp taken after parsing, so appended records could be skipped | MEDIUM | Fixed: stamp taken before parse |
+| Attributor canonicalized every record's cwd before its cache lookup | MEDIUM | Fixed: cache keyed by raw cwd |
+| Fallback attributor knows only its own workspace | MEDIUM | Documented on the constructor; discovery always supplies the full set |
+| No tests for the cache, growth, late registration | LOW | Added (unit and integration) |
+| Per-transcript Info log every cycle | LOW | Info only when owners != 1 or records dropped, else Debug |
+| Disk summary backfill once per daemon lifetime, skipped-count meaning, session-id correlation, cache never evicted | LOW | Accepted and recorded in design.md section 9 (cache is cleared whenever the registered set changes) |
+| K counted in records may be less than one turn | open question | Measured on real transcripts: 97.5% of cwd changes appear on a user record, so the issuing tool_use falls in the window. design.md section 9 |
+| High-level registered roots absorb unregistered projects below them | open question | Accepted, recorded in design.md section 9 |

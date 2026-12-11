@@ -64,6 +64,7 @@ func (h *ClaudeCodeDiscoveryHarvester) HarvestAll(ctx context.Context, enqueuer 
 		registered = append(registered, claudeWorkspaceRef{hash: ws.Hash, path: ws.Path})
 	}
 	attributor := newCwdAttributor(registered)
+	h.processed.reset(registeredFingerprint(registered))
 
 	for _, binding := range discoverClaudeLeafBindings(baseDirs, workspaces) {
 		if ctx.Err() != nil {

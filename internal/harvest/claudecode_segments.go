@@ -1,6 +1,8 @@
 package harvest
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -51,15 +53,16 @@ func newCwdAttributor(workspaces []claudeWorkspaceRef) *cwdAttributor {
 // ownerOf returns the owning workspace hash for cwd, or "" for none. Relative
 // cwds never attribute: they cannot be resolved against the daemon's own cwd.
 func (a *cwdAttributor) ownerOf(cwd string) string {
-	canonical := canonicalFilesystemPath(cwd)
-	if !filepath.IsAbs(canonical) {
-		return ""
-	}
-	if owner, ok := a.cache[canonical]; ok {
+	// Keyed by the cwd as recorded: a transcript repeats a few cwds thousands
+	// of times and canonicalizing touches the disk.
+	if owner, ok := a.cache[cwd]; ok {
 		return owner
 	}
-	owner := a.resolve(canonical)
-	a.cache[canonical] = owner
+	owner := ""
+	if canonical := canonicalFilesystemPath(cwd); filepath.IsAbs(canonical) {
+		owner = a.resolve(canonical)
+	}
+	a.cache[cwd] = owner
 	return owner
 }
 
@@ -97,45 +100,73 @@ func (a *cwdAttributor) resolve(canonical string) string {
 }
 
 // claudeProcessedFiles remembers transcripts a path-bound harvest has fully
-// processed, keyed by path with size and mtime, so the next cycle does not
-// re-parse them. It lives as long as the discovery harvester; a restart
-// re-parses once. A nil receiver remembers nothing.
+// processed, keyed by path with a size and mtime stamp, so the next cycle does
+// not re-parse them. It lives as long as the discovery harvester; a restart
+// re-parses once. The remembered set is valid only for one set of registered
+// workspaces (reset clears it when that set changes), because a new workspace
+// can own records an earlier cycle had to drop. A nil receiver remembers
+// nothing.
 type claudeProcessedFiles struct {
-	mu    sync.Mutex
-	stamp map[string]string
+	mu          sync.Mutex
+	fingerprint string
+	stamp       map[string]string
 }
 
 func newClaudeProcessedFiles() *claudeProcessedFiles {
 	return &claudeProcessedFiles{stamp: make(map[string]string)}
 }
 
-func claudeFileStamp(path string) (string, bool) {
+// claudeFileStamp is taken before a transcript is parsed, so records appended
+// while it is being processed change the stamp and are picked up next cycle.
+func claudeFileStamp(path string) string {
 	info, err := os.Stat(path)
 	if err != nil {
-		return "", false
+		return ""
 	}
-	return fmt.Sprintf("%d/%d", info.Size(), info.ModTime().UnixNano()), true
+	return fmt.Sprintf("%d/%d", info.Size(), info.ModTime().UnixNano())
 }
 
-func (p *claudeProcessedFiles) unchanged(path string) bool {
-	if p == nil {
-		return false
-	}
-	now, ok := claudeFileStamp(path)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return ok && p.stamp[path] == now
-}
-
-func (p *claudeProcessedFiles) record(path string) {
+// reset forgets every remembered transcript unless fingerprint is the one the
+// remembered set was built under.
+func (p *claudeProcessedFiles) reset(fingerprint string) {
 	if p == nil {
 		return
 	}
-	if now, ok := claudeFileStamp(path); ok {
-		p.mu.Lock()
-		p.stamp[path] = now
-		p.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.fingerprint != fingerprint {
+		p.fingerprint = fingerprint
+		p.stamp = make(map[string]string)
 	}
+}
+
+func (p *claudeProcessedFiles) unchanged(path, stamp string) bool {
+	if p == nil || stamp == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stamp[path] == stamp
+}
+
+func (p *claudeProcessedFiles) record(path, stamp string) {
+	if p == nil || stamp == "" {
+		return
+	}
+	p.mu.Lock()
+	p.stamp[path] = stamp
+	p.mu.Unlock()
+}
+
+// registeredFingerprint identifies a set of registered workspaces.
+func registeredFingerprint(workspaces []claudeWorkspaceRef) string {
+	lines := make([]string, 0, len(workspaces))
+	for _, ws := range workspaces {
+		lines = append(lines, ws.hash+"\x00"+ws.path)
+	}
+	sort.Strings(lines)
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+	return hex.EncodeToString(sum[:])
 }
 
 // claudeSegment is a maximal run of consecutive records with the same owner.

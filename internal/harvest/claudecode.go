@@ -76,7 +76,10 @@ func NewClaudeCodeHarvester(db *sql.DB, logger zerolog.Logger, sessionDir, works
 // NewClaudeCodeHarvesterWithWorkspacePath creates a harvester bound to a
 // registered workspace root. The path is used as a fail-closed guard for
 // modern transcripts that carry cwd, mitigating non-injective encoded leaf
-// collisions when multiple projects roots are scanned. failClosedWithoutCwd
+// collisions when multiple projects roots are scanned. Unless withAttribution
+// supplies the full registered set, cwds attribute against this workspace only,
+// so a nested registered workspace is unknown to it; discovery always supplies
+// the set. failClosedWithoutCwd
 // is set when multiple registered workspaces encode to the same leaf; in that
 // case a cwd-less transcript is ambiguous and is skipped rather than exposed
 // to every colliding workspace.
@@ -210,7 +213,9 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 		if skip {
 			return harvestTally{skipped: 1}, nil
 		}
-	} else if h.processed.unchanged(sessionFile) {
+	}
+	stamp := claudeFileStamp(sessionFile)
+	if h.workspacePath != "" && h.processed.unchanged(sessionFile, stamp) {
 		return harvestTally{skipped: 1}, nil
 	}
 
@@ -221,7 +226,7 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 
 	plans := h.planOwners(sessionID, msgs)
 	if len(plans) == 0 {
-		h.processed.record(sessionFile)
+		h.processed.record(sessionFile, stamp)
 		return harvestTally{skipped: 1}, nil
 	}
 
@@ -245,7 +250,7 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 		}
 	}
 	if firstErr == nil {
-		h.processed.record(sessionFile)
+		h.processed.record(sessionFile, stamp)
 	}
 	return tally, firstErr
 }
@@ -291,7 +296,11 @@ func (h *ClaudeCodeHarvester) planOwners(sessionID string, msgs []claudeCodeMess
 	for _, plan := range plans {
 		kept += len(plan.msgs)
 	}
-	h.logger.Info().
+	event := h.logger.Debug()
+	if len(plans) != 1 || kept != len(msgs) {
+		event = h.logger.Info()
+	}
+	event.
 		Str("session", sessionID).
 		Int("records", len(msgs)).
 		Int("owners", len(plans)).

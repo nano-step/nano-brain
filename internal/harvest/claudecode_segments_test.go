@@ -334,3 +334,47 @@ func TestPlanClaudeOwnersTinySegmentBetweenBoundariesIsDropped(t *testing.T) {
 		t.Fatalf("A plan missing: %+v", plans)
 	}
 }
+
+func TestClaudeProcessedFiles(t *testing.T) {
+	var nilCache *claudeProcessedFiles
+	nilCache.record("f", "1/1")
+	nilCache.reset("fp")
+	if nilCache.unchanged("f", "1/1") {
+		t.Fatal("nil cache must remember nothing")
+	}
+
+	p := newClaudeProcessedFiles()
+	p.reset("set-1")
+	if p.unchanged("f", "1/1") {
+		t.Fatal("unknown file reported unchanged")
+	}
+	p.record("f", "1/1")
+	if !p.unchanged("f", "1/1") {
+		t.Fatal("recorded file with the same stamp must be unchanged")
+	}
+	if p.unchanged("f", "2/1") {
+		t.Fatal("a grown file must not be unchanged")
+	}
+	if p.unchanged("f", "") {
+		t.Fatal("an unreadable stamp must never count as unchanged")
+	}
+	p.reset("set-1")
+	if !p.unchanged("f", "1/1") {
+		t.Fatal("the same registered set must keep the remembered files")
+	}
+	p.reset("set-2")
+	if p.unchanged("f", "1/1") {
+		t.Fatal("a changed registered set must forget the remembered files")
+	}
+}
+
+func TestRegisteredFingerprint(t *testing.T) {
+	ab := []claudeWorkspaceRef{{hash: "a", path: "/p/a"}, {hash: "b", path: "/p/b"}}
+	ba := []claudeWorkspaceRef{{hash: "b", path: "/p/b"}, {hash: "a", path: "/p/a"}}
+	if registeredFingerprint(ab) != registeredFingerprint(ba) {
+		t.Fatal("fingerprint must not depend on order")
+	}
+	if registeredFingerprint(ab) == registeredFingerprint(ab[:1]) {
+		t.Fatal("fingerprint must change when a workspace is added")
+	}
+}
