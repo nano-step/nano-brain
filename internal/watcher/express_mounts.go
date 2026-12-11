@@ -58,6 +58,9 @@ type expressBackfillState struct {
 	last     time.Time
 	failures int
 	running  bool
+	canceled bool
+	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 const recordExpressVersionSQL = `INSERT INTO graph_edges (workspace_id, source_node_id, target_node_id, edge_type, source_file_id, metadata)
@@ -116,7 +119,43 @@ func (w *Watcher) beginExpressBackfill(workspaceHash string) (*expressBackfillSt
 		return nil, false
 	}
 	st.running = true
+	st.canceled = false
+	st.cancel = nil
+	st.done = make(chan struct{})
 	return st, true
+}
+
+// attachExpressBackfillCancel hands the claimed run its cancel function. A
+// reset that arrived before this call has already marked the run canceled.
+func (w *Watcher) attachExpressBackfillCancel(st *expressBackfillState, cancel context.CancelFunc) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	st.cancel = cancel
+	if st.canceled {
+		cancel()
+	}
+}
+
+// cancelExpressBackfillLocked cancels the workspace's in-flight run, if any,
+// and returns a channel closed when that run has finished. Caller holds w.mu.
+func (w *Watcher) cancelExpressBackfillLocked(workspaceHash string) <-chan struct{} {
+	st := w.expressBackfill[workspaceHash]
+	if st == nil || !st.running {
+		return nil
+	}
+	st.canceled = true
+	if st.cancel != nil {
+		st.cancel()
+	}
+	return st.done
+}
+
+// dropExpressBackfillLocked forgets a workspace that was removed: its run is
+// cancelled and its entry deleted, so the run's completion changes nothing.
+// Caller holds w.mu.
+func (w *Watcher) dropExpressBackfillLocked(workspaceHash string) {
+	w.cancelExpressBackfillLocked(workspaceHash)
+	delete(w.expressBackfill, workspaceHash)
 }
 
 // finishExpressBackfill records the outcome of the run that claimed st and
@@ -127,6 +166,11 @@ func (w *Watcher) finishExpressBackfill(workspaceHash string, st *expressBackfil
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	st.running = false
+	st.cancel = nil
+	if st.done != nil {
+		close(st.done)
+		st.done = nil
+	}
 	if w.expressBackfill[workspaceHash] != st {
 		return 0
 	}
@@ -152,6 +196,9 @@ func (w *Watcher) upgradeExpressExtraction(ctx context.Context, workspaceHash st
 	if !ok {
 		return
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	w.attachExpressBackfillCancel(st, cancel)
 
 	w.logger.Info().Str("workspace", workspaceHash).Msg("express mounts: re-extracting graph edges for the Express extraction upgrade")
 	finished := false

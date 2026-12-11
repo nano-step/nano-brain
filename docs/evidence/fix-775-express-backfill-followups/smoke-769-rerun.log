@@ -1,6 +1,5 @@
-# :3199 was held by another task for 9+ minutes, so the unchanged #769 script ran with 3199 replaced by 3198 (same nanobrain_test DB)
-== server up on :3198 (pid 65797)
-== init: {"workspace_hash":"06ea3265c9c80271c7b40d4d360090e9f9683e2065925b7c2f461981eb20a87a","root_path":"/var/folders/1g/p8cr1jz96xd483mz315j6d580000gn/T/tmp.iIuitYw3CI/express-mounts-fixture","name":"express-mounts-fixture","agents_snippet":"## nano-brain Access\n\nnano-brain workspace: 06ea3265c9c80271c7b40d4d360090e9f9683e2065925b7c2f461981eb20a87a\nnano-brain is accessed via CLI: `npx nano-brain \u003ccommand\u003e`."}
+== server up on :3199 (pid 57141)
+== init: {"workspace_hash":"645371a7e6d31783fcffc3f62ba19358e3fb6f37900f0f0c6850f0317902cc3f","root_path":"/var/folders/1g/p8cr1jz96xd483mz315j6d580000gn/T/tmp.Ysj60BnetA/express-mounts-fixture","name":"express-mounts-fixture","agents_snippet":"## nano-brain Access\n\nnano-brain workspace: 645371a7e6d31783fcffc3f62ba19358e3fb6f37900f0f0c6850f0317902cc3f\nnano-brain is accessed via CLI: `npx nano-brain \u003ccommand\u003e`."}
 == waiting for the watcher to index
 == 1. distinct routes, own handler only
 {"entry":"GET /api/v1/items/data","handlers":["api/routes/items.js::getItemsData"]}
@@ -17,7 +16,7 @@ PASS  file-level impact lists callers
 [{"node":"api/routes/items.js","depth":1,"edge_type":"contains"},{"node":"GET /api/v1/items/:id","depth":1,"edge_type":"http"},{"node":"api/app.js","depth":2,"edge_type":"imports"},{"node":"GET /api/v1/items/data","depth":2,"edge_type":"imports"},{"node":"GET /api/v1/items/${id}?expand=1","depth":2,"edge_type":"reconcile"},{"node":"web/network/items.js::getItem","depth":3,"edge_type":"integration"},{"node":"web/network/items.js::getItems","depth":3,"edge_type":"integration"}]
 PASS  template caller in impact
 == 4. flow from the caller continues into the handler
-{"entry":"web/network/items.js::getItems","nodes":[{"id":"api/routes/items.js::getItemsData","role":"handler"},{"id":"web/network/items.js::getItems","role":"entry"},{"id":"GET /api/v1/items/data","role":"integration"}],"edges":[{"from":"web/network/items.js::getItems","to":"GET /api/v1/items/data","kind":"integration"},{"from":"GET /api/v1/items/data","to":"api/routes/items.js::getItemsData","kind":"http"}]}
+{"entry":"web/network/items.js::getItems","nodes":[{"id":"web/network/items.js::getItems","role":"entry"},{"id":"GET /api/v1/items/data","role":"integration"},{"id":"api/routes/items.js::getItemsData","role":"handler"}],"edges":[{"from":"GET /api/v1/items/data","to":"api/routes/items.js::getItemsData","kind":"http"},{"from":"web/network/items.js::getItems","to":"GET /api/v1/items/data","kind":"integration"}]}
 PASS  caller flow reaches handler
 == 5. router-local key still resolves (alias kept)
 {"found":true,"handlers":["getItemsData","getUserData"]}

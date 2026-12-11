@@ -364,7 +364,7 @@ func (w *Watcher) UnwatchCollection(workspaceHash, dirPath string) error {
 	if workspaceGone {
 		delete(w.contextualReextract, workspaceHash)
 		delete(w.rateLimiters, workspaceHash)
-		delete(w.expressBackfill, workspaceHash)
+		w.dropExpressBackfillLocked(workspaceHash)
 	}
 
 	w.pruneWatchedDirsLocked()
@@ -373,13 +373,24 @@ func (w *Watcher) UnwatchCollection(workspaceHash, dirPath string) error {
 
 // ResetWorkspaceState drops the Express backfill backoff of a workspace whose
 // index was reset, so the next pass retries without waiting out an old delay.
+// A run still re-extracting is cancelled and waited for first, with its
+// in-flight marker kept meanwhile, so no second run overlaps it and a run
+// that was reset can never record the extraction version.
 func (w *Watcher) ResetWorkspaceState(workspaceHash string) {
 	if w == nil {
 		return
 	}
 	w.mu.Lock()
+	done := w.cancelExpressBackfillLocked(workspaceHash)
+	w.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+	w.mu.Lock()
 	defer w.mu.Unlock()
-	delete(w.expressBackfill, workspaceHash)
+	if st := w.expressBackfill[workspaceHash]; st != nil && !st.running {
+		delete(w.expressBackfill, workspaceHash)
+	}
 }
 
 // UnwatchWorkspace detaches every collection belonging to workspaceHash and
@@ -393,7 +404,7 @@ func (w *Watcher) UnwatchWorkspace(workspaceHash string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	delete(w.expressBackfill, workspaceHash)
+	w.dropExpressBackfillLocked(workspaceHash)
 	for key := range w.collections {
 		if key.workspaceHash == workspaceHash {
 			delete(w.collections, key)
@@ -1412,7 +1423,7 @@ func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePa
 		}
 		if skip, purge := w.skipResolved(col, filePath); skip {
 			if purge {
-				w.cleanupIgnoredDocument(ctx, col, filePath)
+				return w.cleanupIgnoredDocument(ctx, col, filePath)
 			}
 			return true
 		}
@@ -1481,7 +1492,7 @@ func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePa
 	if !containmentChecked {
 		if skip, purge := w.skipResolved(col, filePath); skip {
 			if purge {
-				w.cleanupIgnoredDocument(ctx, col, filePath)
+				return w.cleanupIgnoredDocument(ctx, col, filePath)
 			}
 			return true
 		}
@@ -2154,12 +2165,12 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res
 				fail(path, err)
 				return nil
 			}
-			// The document indexer never indexes non-UTF8 content, so the graph
-			// must not hold its routes either; leaving it out of admitted lets the
-			// sweep below drop rows an earlier run extracted from it.
+			// The document indexer keeps the last good document of a file that
+			// turned non-UTF8, so the graph keeps that file's rows too: it stays
+			// admitted (the sweep below leaves them) and counts as not re-extracted,
+			// so the version is not recorded while stale rows may remain.
 			if isBinaryContent(content) {
-				delete(admitted, collRelFile(col.dirPath, path))
-				delete(admitted, path)
+				fail(path, fmt.Errorf("%s has non-UTF8 content", path))
 				return nil
 			}
 			if err := w.extractAndUpsertEdges(ctx, col, path, content, true); err != nil {

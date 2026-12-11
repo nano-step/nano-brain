@@ -29,5 +29,10 @@ Reviewer: implementing agent (self-review ladder only; the independent review ga
 - Minor: finishExpressBackfill is deferred so a recovered panic releases the guard - fixed, TestExpressMountBackfillReleasesGuardAfterPanic.
 - Minor: backoff cleared when the last collection is unwatched and on workspace reset - fixed, TestExpressBackfillStateClearedOnLastCollectionUnwatchAndReset and a race test.
 
+## Second independent review follow-up
+- Major: symlink resolving to an ignored target discarded the cleanup result - fixed (processFile returns it), test TestExpressMountScanDoesNotRecordVersionAfterSymlinkCleanupFailure.
+- Major: reset deleted the in-flight guard - fixed: reset cancels the running run, keeps the marker until it exits, so a reset run cannot record the version. Tests TestExpressBackfillResetKeepsGuardUntilRunningRunExits and TestExpressMountResetDuringBackfillNeverRecordsVersion.
+- Minor: non-UTF8 policy - chosen (b), graph and documents both keep the last good state and the backfill stays incomplete; test TestExpressMountNonUTF8RouteFileKeepsDocumentAndGraphRows checks both stores.
+
 ## Resolution Status
 Both minor items are intended behaviour changes and are listed in the PR description. No open critical or major findings.

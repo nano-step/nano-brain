@@ -1,6 +1,6 @@
 # smoke:e2e evidence: #775 Express backfill follow-ups
 
-Server: `NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1 NANO_BRAIN_SERVER_PORT=3198 (3199 was held by another worker; same nanobrain_test DB) ./bin/nano-brain --config config.test.yml serve --unsafe-no-auth` against `nanobrain_test`. Never :3100 or `nanobrain_dev`.
+Server: `NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1 NANO_BRAIN_SERVER_PORT=3199 (same nanobrain_test DB) ./bin/nano-brain --config config.test.yml serve --unsafe-no-auth` against `nanobrain_test`. Never :3100 or `nanobrain_dev`.
 Fixture: the #769 Express workspace (items and users routers mounted under /api/v1). Full raw output: `fix-775-express-backfill-followups/smoke.log`. The unchanged #769 smoke also passes: `fix-775-express-backfill-followups/smoke-769-rerun.log`.
 
 ## Endpoint listing after the change

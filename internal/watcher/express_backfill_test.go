@@ -129,6 +129,7 @@ func TestExpressBackfillStateClearedOnLastCollectionUnwatchAndReset(t *testing.T
 	}
 
 	w = newWatcher()
+	w.finishExpressBackfill("ws", w.expressBackfill["ws"], false)
 	w.ResetWorkspaceState("ws")
 	if _, kept := w.expressBackfill["ws"]; kept {
 		t.Error("a workspace reset must drop the backoff entry")
@@ -159,4 +160,39 @@ func TestExpressBackfillStateLifecycleIsRaceFree(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestExpressBackfillResetKeepsGuardUntilRunningRunExits(t *testing.T) {
+	w := &Watcher{}
+	st, ok := w.beginExpressBackfill("ws")
+	if !ok {
+		t.Fatal("setup: begin failed")
+	}
+	cancelled := make(chan struct{})
+	w.attachExpressBackfillCancel(st, func() { close(cancelled) })
+
+	resetDone := make(chan struct{})
+	go func() {
+		w.ResetWorkspaceState("ws")
+		close(resetDone)
+	}()
+	<-cancelled
+
+	if _, ok := w.beginExpressBackfill("ws"); ok {
+		t.Error("a reset deleted the in-flight guard: a second run could overlap the one still re-extracting")
+	}
+	select {
+	case <-resetDone:
+		t.Error("reset returned while the old run was still running")
+	default:
+	}
+
+	w.finishExpressBackfill("ws", st, false)
+	<-resetDone
+	if _, kept := w.expressBackfill["ws"]; kept {
+		t.Error("reset must drop the entry once the old run has exited")
+	}
+	if _, ok := w.beginExpressBackfill("ws"); !ok {
+		t.Error("a new run must be able to start after the reset")
+	}
 }

@@ -1,6 +1,5 @@
-# run with SMOKE_PORT=3198 because :3199 was held by another task for 9+ minutes
-== server up on :3198 (pid 67701)
-== init: {"workspace_hash":"2f08ae2b0098780e9454f899f60b59c48d05c3d823b0e98c305ac00cda347d28","root_path":"/var/folders/1g/p8cr1jz96xd483mz315j6d580000gn/T/tmp.UzUYjrMvmH/express-mounts-fixture","name":"express-mounts-fixture","agents_snippet":"## nano-brain Access\n\nnano-brain workspace: 2f08ae2b0098780e9454f899f60b59c48d05c3d823b0e98c305ac00cda347d28\nnano-brain is accessed via CLI: `npx nano-brain \u003ccommand\u003e`."}
+== server up on :3199 (pid 57745)
+== init: {"workspace_hash":"21da07efde903780538ab349d19bf7e60f2fff17d64698da2ac10f11f4eb8f7d","root_path":"/var/folders/1g/p8cr1jz96xd483mz315j6d580000gn/T/tmp.tXUTCBT6mk/express-mounts-fixture","name":"express-mounts-fixture","agents_snippet":"## nano-brain Access\n\nnano-brain workspace: 21da07efde903780538ab349d19bf7e60f2fff17d64698da2ac10f11f4eb8f7d\nnano-brain is accessed via CLI: `npx nano-brain \u003ccommand\u003e`."}
 == waiting for the watcher to index
 == 1. distinct routes, own handler only
 {"entry":"GET /api/v1/items/data","handlers":["api/routes/items.js::getItemsData"]}
@@ -20,10 +19,10 @@ PASS  template caller in impact
 {"entry":"web/network/items.js::getItems","nodes":[{"id":"api/routes/items.js::getItemsData","role":"handler"},{"id":"web/network/items.js::getItems","role":"entry"},{"id":"GET /api/v1/items/data","role":"integration"}],"edges":[{"from":"web/network/items.js::getItems","to":"GET /api/v1/items/data","kind":"integration"},{"from":"GET /api/v1/items/data","to":"api/routes/items.js::getItemsData","kind":"http"}]}
 PASS  caller flow reaches handler
 == 5. router-local key still resolves (alias kept)
-{"found":true,"handlers":["getItemsData","getUserData"]}
+{"found":true,"handlers":["getUserData","getItemsData"]}
 PASS  legacy key found
 == 6. endpoint listing hides aliased router-local keys, keeps full mounted keys
-+ curl -s -i 'http://localhost:3198/api/v1/graph/flow/endpoints?workspace=2f08ae2b0098780e9454f899f60b59c48d05c3d823b0e98c305ac00cda347d28'
++ curl -s -i 'http://localhost:3199/api/v1/graph/flow/endpoints?workspace=21da07efde903780538ab349d19bf7e60f2fff17d64698da2ac10f11f4eb8f7d'
 HTTP/1.1 200 OK
 {"endpoints":[{"source":"GET /api/v1/items/data","target":"api/routes/items.js::getItemsData"},{"source":"GET /api/v1/items/:id","target":"api/routes/items.js::getItem"},{"source":"GET /api/v1/users/data","target":"api/routes/users.js::getUserData"},{"source":"USE /api/v1/items","target":"itemsRouter"},{"source":"USE /api/v1/users","target":"usersRouter"}]}
 PASS  full mounted keys listed

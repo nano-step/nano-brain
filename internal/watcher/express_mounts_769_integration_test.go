@@ -5,12 +5,16 @@ package watcher
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -727,7 +731,7 @@ func TestExpressMountBackfillReleasesGuardAfterPanic(t *testing.T) {
 	}
 }
 
-func TestExpressMountScanWithNonUTF8RouteFileStillUpgrades(t *testing.T) {
+func TestExpressMountNonUTF8RouteFileKeepsDocumentAndGraphRows(t *testing.T) {
 	var buf bytes.Buffer
 	f := newMountFixture(t, map[string]string{
 		"api/package.json": mountOnlyFiles["api/package.json"],
@@ -746,10 +750,27 @@ func TestExpressMountScanWithNonUTF8RouteFileStillUpgrades(t *testing.T) {
 	if !strings.Contains(buf.String(), "re-extracting graph edges for the Express extraction upgrade") {
 		t.Error("a scan that skipped a route file as binary cannot prove completeness, so the upgrade pass must run")
 	}
-	for _, e := range workspaceEdges(t, f.q, f.ws) {
-		if e.Kind == graph.EdgeHTTP && (e.SourceNode == "GET /binary" || e.SourceNode == "GET /old") {
-			t.Errorf("the upgrade pass kept a route of the non-UTF8 file the document indexer skips: %+v", e)
+	if f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Error("the version must stay unrecorded while a non-UTF8 file may hold stale rows")
+	}
+	hasRoute := func(key string) bool {
+		for _, e := range workspaceEdges(t, f.q, f.ws) {
+			if e.Kind == graph.EdgeHTTP && e.SourceNode == key {
+				return true
+			}
 		}
+		return false
+	}
+	if !hasRoute("GET /old") || hasRoute("GET /binary") {
+		t.Errorf("graph must keep the file's last good rows and never take the non-UTF8 content (old=%v binary=%v)", hasRoute("GET /old"), hasRoute("GET /binary"))
+	}
+	var storedHash string
+	if err := f.db.QueryRowContext(ctx, `SELECT content_hash FROM documents WHERE workspace_hash = $1 AND source_path LIKE '%/api/app.js'`, f.ws).Scan(&storedHash); err != nil {
+		t.Fatal(err)
+	}
+	oldSum := sha256.Sum256([]byte("import express from 'express';\nconst app = express();\napp.get('/old', getOld);\n"))
+	if storedHash != hex.EncodeToString(oldSum[:]) {
+		t.Error("the file's last good document must stay as it was, the graph and the documents must agree")
 	}
 }
 
@@ -814,5 +835,103 @@ func TestExpressMountScanDoesNotRecordVersionAfterGraphCleanupFailure(t *testing
 				t.Error("stale graph rows could not be removed, so the scan must not record the extraction version")
 			}
 		})
+	}
+}
+
+const failLinkEdgeDeletes = `
+CREATE OR REPLACE FUNCTION zz_fail_link_delete() RETURNS trigger AS $$
+BEGIN
+  IF (SELECT node_key FROM graph_nodes WHERE id = OLD.source_file_id) = 'api/link.js' THEN
+    RAISE EXCEPTION 'injected graph delete failure';
+  END IF;
+  RETURN OLD;
+END; $$ LANGUAGE plpgsql;
+CREATE TRIGGER zz_fail_link_delete BEFORE DELETE ON graph_edges
+FOR EACH ROW EXECUTE FUNCTION zz_fail_link_delete();`
+
+func TestExpressMountScanDoesNotRecordVersionAfterSymlinkCleanupFailure(t *testing.T) {
+	const routeFile = "import express from 'express';\nconst app = express();\napp.get('/linked', h);\n"
+	f := newMountFixture(t, map[string]string{
+		"api/package.json": mountOnlyFiles["api/package.json"],
+		"api/z.js":         routeFile,
+	}, zerolog.Nop())
+	link := filepath.Join(f.root, "api/link.js")
+	if err := os.Symlink(filepath.Join(f.root, "api/z.js"), link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	ctx := context.Background()
+	f.w.processAll(ctx)
+
+	deleteMountState(t, f.db, f.ws, "TRUE")
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(f.root, "api/b.js"), link); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, f.root, map[string]string{
+		".gitignore": "api/b.js\n",
+		"api/b.js":   "export const b = 1;\n",
+		"api/z.js":   "export const z = 1;\n",
+		"api/new.js": routeFile,
+	})
+	if _, err := f.db.ExecContext(ctx, failLinkEdgeDeletes); err != nil {
+		t.Fatal(err)
+	}
+	f.w.processAll(ctx)
+	if f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Error("the symlink's stale graph rows could not be removed, so the scan must not record the extraction version")
+	}
+}
+
+type blockingExtractor struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (*blockingExtractor) Supports(ext string) bool { return ext == ".js" }
+func (b *blockingExtractor) ExtractEdges(string, []byte) ([]graph.Edge, error) {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	return nil, nil
+}
+
+func TestExpressMountResetDuringBackfillNeverRecordsVersion(t *testing.T) {
+	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
+	ex := &blockingExtractor{entered: make(chan struct{}), release: make(chan struct{})}
+	f.w.WithGraphRegistry(graph.NewRegistry(ex), f.q)
+	ctx := context.Background()
+
+	runDone := make(chan struct{})
+	go func() {
+		f.w.upgradeExpressExtraction(ctx, f.ws)
+		close(runDone)
+	}()
+	<-ex.entered
+
+	resetDone := make(chan struct{})
+	go func() {
+		f.w.ResetWorkspaceState(f.ws)
+		close(resetDone)
+	}()
+	for {
+		f.w.mu.Lock()
+		canceled := f.w.expressBackfill[f.ws].canceled
+		f.w.mu.Unlock()
+		if canceled {
+			break
+		}
+		runtime.Gosched()
+	}
+
+	if _, ok := f.w.beginExpressBackfill(f.ws); ok {
+		t.Fatal("a second backfill started while the reset run was still re-extracting")
+	}
+	close(ex.release)
+	<-runDone
+	<-resetDone
+	if f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Error("a run that was reset must never record the extraction version")
 	}
 }
