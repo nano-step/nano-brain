@@ -1299,4 +1299,21 @@ func TestSkippedStartupBackfillRetriesAfterFailedReset(t *testing.T) {
 	if mq.deleteStaleCalls.Load() == 0 {
 		t.Fatalf("retry did not repair admitted stale symbols: pending=%v dirty=%v upserts=%d", w.startupBackfillPending, w.dirty, mq.upsertDocCalls.Load())
 	}
+	other := watchedCollection{workspaceHash: "other", dirPath: t.TempDir()}
+	otherPath := filepath.Join(other.dirPath, "other.go")
+	if err := os.WriteFile(otherPath, []byte("package other\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Watch("code", other.dirPath, other.workspaceHash, "**/*"); err != nil {
+		t.Fatal(err)
+	}
+	w.processWorkspace(context.Background(), other.workspaceHash, []collectionKey{other.key()}, false, false)
+	if w.startupAdmitted != nil {
+		t.Fatalf("admission tracking remained enabled after retry: %v", w.startupAdmitted)
+	}
+	w.startupAdmitted = map[collectionKey]map[string]bool{{workspaceHash: "a", dirPath: dir}: {}}
+	w.recordStartupAdmission(other, filepath.Join(other.dirPath, "other.go"))
+	if _, ok := w.startupAdmitted[other.key()]; ok {
+		t.Fatal("deferred scan tracked an unrelated collection")
+	}
 }

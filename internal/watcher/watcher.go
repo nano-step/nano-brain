@@ -145,6 +145,7 @@ type Watcher struct {
 	// does not prove a file is admitted (the walk may not have reached it),
 	// but this set does (issue #584).
 	startupAdmitted        map[collectionKey]map[string]bool
+	startupCollectAll      bool
 	startupBackfillPending map[collectionKey]bool
 	// hotRegisterCh signals Run() that a workspace was registered at runtime so
 	// the dirty map should be processed without waiting for fsnotify events.
@@ -717,11 +718,13 @@ func (w *Watcher) Run(ctx context.Context) error {
 
 	w.mu.Lock()
 	w.startupAdmitted = make(map[collectionKey]map[string]bool)
+	w.startupCollectAll = true
 	w.mu.Unlock()
 	w.processAll(ctx)
 	w.backfillSymbolSpans(ctx)
 	w.mu.Lock()
 	w.startupAdmitted = nil
+	w.startupCollectAll = false
 	w.mu.Unlock()
 
 	for {
@@ -883,6 +886,9 @@ func (w *Watcher) processWorkspace(ctx context.Context, workspaceHash string, ke
 			}
 			w.mu.Lock()
 			delete(w.startupAdmitted, k)
+			if !w.startupCollectAll && len(w.startupAdmitted) == 0 {
+				w.startupAdmitted = nil
+			}
 			if scanned && ctx.Err() == nil {
 				delete(w.startupBackfillPending, k)
 			}
@@ -1043,6 +1049,9 @@ func (w *Watcher) recordStartupAdmission(col watchedCollection, path string) {
 	}
 	set := w.startupAdmitted[col.key()]
 	if set == nil {
+		if !w.startupCollectAll {
+			return
+		}
 		set = make(map[string]bool)
 		w.startupAdmitted[col.key()] = set
 	}
