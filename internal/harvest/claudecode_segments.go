@@ -306,6 +306,8 @@ const claudeWholeSignature = "whole"
 type claudeOwnerPlan struct {
 	workspace  string
 	msgs       []claudeCodeMessage
+	parentID   string
+	agentID    string
 	provenance *claudeProvenance
 	// signature identifies the shape of this owner's share (its segment line
 	// ranges, with the transcript's still-open last segment left open), not its

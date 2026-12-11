@@ -182,6 +182,28 @@ func (h *ClaudeCodeHarvester) HarvestAll(ctx context.Context, enqueuer ChunkEnqu
 			h.logger.Error().Err(err).Str("file", filePath).Msg("failed to harvest session")
 			errCount++
 		}
+		children, truncated, err := discoverClaudeSubagents(h.sessionDir, strings.TrimSuffix(e.Name(), ".jsonl"))
+		if err != nil {
+			h.logger.Error().Err(err).Str("file", filePath).Msg("failed to discover subagents")
+			errCount++
+			continue
+		}
+		if truncated {
+			h.logger.Warn().Str("file", filePath).Msg("subagent scan limit reached")
+		}
+		for _, child := range children {
+			if ctx.Err() != nil {
+				break
+			}
+			tally, err := h.harvestClaudeTranscript(ctx, child, filePath, enqueuer)
+			summarySuccess += tally.summary
+			summaryFallback += tally.fallback
+			skipped += tally.skipped
+			if err != nil {
+				h.logger.Error().Err(err).Str("file", child).Msg("failed to harvest subagent")
+				errCount++
+			}
+		}
 	}
 
 	harvested = summarySuccess + summaryFallback
@@ -196,10 +218,23 @@ func (h *ClaudeCodeHarvester) HarvestAll(ctx context.Context, enqueuer ChunkEnqu
 }
 
 func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile string, enqueuer ChunkEnqueuer) (harvestTally, error) {
+	return h.harvestClaudeTranscript(ctx, sessionFile, "", enqueuer)
+}
+
+func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessionFile, parentFile string, enqueuer ChunkEnqueuer) (harvestTally, error) {
 	// A file name is not guaranteed to be valid UTF-8. sessionFile stays raw
 	// for opening the file; the id used for the source path, title and
 	// metadata is sanitized once here so the lookup and the write agree.
 	sessionID := sanitizeID(strings.TrimSuffix(filepath.Base(sessionFile), ".jsonl"))
+	parentID, agentID := "", ""
+	if parentFile != "" {
+		if h.workspacePath == "" {
+			return harvestTally{skipped: 1}, nil
+		}
+		parentID = sanitizeID(strings.TrimSuffix(filepath.Base(parentFile), ".jsonl"))
+		agentID = sessionID
+		sessionID = parentID + "/subagent/" + agentID
+	}
 	sourcePath := "summary://claude/" + sessionID
 
 	// The presence check that decides whether a file needs any work is
@@ -216,6 +251,9 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 		}
 	}
 	stamp := claudeFileStamp(sessionFile)
+	if parentFile != "" {
+		stamp += "/" + claudeFileStamp(parentFile)
+	}
 	if h.workspacePath != "" {
 		if owners, ok := h.processed.unchanged(sessionFile, stamp); ok {
 			if tally, done, err := h.skipIfOwnersPresent(ctx, owners, sessionID, sourcePath); err != nil || done {
@@ -232,7 +270,26 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 	if len(msgs) == 0 {
 		return harvestTally{skipped: 1}, nil
 	}
+	cacheable := true
+	if parentFile != "" {
+		needsParent := false
+		for _, msg := range msgs {
+			needsParent = needsParent || msg.Cwd == ""
+		}
+		if needsParent {
+			parent, err := parseClaudeParentStrict(parentFile)
+			if err != nil {
+				h.logger.Warn().Err(err).Str("file", parentFile).Msg("cannot attribute cwd-less subagent records from parent")
+				cacheable = false
+				parent = nil
+			}
+			msgs = h.inheritClaudeParentCwds(msgs, parent)
+		}
+	}
 	plans := h.planOwners(sessionID, msgs)
+	for i := range plans {
+		plans[i].parentID, plans[i].agentID = parentID, agentID
+	}
 	existing, err := h.sessionDocs(ctx, sourcePath)
 	if err != nil {
 		return harvestTally{}, err
@@ -288,7 +345,9 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 	for _, plan := range plans {
 		owners = append(owners, plan.workspace)
 	}
-	h.processed.record(sessionFile, stamp, owners)
+	if cacheable {
+		h.processed.record(sessionFile, stamp, owners)
+	}
 	return tally, nil
 }
 
@@ -598,6 +657,9 @@ func (h *ClaudeCodeHarvester) prepareOwnerPlan(ctx context.Context, sessionID, s
 		}
 	}
 	ticketTags := sessionTicketTags(md, branch)
+	if plan.parentID != "" {
+		ticketTags = append(ticketTags, "parent-session:"+plan.parentID, "agent:"+plan.agentID)
+	}
 	if plan.signature != "" {
 		ticketTags = append(ticketTags, claudeSignatureTag(plan.signature))
 	}
@@ -622,7 +684,7 @@ func (h *ClaudeCodeHarvester) prepareOwnerPlan(ctx context.Context, sessionID, s
 		}}
 	}
 
-	if h.summarizer == nil {
+	if h.summarizer == nil || plan.parentID != "" {
 		return rawWrite(harvestFallback), nil
 	}
 	smeta := sanitizeSummaryMeta(SummaryMeta{
@@ -754,6 +816,10 @@ func (h *ClaudeCodeHarvester) writeRawFallbackTx(
 		"session_id":    sessionID,
 		"message_count": len(plan.msgs),
 		"fallback":      true,
+	}
+	if plan.parentID != "" {
+		metadata["parent_session_id"] = plan.parentID
+		metadata["agent_id"] = plan.agentID
 	}
 	if plan.provenance != nil {
 		metadata["segmentation"] = plan.provenance
@@ -917,11 +983,36 @@ func (m *claudeCodeMessage) extractText() string {
 // parseJSONLFile reads a Claude Code JSONL session file and returns the messages.
 // Invalid lines are skipped with no error (log + continue pattern).
 func parseJSONLFile(path string) ([]claudeCodeMessage, error) {
+	return parseClaudeJSONL(path, false)
+}
+
+func parseClaudeParentStrict(path string) ([]claudeCodeMessage, error) {
+	return parseClaudeJSONL(path, true)
+}
+
+func parseClaudeJSONL(path string, strict bool) ([]claudeCodeMessage, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	var parentInfo os.FileInfo
+	if strict {
+		info, err := f.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("stat parent JSONL: %w", err)
+		}
+		parentInfo = info
+		if info.Size() > 0 {
+			var last [1]byte
+			if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+				return nil, fmt.Errorf("read parent JSONL tail: %w", err)
+			}
+			if last[0] != '\n' {
+				return nil, fmt.Errorf("incomplete parent JSONL: missing final newline")
+			}
+		}
+	}
 
 	var msgs []claudeCodeMessage
 	scanner := bufio.NewScanner(f)
@@ -936,9 +1027,15 @@ func parseJSONLFile(path string) ([]claudeCodeMessage, error) {
 		}
 		var msg claudeCodeMessage
 		if err := json.Unmarshal(line, &msg); err != nil {
+			if strict {
+				return nil, fmt.Errorf("invalid parent JSONL line %d: %w", lineNo, err)
+			}
 			continue // skip invalid lines
 		}
 		if msg.Type == "" {
+			if strict {
+				return nil, fmt.Errorf("invalid parent JSONL line %d: missing type", lineNo)
+			}
 			continue
 		}
 		msg.line = lineNo
@@ -947,6 +1044,15 @@ func parseJSONLFile(path string) ([]claudeCodeMessage, error) {
 
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan JSONL: %w", err)
+	}
+	if strict {
+		info, err := f.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("restat parent JSONL: %w", err)
+		}
+		if info.Size() != parentInfo.Size() || !info.ModTime().Equal(parentInfo.ModTime()) {
+			return nil, fmt.Errorf("parent JSONL changed while parsing")
+		}
 	}
 
 	return msgs, nil
