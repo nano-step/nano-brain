@@ -6,8 +6,9 @@ export GOFLAGS=-buildvcs=false
 export NANO_BRAIN_DATABASE_URL="postgres://nanobrain:nanobrain@localhost:5432/nanobrain_test?sslmode=disable"
 export NANO_BRAIN_FLOW_ENABLED=true
 export NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1
-export NANO_BRAIN_SERVER_PORT=3199
-PORT=3199
+export NANO_BRAIN_SERVER_PORT=${SMOKE_PORT:-3199}
+export NANO_BRAIN_SERVER_HOST=127.0.0.1
+PORT=${SMOKE_PORT:-3199}
 BASE="http://localhost:$PORT"
 WS_DIR="$(mktemp -d)/express-mounts-fixture"
 fail=0

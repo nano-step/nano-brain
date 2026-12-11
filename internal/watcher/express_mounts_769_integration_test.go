@@ -651,3 +651,38 @@ func TestExpressMountFreshWorkspaceSkipsUpgradePass(t *testing.T) {
 		t.Error("a rescan that skipped unchanged files cannot prove completeness, so the upgrade must still run")
 	}
 }
+
+func TestExpressMountOversizedFileKeepsUpgradePassForStaleRoutes(t *testing.T) {
+	var buf bytes.Buffer
+	f := newMountFixture(t, map[string]string{
+		"api/package.json": mountOnlyFiles["api/package.json"],
+		"api/app.js":       "import express from 'express';\nconst app = express();\napp.get('/old', getOld);\n",
+	}, zerolog.New(&buf))
+	ctx := context.Background()
+	hasRoute := func(key string) bool {
+		for _, e := range workspaceEdges(t, f.q, f.ws) {
+			if e.Kind == graph.EdgeHTTP && e.SourceNode == key {
+				return true
+			}
+		}
+		return false
+	}
+	f.w.processAll(ctx)
+	if !hasRoute("GET /old") {
+		t.Fatal("setup: the first scan must index GET /old")
+	}
+
+	deleteMountState(t, f.db, f.ws, "TRUE")
+	writeFixture(t, f.root, map[string]string{
+		"api/app.js":    "import express from 'express';\nconst app = express();\napp.get('/new', getNew);\n// " + strings.Repeat("x", 1<<20) + "\n",
+		"api/routes.js": "import express from 'express';\nconst router = express.Router();\nrouter.get('/added', getAdded);\nexport default router;\n",
+	})
+	buf.Reset()
+	f.w.processAll(ctx)
+	if !strings.Contains(buf.String(), "re-extracting graph edges for the Express extraction upgrade") {
+		t.Error("a scan that skipped an oversized file cannot prove completeness, so the upgrade pass must run")
+	}
+	if hasRoute("GET /old") {
+		t.Error("the stale route of the file that grew past the size limit survived")
+	}
+}

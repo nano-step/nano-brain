@@ -1,5 +1,6 @@
-== server up on :3199 (pid 85409)
-== init: {"workspace_hash":"859a5187fae2811d4bb7403996acc0b78d82fc52a44201e897c531ff78c9a82e","root_path":"/var/folders/1g/p8cr1jz96xd483mz315j6d580000gn/T/tmp.orKieucbNy/express-mounts-fixture","name":"express-mounts-fixture","agents_snippet":"## nano-brain Access\n\nnano-brain workspace: 859a5187fae2811d4bb7403996acc0b78d82fc52a44201e897c531ff78c9a82e\nnano-brain is accessed via CLI: `npx nano-brain \u003ccommand\u003e`."}
+# run with SMOKE_PORT=3198 because another worker's server held :3199
+== server up on :3198 (pid 28983)
+== init: {"workspace_hash":"05eb9c14f95ecbea62c24c7f99a944b63be3ace2ee0b6f8ca71e3bc6c214f7d8","root_path":"/var/folders/1g/p8cr1jz96xd483mz315j6d580000gn/T/tmp.ZJEDlwBEnY/express-mounts-fixture","name":"express-mounts-fixture","agents_snippet":"## nano-brain Access\n\nnano-brain workspace: 05eb9c14f95ecbea62c24c7f99a944b63be3ace2ee0b6f8ca71e3bc6c214f7d8\nnano-brain is accessed via CLI: `npx nano-brain \u003ccommand\u003e`."}
 == waiting for the watcher to index
 == 1. distinct routes, own handler only
 {"entry":"GET /api/v1/items/data","handlers":["api/routes/items.js::getItemsData"]}
@@ -22,7 +23,7 @@ PASS  caller flow reaches handler
 {"found":true,"handlers":["getItemsData","getUserData"]}
 PASS  legacy key found
 == 6. endpoint listing hides aliased router-local keys, keeps full mounted keys
-+ curl -s -i 'http://localhost:3199/api/v1/graph/flow/endpoints?workspace=859a5187fae2811d4bb7403996acc0b78d82fc52a44201e897c531ff78c9a82e'
++ curl -s -i 'http://localhost:3198/api/v1/graph/flow/endpoints?workspace=05eb9c14f95ecbea62c24c7f99a944b63be3ace2ee0b6f8ca71e3bc6c214f7d8'
 HTTP/1.1 200 OK
 {"endpoints":[{"source":"GET /api/v1/items/data","target":"api/routes/items.js::getItemsData"},{"source":"GET /api/v1/items/:id","target":"api/routes/items.js::getItem"},{"source":"GET /api/v1/users/data","target":"api/routes/users.js::getUserData"},{"source":"USE /api/v1/items","target":"itemsRouter"},{"source":"USE /api/v1/users","target":"usersRouter"}]}
 PASS  full mounted keys listed

@@ -1348,10 +1348,11 @@ func (w *Watcher) deleteGraphRowsForFile(ctx context.Context, col watchedCollect
 
 // processFile indexes one file. It reports whether the file's graph edges are
 // known current: extracted and persisted just now, or a file full re-extraction
-// would not extract either (binary, oversized, non-regular, outside the
-// collection). A skipped unchanged file, a read or stat failure and an
-// extraction error report false, so a scan can tell whether it covered the
-// whole workspace (#775).
+// would not extract either (binary, non-regular, outside the collection). A
+// skipped unchanged file, an oversized file (its old edges stay until a full
+// re-extraction sweeps them), a read or stat failure and an extraction error
+// report false, so a scan can tell whether it covered the whole workspace
+// (#775).
 func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePath string) (edgesCurrent bool) {
 	if isBinaryExtension(filePath) {
 		w.logger.Debug().Str("file", filePath).Msg("skipping binary file (extension)")
@@ -1433,7 +1434,7 @@ func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePa
 			Int64("size", info.Size()).
 			Int64("max", w.maxFileSize).
 			Msg("file exceeds max size, skipping")
-		return true
+		return false
 	}
 
 	// Defence in depth for a leaf that is not itself a symlink. scanCollection,

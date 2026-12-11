@@ -19,7 +19,7 @@ Reviewer: implementing agent (self-review ladder only; the independent review ga
 - docs/evidence/smoke-e2e-775-express-backfill-followups.md
 
 ## Findings Summary
-- Critical: 0, Major: 0, Minor: 2
+- Critical: 0, Major: 0, Minor: 2 (plus two review findings fixed in the follow-up commit: aliased flag on an edge also served directly, and oversized files counted as current)
 - Minor: the full re-extraction pass no longer logs the per-file "graph edges extracted" info line, only the failure summary.
 - Minor: the backoff clock now starts when a failed run finishes instead of when it starts, so a long run is not retried immediately.
 
