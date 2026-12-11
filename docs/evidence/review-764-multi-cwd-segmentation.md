@@ -2,7 +2,7 @@
 
 Review Verdict: PASS
 
-Reviewer: oh-my-claudecode:code-reviewer (R88 independent reviewer, separate agent from the author)
+Reviewer: oh-my-claudecode:code-reviewer (R88 independent reviewer, a separate agent from the one that wrote the code)
 Date: 2026-12-11
 Commit reviewed: f0955d3 (branch `feat/764-multi-cwd-segmentation`)
 
