@@ -99,3 +99,64 @@ func TestExpressBackfillStaleCompletionAfterUnwatchChangesNothing(t *testing.T) 
 		t.Error("a stale completion removed the new run's entry")
 	}
 }
+
+func TestExpressBackfillStateClearedOnLastCollectionUnwatchAndReset(t *testing.T) {
+	dir := t.TempDir()
+	other := t.TempDir()
+	newWatcher := func() *Watcher {
+		w := &Watcher{collections: map[collectionKey]watchedCollection{
+			{workspaceHash: "ws", dirPath: dir}:   {workspaceHash: "ws", dirPath: dir},
+			{workspaceHash: "ws", dirPath: other}: {workspaceHash: "ws", dirPath: other},
+		}}
+		if _, ok := w.beginExpressBackfill("ws"); !ok {
+			t.Fatal("setup: begin failed")
+		}
+		return w
+	}
+
+	w := newWatcher()
+	if err := w.UnwatchCollection("ws", dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, kept := w.expressBackfill["ws"]; !kept {
+		t.Error("the workspace still has a collection, so its backoff must stay")
+	}
+	if err := w.UnwatchCollection("ws", other); err != nil {
+		t.Fatal(err)
+	}
+	if _, kept := w.expressBackfill["ws"]; kept {
+		t.Error("unwatching the last collection must drop the backoff entry")
+	}
+
+	w = newWatcher()
+	w.ResetWorkspaceState("ws")
+	if _, kept := w.expressBackfill["ws"]; kept {
+		t.Error("a workspace reset must drop the backoff entry")
+	}
+}
+
+func TestExpressBackfillStateLifecycleIsRaceFree(t *testing.T) {
+	dir := t.TempDir()
+	w := &Watcher{collections: map[collectionKey]watchedCollection{
+		{workspaceHash: "ws", dirPath: dir}: {workspaceHash: "ws", dirPath: dir},
+	}}
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			if st, ok := w.beginExpressBackfill("ws"); ok {
+				w.finishExpressBackfill("ws", st, i%2 == 0)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			w.ResetWorkspaceState("ws")
+		}()
+		go func() {
+			defer wg.Done()
+			_ = w.UnwatchCollection("ws", dir)
+		}()
+	}
+	wg.Wait()
+}

@@ -23,5 +23,11 @@ Reviewer: implementing agent (self-review ladder only; the independent review ga
 - Minor: the full re-extraction pass no longer logs the per-file "graph edges extracted" info line, only the failure summary.
 - Minor: the backoff clock now starts when a failed run finishes instead of when it starts, so a long run is not retried immediately.
 
+## Independent review follow-up
+- Major: non-UTF8 route file counted as complete (processFile now reports false) - fixed, test TestExpressMountScanWithNonUTF8RouteFileStillUpgrades.
+- Major: swallowed graph cleanup errors counted as complete (cleanupIgnoredDocument, cleanupPathPrefix, sweepMissingDocuments and sweepOrphanGraphRows now report failure) - fixed, fault-injection test TestExpressMountScanDoesNotRecordVersionAfterGraphCleanupFailure.
+- Minor: finishExpressBackfill is deferred so a recovered panic releases the guard - fixed, TestExpressMountBackfillReleasesGuardAfterPanic.
+- Minor: backoff cleared when the last collection is unwatched and on workspace reset - fixed, TestExpressBackfillStateClearedOnLastCollectionUnwatchAndReset and a race test.
+
 ## Resolution Status
 Both minor items are intended behaviour changes and are listed in the PR description. No open critical or major findings.

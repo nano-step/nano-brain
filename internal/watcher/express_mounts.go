@@ -154,7 +154,14 @@ func (w *Watcher) upgradeExpressExtraction(ctx context.Context, workspaceHash st
 	}
 
 	w.logger.Info().Str("workspace", workspaceHash).Msg("express mounts: re-extracting graph edges for the Express extraction upgrade")
+	finished := false
+	defer func() {
+		if !finished {
+			w.finishExpressBackfill(workspaceHash, st, false)
+		}
+	}()
 	res := w.reextractEdges(ctx, workspaceHash)
+	finished = true
 	next := w.finishExpressBackfill(workspaceHash, st, res.Complete)
 	if res.Complete {
 		return

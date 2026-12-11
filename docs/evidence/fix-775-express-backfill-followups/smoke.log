@@ -1,6 +1,6 @@
-# run with SMOKE_PORT=3198 because another worker's server held :3199
-== server up on :3198 (pid 28983)
-== init: {"workspace_hash":"05eb9c14f95ecbea62c24c7f99a944b63be3ace2ee0b6f8ca71e3bc6c214f7d8","root_path":"/var/folders/1g/p8cr1jz96xd483mz315j6d580000gn/T/tmp.ZJEDlwBEnY/express-mounts-fixture","name":"express-mounts-fixture","agents_snippet":"## nano-brain Access\n\nnano-brain workspace: 05eb9c14f95ecbea62c24c7f99a944b63be3ace2ee0b6f8ca71e3bc6c214f7d8\nnano-brain is accessed via CLI: `npx nano-brain \u003ccommand\u003e`."}
+# run with SMOKE_PORT=3198 because :3199 was held by another task for 9+ minutes
+== server up on :3198 (pid 67701)
+== init: {"workspace_hash":"2f08ae2b0098780e9454f899f60b59c48d05c3d823b0e98c305ac00cda347d28","root_path":"/var/folders/1g/p8cr1jz96xd483mz315j6d580000gn/T/tmp.UzUYjrMvmH/express-mounts-fixture","name":"express-mounts-fixture","agents_snippet":"## nano-brain Access\n\nnano-brain workspace: 2f08ae2b0098780e9454f899f60b59c48d05c3d823b0e98c305ac00cda347d28\nnano-brain is accessed via CLI: `npx nano-brain \u003ccommand\u003e`."}
 == waiting for the watcher to index
 == 1. distinct routes, own handler only
 {"entry":"GET /api/v1/items/data","handlers":["api/routes/items.js::getItemsData"]}
@@ -17,13 +17,13 @@ PASS  file-level impact lists callers
 [{"node":"api/routes/items.js","depth":1,"edge_type":"contains"},{"node":"GET /api/v1/items/:id","depth":1,"edge_type":"http"},{"node":"api/app.js","depth":2,"edge_type":"imports"},{"node":"GET /api/v1/items/data","depth":2,"edge_type":"imports"},{"node":"GET /api/v1/items/${id}?expand=1","depth":2,"edge_type":"reconcile"},{"node":"web/network/items.js::getItem","depth":3,"edge_type":"integration"},{"node":"web/network/items.js::getItems","depth":3,"edge_type":"integration"}]
 PASS  template caller in impact
 == 4. flow from the caller continues into the handler
-{"entry":"web/network/items.js::getItems","nodes":[{"id":"web/network/items.js::getItems","role":"entry"},{"id":"GET /api/v1/items/data","role":"integration"},{"id":"api/routes/items.js::getItemsData","role":"handler"}],"edges":[{"from":"web/network/items.js::getItems","to":"GET /api/v1/items/data","kind":"integration"},{"from":"GET /api/v1/items/data","to":"api/routes/items.js::getItemsData","kind":"http"}]}
+{"entry":"web/network/items.js::getItems","nodes":[{"id":"api/routes/items.js::getItemsData","role":"handler"},{"id":"web/network/items.js::getItems","role":"entry"},{"id":"GET /api/v1/items/data","role":"integration"}],"edges":[{"from":"web/network/items.js::getItems","to":"GET /api/v1/items/data","kind":"integration"},{"from":"GET /api/v1/items/data","to":"api/routes/items.js::getItemsData","kind":"http"}]}
 PASS  caller flow reaches handler
 == 5. router-local key still resolves (alias kept)
 {"found":true,"handlers":["getItemsData","getUserData"]}
 PASS  legacy key found
 == 6. endpoint listing hides aliased router-local keys, keeps full mounted keys
-+ curl -s -i 'http://localhost:3198/api/v1/graph/flow/endpoints?workspace=05eb9c14f95ecbea62c24c7f99a944b63be3ace2ee0b6f8ca71e3bc6c214f7d8'
++ curl -s -i 'http://localhost:3198/api/v1/graph/flow/endpoints?workspace=2f08ae2b0098780e9454f899f60b59c48d05c3d823b0e98c305ac00cda347d28'
 HTTP/1.1 200 OK
 {"endpoints":[{"source":"GET /api/v1/items/data","target":"api/routes/items.js::getItemsData"},{"source":"GET /api/v1/items/:id","target":"api/routes/items.js::getItem"},{"source":"GET /api/v1/users/data","target":"api/routes/users.js::getUserData"},{"source":"USE /api/v1/items","target":"itemsRouter"},{"source":"USE /api/v1/users","target":"usersRouter"}]}
 PASS  full mounted keys listed

@@ -364,10 +364,22 @@ func (w *Watcher) UnwatchCollection(workspaceHash, dirPath string) error {
 	if workspaceGone {
 		delete(w.contextualReextract, workspaceHash)
 		delete(w.rateLimiters, workspaceHash)
+		delete(w.expressBackfill, workspaceHash)
 	}
 
 	w.pruneWatchedDirsLocked()
 	return nil
+}
+
+// ResetWorkspaceState drops the Express backfill backoff of a workspace whose
+// index was reset, so the next pass retries without waiting out an old delay.
+func (w *Watcher) ResetWorkspaceState(workspaceHash string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.expressBackfill, workspaceHash)
 }
 
 // UnwatchWorkspace detaches every collection belonging to workspaceHash and
@@ -851,11 +863,18 @@ func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollect
 		}
 
 		if adm.ignore(path, d.IsDir()) {
+			cleaned := false
 			if d.IsDir() {
-				w.cleanupPathPrefix(ctx, col, path)
+				cleaned = w.cleanupPathPrefix(ctx, col, path)
+			} else {
+				cleaned = w.cleanupIgnoredDocument(ctx, col, path)
+			}
+			if !cleaned {
+				edgesCurrent = false
+			}
+			if d.IsDir() {
 				return filepath.SkipDir
 			}
-			w.cleanupIgnoredDocument(ctx, col, path)
 			return nil
 		}
 
@@ -887,8 +906,8 @@ func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollect
 			sweepSafe = false
 		}
 	}
-	if sweepSafe {
-		w.sweepMissingDocuments(ctx, col, seen)
+	if sweepSafe && !w.sweepMissingDocuments(ctx, col, seen) {
+		edgesCurrent = false
 	}
 
 	w.resolveRubyCrossFileCalls(ctx, col)
@@ -905,10 +924,12 @@ func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollect
 //
 // seen is purely an optimization: files the walk just reached exist, so the
 // stat is skipped. Runs only after a complete, error-free walk (enforced by
-// the caller). No-op when w.db is nil (mock-querier unit tests).
-func (w *Watcher) sweepMissingDocuments(ctx context.Context, col watchedCollection, seen map[string]bool) {
+// the caller). No-op when w.db is nil (mock-querier unit tests). It reports
+// false when it could not list the documents or remove a missing file's graph
+// rows, so a scan does not call the workspace's graph current (#775).
+func (w *Watcher) sweepMissingDocuments(ctx context.Context, col watchedCollection, seen map[string]bool) (graphClean bool) {
 	if w.db == nil {
-		return
+		return true
 	}
 
 	rows, err := w.db.QueryContext(ctx,
@@ -963,7 +984,7 @@ func (w *Watcher) sweepMissingDocuments(ctx context.Context, col watchedCollecti
 		return
 	}
 	if len(missing) == 0 {
-		return
+		return true
 	}
 
 	// Delete in batches so a workspace with tens of thousands of stale
@@ -1005,6 +1026,7 @@ func (w *Watcher) sweepMissingDocuments(ctx context.Context, col watchedCollecti
 			forms = append(forms, f)
 		}
 	}
+	graphClean = true
 	if len(forms) > 0 {
 		if _, err := w.db.ExecContext(ctx,
 			`DELETE FROM graph_edges ge
@@ -1014,11 +1036,13 @@ func (w *Watcher) sweepMissingDocuments(ctx context.Context, col watchedCollecti
 			   AND sf.node_key = ANY($2::text[])`,
 			col.workspaceHash, forms); err != nil {
 			w.logger.Warn().Err(err).Msg("sweepMissingDocuments: delete graph edges failed")
+			graphClean = false
 		}
 		if _, err := w.db.ExecContext(ctx,
 			`DELETE FROM function_flowcharts WHERE workspace_hash = $1 AND source_file = ANY($2::text[])`,
 			col.workspaceHash, forms); err != nil {
 			w.logger.Warn().Err(err).Msg("sweepMissingDocuments: delete flowcharts failed")
+			graphClean = false
 		}
 	}
 
@@ -1042,6 +1066,7 @@ func (w *Watcher) sweepMissingDocuments(ctx context.Context, col watchedCollecti
 		Int64("documents", deletedDocs).
 		Int("files", len(missingFiles)).
 		Msg("swept documents of missing files")
+	return graphClean
 }
 
 // ShouldSkipPath checks whether the given absolute path matches any of the
@@ -1064,11 +1089,11 @@ func (w *Watcher) ShouldSkipPath(collectionName, workspaceHash, absPath string, 
 // cleanupIgnoredDocument deletes any existing document+chunks for filePath,
 // then removes the entry from the file cache. Called when a file newly
 // matches .nano-brainignore or .gitignore patterns during a walk.
-func (w *Watcher) cleanupIgnoredDocument(ctx context.Context, col watchedCollection, filePath string) {
+func (w *Watcher) cleanupIgnoredDocument(ctx context.Context, col watchedCollection, filePath string) (graphClean bool) {
 	// Graph rows have no FK to documents, so remove them explicitly (issue #535).
 	// Done first — orphan edges can outlive the document, so this must run even
 	// when the document lookup below returns ErrNoRows.
-	w.deleteGraphRowsForFile(ctx, col, filePath)
+	graphClean = w.deleteGraphRowsForFile(ctx, col, filePath)
 
 	doc, err := w.queries.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
 		SourcePath:    filePath,
@@ -1076,10 +1101,10 @@ func (w *Watcher) cleanupIgnoredDocument(ctx context.Context, col watchedCollect
 	})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return
+			return graphClean
 		}
 		w.logger.Warn().Err(err).Str("file", filePath).Msg("cleanupIgnoredDocument: get document failed")
-		return
+		return graphClean
 	}
 
 	if err := w.queries.DeleteChunksByDocumentID(ctx, sqlc.DeleteChunksByDocumentIDParams{
@@ -1109,6 +1134,7 @@ func (w *Watcher) cleanupIgnoredDocument(ctx context.Context, col watchedCollect
 	w.fileCacheMu.Unlock()
 
 	w.logger.Debug().Str("file", filePath).Str("doc_id", doc.ID.String()).Msg("cleaned up document matching ignore pattern")
+	return graphClean
 }
 
 // cleanupDeletedPath deletes every document + chunks for a path that was
@@ -1258,7 +1284,7 @@ func (w *Watcher) deleteGraphRowsUnderPrefix(ctx context.Context, col watchedCol
 // cleanupPathPrefix deletes all documents+chunks whose source_path starts
 // with the given directory prefix. Called when shouldSkip matches a
 // directory — files inside are not walked individually.
-func (w *Watcher) cleanupPathPrefix(ctx context.Context, col watchedCollection, dirPath string) {
+func (w *Watcher) cleanupPathPrefix(ctx context.Context, col watchedCollection, dirPath string) (graphClean bool) {
 	prefix := filepath.Clean(dirPath) + "/"
 
 	// starts_with is a literal prefix match — LIKE would treat '_' and '%'
@@ -1284,6 +1310,7 @@ func (w *Watcher) cleanupPathPrefix(ctx context.Context, col watchedCollection, 
 	// Graph rows have no FK to documents (issue #535); sweep them under the same
 	// prefix. source_file is stored workspace-relative or absolute, so match both.
 	relPrefix := collRelFile(col.dirPath, filepath.Clean(dirPath)) + "/"
+	graphClean = true
 	if _, err := w.db.ExecContext(ctx,
 		`DELETE FROM graph_edges ge
 		 USING graph_nodes sf
@@ -1292,11 +1319,13 @@ func (w *Watcher) cleanupPathPrefix(ctx context.Context, col watchedCollection, 
 		   AND (starts_with(sf.node_key, $2) OR starts_with(sf.node_key, $3))`,
 		col.workspaceHash, prefix, relPrefix); err != nil {
 		w.logger.Warn().Err(err).Str("prefix", prefix).Msg("cleanupPathPrefix: delete graph edges failed")
+		graphClean = false
 	}
 	if _, err := w.db.ExecContext(ctx,
 		`DELETE FROM function_flowcharts WHERE workspace_hash = $1 AND (starts_with(source_file, $2) OR starts_with(source_file, $3))`,
 		col.workspaceHash, prefix, relPrefix); err != nil {
 		w.logger.Warn().Err(err).Str("prefix", prefix).Msg("cleanupPathPrefix: delete flowcharts failed")
+		graphClean = false
 	}
 
 	// Drop only this workspace's fingerprints under the prefix — a second
@@ -1312,6 +1341,7 @@ func (w *Watcher) cleanupPathPrefix(ctx context.Context, col watchedCollection, 
 		}
 	}
 	w.fileCacheMu.Unlock()
+	return graphClean
 }
 
 // deleteGraphRowsForFile removes graph_edges + function_flowcharts for a single
@@ -1319,12 +1349,13 @@ func (w *Watcher) cleanupPathPrefix(ctx context.Context, col watchedCollection, 
 // by extractAndUpsertEdges) and absolute. Best-effort: logs and continues on
 // error. Uses raw SQL (like cleanupPathPrefix) because these deletes are not on
 // the WatcherQuerier interface and run outside the extraction transaction.
-func (w *Watcher) deleteGraphRowsForFile(ctx context.Context, col watchedCollection, filePath string) {
+func (w *Watcher) deleteGraphRowsForFile(ctx context.Context, col watchedCollection, filePath string) (ok bool) {
 	if w.db == nil {
 		// The mock-querier unit tests construct a Watcher without a raw *sql.DB;
 		// graph-row deletion needs it. Production New() always supplies one.
-		return
+		return true
 	}
+	ok = true
 	relFile := collRelFile(col.dirPath, filePath)
 	forms := []string{relFile}
 	if filePath != relFile {
@@ -1338,20 +1369,23 @@ func (w *Watcher) deleteGraphRowsForFile(ctx context.Context, col watchedCollect
 		   AND sf.node_key = ANY($2::text[])`,
 		col.workspaceHash, forms); err != nil {
 		w.logger.Warn().Err(err).Str("file", filePath).Msg("deleteGraphRowsForFile: delete graph edges failed")
+		ok = false
 	}
 	if _, err := w.db.ExecContext(ctx,
 		`DELETE FROM function_flowcharts WHERE workspace_hash = $1 AND source_file = ANY($2::text[])`,
 		col.workspaceHash, forms); err != nil {
 		w.logger.Warn().Err(err).Str("file", filePath).Msg("deleteGraphRowsForFile: delete flowcharts failed")
+		ok = false
 	}
+	return ok
 }
 
 // processFile indexes one file. It reports whether the file's graph edges are
 // known current: extracted and persisted just now, or a file full re-extraction
-// would not extract either (binary, non-regular, outside the collection). A
-// skipped unchanged file, an oversized file (its old edges stay until a full
-// re-extraction sweeps them), a read or stat failure and an extraction error
-// report false, so a scan can tell whether it covered the whole workspace
+// would not extract either (binary extension, non-regular, outside the
+// collection). A skipped unchanged file, an oversized file or a file with
+// non-UTF8 content (their old edges stay until a full re-extraction replaces
+// them), a read or stat failure and an extraction error report false, so a scan can tell whether it covered the whole workspace
 // (#775).
 func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePath string) (edgesCurrent bool) {
 	if isBinaryExtension(filePath) {
@@ -1461,7 +1495,7 @@ func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePa
 
 	if isBinaryContent(content) {
 		w.logger.Warn().Str("file", filePath).Msg("skipping binary file (non-UTF8 content)")
-		return true
+		return false
 	}
 
 	sum := sha256.Sum256(content)
@@ -2138,14 +2172,15 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res
 		w.resolveRubyCrossFileCalls(ctx, col)
 	}
 
+	sweepOK := true
 	if sweepSafe {
-		w.sweepOrphanGraphRows(ctx, workspaceHash, admitted)
+		sweepOK = w.sweepOrphanGraphRows(ctx, workspaceHash, admitted)
 	}
 	if failedCount > 0 {
 		w.logger.Warn().Err(firstErr).Str("workspace", workspaceHash).Int("failed_files", failedCount).
 			Strs("sample", failed).Msg("graph re-extraction: some files could not be re-extracted")
 	}
-	complete := sweepSafe && failedCount == 0 && ctx.Err() == nil
+	complete := sweepSafe && sweepOK && failedCount == 0 && ctx.Err() == nil
 	if complete {
 		w.recordExpressExtraction(ctx, workspaceHash)
 	}
@@ -2171,9 +2206,9 @@ type reextractResult struct {
 // indexed file. This enforces issue #535's invariant: a file has graph rows only
 // if the document indexer would also index it. It is a no-op when admitted is
 // empty, so an empty or failed walk never wipes the graph.
-func (w *Watcher) sweepOrphanGraphRows(ctx context.Context, workspaceHash string, admitted map[string]bool) {
+func (w *Watcher) sweepOrphanGraphRows(ctx context.Context, workspaceHash string, admitted map[string]bool) (ok bool) {
 	if len(admitted) == 0 {
-		return
+		return true
 	}
 	keep := make([]string, 0, len(admitted)+1)
 	for f := range admitted {
@@ -2190,14 +2225,14 @@ func (w *Watcher) sweepOrphanGraphRows(ctx context.Context, workspaceHash string
 		workspaceHash, keep)
 	if err != nil {
 		w.logger.Warn().Err(err).Str("workspace", workspaceHash).Msg("sweep orphan graph_edges failed")
-		return
+		return false
 	}
 	cfgRes, err := w.db.ExecContext(ctx,
 		`DELETE FROM function_flowcharts WHERE workspace_hash = $1 AND source_file <> ALL($2::text[])`,
 		workspaceHash, keep)
 	if err != nil {
 		w.logger.Warn().Err(err).Str("workspace", workspaceHash).Msg("sweep orphan function_flowcharts failed")
-		return
+		return false
 	}
 
 	edges, _ := edgeRes.RowsAffected()
@@ -2209,6 +2244,7 @@ func (w *Watcher) sweepOrphanGraphRows(ctx context.Context, workspaceHash string
 			Int64("orphan_flowcharts", cfgs).
 			Msg("swept orphan graph rows")
 	}
+	return true
 }
 
 func (w *Watcher) publishFileEvent(workspace, filePath, action string) {

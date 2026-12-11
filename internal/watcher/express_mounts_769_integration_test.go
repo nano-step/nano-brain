@@ -699,3 +699,115 @@ func TestExpressMountUpgradeSkipsSymlinkToOversizedFile(t *testing.T) {
 		t.Errorf("re-extracted %d files, want 0: an oversized file was read through a small symlink", res.Count)
 	}
 }
+
+type panicExtractor struct{}
+
+func (panicExtractor) Supports(ext string) bool { return ext == ".js" }
+func (panicExtractor) ExtractEdges(string, []byte) ([]graph.Edge, error) {
+	panic("extractor panic")
+}
+
+func TestExpressMountBackfillReleasesGuardAfterPanic(t *testing.T) {
+	old := expressBackfillRetry
+	expressBackfillRetry = 0
+	t.Cleanup(func() { expressBackfillRetry = old })
+
+	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
+	f.w.WithGraphRegistry(graph.NewRegistry(panicExtractor{}), f.q)
+	func() {
+		defer func() { _ = recover() }()
+		f.w.upgradeExpressExtraction(context.Background(), f.ws)
+	}()
+	st, ok := f.w.beginExpressBackfill(f.ws)
+	if !ok {
+		t.Fatal("a recovered panic left the in-flight flag set, so the backfill can never run again")
+	}
+	if st.failures != 1 {
+		t.Errorf("the panicked run must count as a failed attempt, failures=%d", st.failures)
+	}
+}
+
+func TestExpressMountScanWithNonUTF8RouteFileStillUpgrades(t *testing.T) {
+	var buf bytes.Buffer
+	f := newMountFixture(t, map[string]string{
+		"api/package.json": mountOnlyFiles["api/package.json"],
+		"api/app.js":       "import express from 'express';\nconst app = express();\napp.get('/old', getOld);\n",
+	}, zerolog.New(&buf))
+	ctx := context.Background()
+	f.w.processAll(ctx)
+
+	deleteMountState(t, f.db, f.ws, "TRUE")
+	writeFixture(t, f.root, map[string]string{
+		"api/app.js":    "\xff\xfe\x01 not utf8\n",
+		"api/routes.js": "import express from 'express';\nconst router = express.Router();\nrouter.get('/added', getAdded);\nexport default router;\n",
+	})
+	buf.Reset()
+	f.w.processAll(ctx)
+	if !strings.Contains(buf.String(), "re-extracting graph edges for the Express extraction upgrade") {
+		t.Error("a scan that skipped a route file as binary cannot prove completeness, so the upgrade pass must run")
+	}
+}
+
+const failGraphEdgeDeletes = `
+CREATE OR REPLACE FUNCTION zz_fail_edge_delete() RETURNS trigger AS $$
+BEGIN RAISE EXCEPTION 'injected graph delete failure'; END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER zz_fail_edge_delete BEFORE DELETE ON graph_edges
+FOR EACH ROW EXECUTE FUNCTION zz_fail_edge_delete();`
+
+func TestExpressMountScanDoesNotRecordVersionAfterGraphCleanupFailure(t *testing.T) {
+	route := func(path string) string {
+		return "import express from 'express';\nconst app = express();\napp.get('" + path + "', h);\n"
+	}
+	cases := []struct {
+		name   string
+		files  map[string]string
+		change func(t *testing.T, root string)
+	}{
+		{
+			name:  "file that became ignored",
+			files: map[string]string{"api/gone.js": route("/gone")},
+			change: func(t *testing.T, root string) {
+				writeFixture(t, root, map[string]string{".gitignore": "api/gone.js\n"})
+			},
+		},
+		{
+			name:  "file deleted while stopped",
+			files: map[string]string{"api/gone.js": route("/gone")},
+			change: func(t *testing.T, root string) {
+				if err := os.Remove(filepath.Join(root, "api/gone.js")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:  "directory that became ignored",
+			files: map[string]string{"api/sub/gone.js": route("/gone")},
+			change: func(t *testing.T, root string) {
+				writeFixture(t, root, map[string]string{".gitignore": "api/sub/\n"})
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"api/package.json": mountOnlyFiles["api/package.json"]}
+			for k, v := range tc.files {
+				files[k] = v
+			}
+			f := newMountFixture(t, files, zerolog.Nop())
+			ctx := context.Background()
+			f.w.processAll(ctx)
+
+			deleteMountState(t, f.db, f.ws, "TRUE")
+			tc.change(t, f.root)
+			writeFixture(t, f.root, map[string]string{"api/fresh.js": route("/fresh")})
+			if _, err := f.db.ExecContext(ctx, failGraphEdgeDeletes); err != nil {
+				t.Fatal(err)
+			}
+			f.w.processAll(ctx)
+			if f.w.expressVersionCurrent(ctx, f.ws) {
+				t.Error("stale graph rows could not be removed, so the scan must not record the extraction version")
+			}
+		})
+	}
+}
