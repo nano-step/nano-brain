@@ -17,5 +17,6 @@ Result: no CRITICAL or HIGH findings. Every traced scenario kept a record inside
 | No tests for the cache, growth, late registration | LOW | Added (unit and integration) |
 | Per-transcript Info log every cycle | LOW | Info only when owners != 1 or records dropped, else Debug |
 | Disk summary backfill once per daemon lifetime, skipped-count meaning, session-id correlation, cache never evicted | LOW | Accepted and recorded in design.md section 9 (cache is cleared whenever the registered set changes) |
+| Devin Review on PR #780: reset workspace skipped by cache; deleted dir behind a symlink walked the link's lexical parents; same-named workspaces share a disk export folder; parent keeps child records stored before the child registered | 2 fixed, 2 accepted | Fixed with tests (owner documents verified before a cache skip; canonicalize the existing prefix then append the missing tail). Accepted and recorded in design.md section 9 |
 | K counted in records may be less than one turn | open question | Measured on real transcripts: 97.5% of cwd changes appear on a user record, so the issuing tool_use falls in the window. design.md section 9 |
 | High-level registered roots absorb unregistered projects below them | open question | Accepted, recorded in design.md section 9 |

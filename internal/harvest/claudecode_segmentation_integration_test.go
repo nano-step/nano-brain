@@ -319,3 +319,23 @@ func TestClaudeDiscoverySegmentationGrowthAndLateRegistration(t *testing.T) {
 		t.Fatalf("alpha's existing document was rewritten on growth")
 	}
 }
+
+// TestClaudeDiscoverySegmentationRestoresAfterWorkspaceReset deletes a
+// workspace's session documents (what a forced re-init does) and expects the
+// next cycle on the same discovery instance to write them back.
+func TestClaudeDiscoverySegmentationRestoresAfterWorkspaceReset(t *testing.T) {
+	f := newSegFixture(t)
+	f.write("ses_reset", segTurns(f.paths["alpha"], "rs", 3))
+	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
+		t.Fatalf("cycle 1 = %d/%d, want 1/0", harvested, errCount)
+	}
+	if _, err := f.q.DeleteDocumentByIDAndWorkspace(f.ctx, sqlc.DeleteDocumentByIDAndWorkspaceParams{
+		ID: f.doc("alpha", "ses_reset").ID, WorkspaceHash: f.hashes["alpha"]}); err != nil {
+		t.Fatal(err)
+	}
+	f.assertNoDoc("alpha", "ses_reset")
+	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
+		t.Fatalf("cycle 2 = %d/%d, want 1/0 (document restored)", harvested, errCount)
+	}
+	f.assertContent("alpha", "ses_reset", []string{"rs-q0"}, nil)
+}

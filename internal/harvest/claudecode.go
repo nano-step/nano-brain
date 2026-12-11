@@ -215,8 +215,12 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 		}
 	}
 	stamp := claudeFileStamp(sessionFile)
-	if h.workspacePath != "" && h.processed.unchanged(sessionFile, stamp) {
-		return harvestTally{skipped: 1}, nil
+	if h.workspacePath != "" {
+		if owners, ok := h.processed.unchanged(sessionFile, stamp); ok {
+			if tally, done, err := h.skipIfOwnersPresent(ctx, owners, sessionID, sourcePath); err != nil || done {
+				return tally, err
+			}
+		}
 	}
 
 	msgs, parseErr := parseJSONLFile(sessionFile)
@@ -226,7 +230,7 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 
 	plans := h.planOwners(sessionID, msgs)
 	if len(plans) == 0 {
-		h.processed.record(sessionFile, stamp)
+		h.processed.record(sessionFile, stamp, nil)
 		return harvestTally{skipped: 1}, nil
 	}
 
@@ -250,9 +254,35 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 		}
 	}
 	if firstErr == nil {
-		h.processed.record(sessionFile, stamp)
+		owners := make([]string, 0, len(plans))
+		for _, plan := range plans {
+			owners = append(owners, plan.workspace)
+		}
+		h.processed.record(sessionFile, stamp, owners)
 	}
 	return tally, firstErr
+}
+
+// skipIfOwnersPresent is the cheap path for an unchanged transcript: when every
+// workspace it was persisted to still has its document the file is skipped
+// without a parse. A missing document (a workspace reset) sends it through the
+// full path again.
+func (h *ClaudeCodeHarvester) skipIfOwnersPresent(ctx context.Context, owners []string, sessionID, sourcePath string) (harvestTally, bool, error) {
+	var tally harvestTally
+	for _, owner := range owners {
+		skip, err := h.sessionAlreadyHarvested(ctx, owner, sessionID, sourcePath)
+		if err != nil {
+			return harvestTally{}, true, err
+		}
+		if !skip {
+			return harvestTally{}, false, nil
+		}
+		tally.skipped++
+	}
+	if len(owners) == 0 {
+		tally.skipped = 1
+	}
+	return tally, true, nil
 }
 
 // planOwners decides which workspaces get which records of a transcript.

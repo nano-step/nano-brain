@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // claudeBoundaryRecords is how many conversational (user/assistant) records
@@ -59,11 +61,31 @@ func (a *cwdAttributor) ownerOf(cwd string) string {
 		return owner
 	}
 	owner := ""
-	if canonical := canonicalFilesystemPath(cwd); filepath.IsAbs(canonical) {
-		owner = a.resolve(canonical)
+	if clean := filepath.Clean(cwd); filepath.IsAbs(clean) {
+		owner = a.resolve(canonicalWithMissingTail(clean))
 	}
 	a.cache[cwd] = owner
 	return owner
+}
+
+// canonicalWithMissingTail resolves symlinks in the deepest existing prefix of
+// an absolute path and appends the missing components lexically. A cwd that
+// was deleted since the transcript was written therefore still walks up the
+// real directory tree: a symlink in its prefix leads into the link's target,
+// never back through the link's lexical parents.
+func canonicalWithMissingTail(p string) string {
+	tail := ""
+	for dir := p; ; {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			return norm.NFC.String(filepath.Join(resolved, tail))
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return norm.NFC.String(p)
+		}
+		tail = filepath.Join(filepath.Base(dir), tail)
+		dir = parent
+	}
 }
 
 // resolve walks from the cwd up to the filesystem root. The first ancestor
@@ -74,9 +96,7 @@ func (a *cwdAttributor) ownerOf(cwd string) string {
 func (a *cwdAttributor) resolve(canonical string) string {
 	for dir := canonical; ; {
 		owner, ambiguous := "", false
-		// An ancestor of a deleted cwd is only resolvable once the missing
-		// leaf is gone, so each ancestor is canonicalized on its own.
-		for _, ws := range a.roots[strings.ToLower(canonicalFilesystemPath(dir))] {
+		for _, ws := range a.roots[strings.ToLower(dir)] {
 			if !sameFilesystemPath(dir, ws.path) {
 				continue
 			}
@@ -109,11 +129,19 @@ func (a *cwdAttributor) resolve(canonical string) string {
 type claudeProcessedFiles struct {
 	mu          sync.Mutex
 	fingerprint string
-	stamp       map[string]string
+	entries     map[string]claudeProcessedEntry
+}
+
+// claudeProcessedEntry is the file stamp plus the workspaces the transcript
+// was persisted to, so a skip can first confirm those documents still exist
+// (a workspace reset deletes them without touching the transcript).
+type claudeProcessedEntry struct {
+	stamp  string
+	owners []string
 }
 
 func newClaudeProcessedFiles() *claudeProcessedFiles {
-	return &claudeProcessedFiles{stamp: make(map[string]string)}
+	return &claudeProcessedFiles{entries: make(map[string]claudeProcessedEntry)}
 }
 
 // claudeFileStamp is taken before a transcript is parsed, so records appended
@@ -136,25 +164,28 @@ func (p *claudeProcessedFiles) reset(fingerprint string) {
 	defer p.mu.Unlock()
 	if p.fingerprint != fingerprint {
 		p.fingerprint = fingerprint
-		p.stamp = make(map[string]string)
+		p.entries = make(map[string]claudeProcessedEntry)
 	}
 }
 
-func (p *claudeProcessedFiles) unchanged(path, stamp string) bool {
+// unchanged reports the owners a transcript was persisted to when its stamp
+// still matches the remembered one.
+func (p *claudeProcessedFiles) unchanged(path, stamp string) ([]string, bool) {
 	if p == nil || stamp == "" {
-		return false
+		return nil, false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.stamp[path] == stamp
+	e, ok := p.entries[path]
+	return e.owners, ok && e.stamp == stamp
 }
 
-func (p *claudeProcessedFiles) record(path, stamp string) {
+func (p *claudeProcessedFiles) record(path, stamp string, owners []string) {
 	if p == nil || stamp == "" {
 		return
 	}
 	p.mu.Lock()
-	p.stamp[path] = stamp
+	p.entries[path] = claudeProcessedEntry{stamp: stamp, owners: owners}
 	p.mu.Unlock()
 }
 
