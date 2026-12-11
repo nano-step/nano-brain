@@ -989,3 +989,43 @@ func TestExpressMountResetRemovesMarkerWrittenByRacingRun(t *testing.T) {
 		t.Error("a marker written by a run racing the reset survived it")
 	}
 }
+
+func TestExpressMountMarkerWritesAreBoundedWhenDatabaseBlocks(t *testing.T) {
+	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
+	ctx := context.Background()
+	old := expressWriteTimeout
+	expressWriteTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { expressWriteTimeout = old })
+
+	lockTx, err := f.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lockTx.Rollback() }()
+	if _, err := lockTx.ExecContext(ctx, "LOCK TABLE graph_edges IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+
+	finished := make(chan struct{})
+	go func() {
+		f.w.recordExpressExtraction(ctx, f.ws)
+		f.w.clearExpressExtraction(ctx, f.ws)
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("marker writes did not return while the table was locked")
+	}
+
+	if err := lockTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Error("a timed out write must not record the version")
+	}
+	f.w.recordExpressExtraction(ctx, f.ws)
+	if !f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Error("setup check: with the lock released the write must record the version")
+	}
+}

@@ -37,5 +37,8 @@ Reviewer: implementing agent (self-review ladder only; the independent review ga
 ## Third independent review follow-up
 - Major: the marker write raced reset - fixed: ResetWorkspaceState runs before the handler deletes data, cancels and drains the run (bounded by expressDrainTimeout), then removes the marker; the marker write is uncancellable so it either did not start or finished before the drain returns. Tests TestExpressMountResetRemovesMarkerWrittenByRacingRun (run paused between the cancel check and the write; fails without the marker removal) and TestExpressBackfillResetDrainIsBounded.
 
+## Fourth review follow-up
+- The uncancellable marker INSERT and DELETE now carry a 10s deadline (expressWriteTimeout) on top of WithoutCancel; a timed out write logs and records nothing. Test TestExpressMountMarkerWritesAreBoundedWhenDatabaseBlocks holds LOCK TABLE graph_edges from a second transaction; without the deadline it hangs past 10s and fails. The residual of a stalled write landing after a reset is tracked in #782.
+
 ## Resolution Status
 Both minor items are intended behaviour changes and are listed in the PR description. No open critical or major findings.

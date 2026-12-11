@@ -100,6 +100,11 @@ WHERE ge.workspace_id = resolve_workspace_short_id($1)
 // shorten it.
 var expressDrainTimeout = 30 * time.Second
 
+// expressWriteTimeout bounds the marker INSERT and DELETE. They ignore the
+// cancellation of the run (a reset must not abort a started INSERT) but must
+// not hang the watcher or shutdown on an unavailable database.
+var expressWriteTimeout = 10 * time.Second
+
 // beforeExpressVersionWrite is a test seam called between the cancellation
 // check and the marker write of a full re-extraction.
 var beforeExpressVersionWrite func()
@@ -114,7 +119,9 @@ func (w *Watcher) recordExpressExtraction(ctx context.Context, workspaceHash str
 		return
 	}
 	meta, _ := json.Marshal(map[string]any{"kind": expressVersionKind, "version": expressExtractionVersion})
-	if _, err := w.db.ExecContext(context.WithoutCancel(ctx), recordExpressVersionSQL,
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), expressWriteTimeout)
+	defer cancel()
+	if _, err := w.db.ExecContext(wctx, recordExpressVersionSQL,
 		workspaceHash, expressVersionFile, expressVersionFile+"::express", meta); err != nil {
 		w.logger.Warn().Err(err).Str("workspace", workspaceHash).Msg("express mounts: record extraction version failed")
 	}
@@ -126,7 +133,9 @@ func (w *Watcher) clearExpressExtraction(ctx context.Context, workspaceHash stri
 	if w.db == nil {
 		return
 	}
-	if _, err := w.db.ExecContext(ctx, clearExpressVersionSQL, workspaceHash, expressVersionFile); err != nil {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), expressWriteTimeout)
+	defer cancel()
+	if _, err := w.db.ExecContext(wctx, clearExpressVersionSQL, workspaceHash, expressVersionFile); err != nil {
 		w.logger.Warn().Err(err).Str("workspace", workspaceHash).Msg("express mounts: clear extraction version failed")
 	}
 }
