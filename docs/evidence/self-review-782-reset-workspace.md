@@ -14,8 +14,18 @@ Reviewer: implementing agent (self-review ladder only; the independent review ga
 | # | Severity | File | Description | Status |
 |---|----------|------|-------------|--------|
 | 1 | minor | internal/watcher/watcher.go | A reset waits for the slowest lease without a bound. Every lease honors its cancelled ctx or has its own deadline (expressWriteTimeout), so the wait is bounded in practice; noted in a ponytail comment. | ACCEPTED |
-| 2 | minor | internal/watcher/watcher.go | gates holds one entry per workspace hash ever leased and is not pruned on unwatch, since a lease from before the unwatch must still exclude a later reset. | ACCEPTED |
+| 2 | minor | internal/watcher/watcher.go | gates holds one entry per workspace the watcher leased (registered workspaces only, see review finding 6) and is not pruned on unwatch, since a lease from before the unwatch must still exclude a later reset. | ACCEPTED |
 | 3 | minor | internal/server/handlers/reset_workspace.go | The non-transactional path (db nil, tests only) now fails on a summarization cleanup error instead of warning, matching the tx path. | ACCEPTED |
+
+## Devin Review, cycle 1
+| # | Finding | Verdict | Action |
+|---|---------|---------|--------|
+| 1 | Queued scans undo collection renames | VALID, regression from the per-workspace regroup (the old loop resolved each key right before its scan) | Fixed: processWorkspace takes keys and resolves each under the lease; TestProcessWorkspaceScansTheCurrentRegistration |
+| 2 | Express flows not re-materialized after the mount pass | Pre-existing: flowNotify only fires from processFile on master too, for any fresh index | Not changed here; replied on the PR |
+| 3 | A reset stops the whole startup symbol backfill | VALID, regression | Fixed: only the startup ctx stops the outer loop; TestBackfillContinuesPastResetWorkspace (mutation-checked) |
+| 4 | Alias maps survive a reset | VALID (cache lifetime is pre-existing, reset is the natural refresh point) | Fixed: reset drops the alias maps of the workspace's collection roots; asserted in TestResetWorkspaceReindexesUnchangedFilesWithoutRestart (mutation-checked) |
+| 5 | Smoke script honors a dev DATABASE_URL | VALID | Fixed: the script pins DATABASE_URL to nanobrain_test; smoke rerun |
+| 6 | Unknown workspace ids keep a gate each | VALID (low) | Fixed: a reset of a workspace the watcher never leased wipes under mu without creating a gate; TestResetWorkspaceOfUnknownWorkspaceKeepsNoGate. A 404 was not an option: init --force resets before it registers |
 
 ## Summary
 - Critical: 0 found

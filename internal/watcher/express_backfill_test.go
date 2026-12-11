@@ -130,6 +130,9 @@ func TestExpressBackfillStateClearedOnLastCollectionUnwatchAndReset(t *testing.T
 	}
 
 	w = newWatcher()
+	// A backfill runs under the workspace lease, so the gate exists by now.
+	_, release := w.leaseWorkspace(context.Background(), "ws")
+	release()
 	w.finishExpressBackfill("ws", w.expressBackfill["ws"], false)
 	if err := w.ResetWorkspace(context.Background(), "ws", func(context.Context) error { return nil }); err != nil {
 		t.Fatal(err)
@@ -197,6 +200,17 @@ func TestResetWorkspaceWaitsForLeaseAndCancelsOnlyThatWorkspace(t *testing.T) {
 	defer releaseAfter()
 	if after.Err() != nil {
 		t.Error("a lease taken after the reset must not be cancelled")
+	}
+}
+
+func TestResetWorkspaceOfUnknownWorkspaceKeepsNoGate(t *testing.T) {
+	w := &Watcher{dirty: map[collectionKey]bool{}}
+	called := false
+	if err := w.ResetWorkspace(context.Background(), "unknown", func(context.Context) error { called = true; return nil }); err != nil || !called {
+		t.Fatalf("wipe must run: called=%v err=%v", called, err)
+	}
+	if len(w.gates) != 0 {
+		t.Errorf("a reset of a workspace the watcher never leased kept %d gate(s)", len(w.gates))
 	}
 }
 

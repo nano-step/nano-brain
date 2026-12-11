@@ -72,12 +72,19 @@ func TestResetWorkspaceReindexesUnchangedFilesWithoutRestart(t *testing.T) {
 	if before.docs == 0 || before.chunks == 0 || before.edges == 0 || before.flowcharts == 0 || before.cached == 0 {
 		t.Fatalf("setup: %+v", before)
 	}
+	if _, ok := f.w.aliasIndexes.Load(watchedCollection{dirPath: f.root}.withRealRoot().dirPath); !ok {
+		t.Fatal("setup: the scan did not build an alias map")
+	}
 
 	if err := f.w.ResetWorkspace(ctx, f.ws, wipeWorkspace(f.q, f.ws)); err != nil {
 		t.Fatal(err)
 	}
 	if got := countIndex(t, f, f.ws); got != (indexCounts{}) {
 		t.Fatalf("after reset: %+v, want nothing left", got)
+	}
+	realRoot := watchedCollection{dirPath: f.root}.withRealRoot().dirPath
+	if _, ok := f.w.aliasIndexes.Load(realRoot); ok {
+		t.Error("the alias map survived the reset, so a changed tsconfig alias would not be picked up")
 	}
 
 	f.w.processDirty(ctx)
@@ -171,6 +178,28 @@ func TestResetWorkspaceDrainsStalledMarkerWrite(t *testing.T) {
 	}
 	if got := countIndex(t, f, f.ws); got != (indexCounts{}) {
 		t.Errorf("a backfill stalled across the reset left %+v behind", got)
+	}
+}
+
+func TestProcessWorkspaceScansTheCurrentRegistration(t *testing.T) {
+	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
+	ctx := context.Background()
+	key := collectionKey{workspaceHash: f.ws, dirPath: f.root}
+	// The tick captured the key while the collection was still "code"; a
+	// rename re-registers it before the scan runs.
+	if err := f.w.UnwatchCollection(f.ws, f.root); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.w.WatchWithFilter("renamed", f.root, f.ws, "**/*", nil, []string{".js"}); err != nil {
+		t.Fatal(err)
+	}
+	f.w.processWorkspace(ctx, f.ws, []collectionKey{key}, false, false)
+	var oldName, newName int
+	if err := f.db.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE collection = 'code'), count(*) FILTER (WHERE collection = 'renamed') FROM documents WHERE workspace_hash = $1`, f.ws).Scan(&oldName, &newName); err != nil {
+		t.Fatal(err)
+	}
+	if oldName != 0 || newName == 0 {
+		t.Errorf("documents under the old name = %d, under the new name = %d", oldName, newName)
 	}
 }
 

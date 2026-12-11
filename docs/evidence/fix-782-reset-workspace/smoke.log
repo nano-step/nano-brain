@@ -1,5 +1,5 @@
 $ bash docs/evidence/fix-782-reset-workspace/smoke.sh   # this branch, nanobrain_test on :3199
-== server up on :3199 (pid 94340)
+== server up on :3199 (pid 13164)
 == 1. indexed (documents chunks graph_edges flowcharts)
 counts: 6 7 15 1
 endpoints: ["GET /api/v1/items/data","USE /api/v1/items"]
@@ -7,7 +7,7 @@ endpoints: ["GET /api/v1/items/data","USE /api/v1/items"]
 + curl -s -i -X POST http://localhost:3199/api/v1/reset-workspace -H 'Content-Type: application/json' -d '{"workspace":"<workspace hash>"}'
 HTTP/1.1 200 OK
 {"deleted_documents":6,"workspace":"<workspace hash>"}
-counts right after the reset (the re-index has already started): 4 5 12 0
+counts right after the reset (the re-index has already started): 3 3 5 0
 == 3. no restart, no file touched: the watcher re-indexes the unchanged files
 counts: 6 7 15 1
 endpoints: ["GET /api/v1/items/data","USE /api/v1/items"]

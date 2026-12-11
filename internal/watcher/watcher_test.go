@@ -1229,3 +1229,40 @@ func TestBackfillKeepsStaleDocsWhenSymbolUpsertFails(t *testing.T) {
 		t.Fatalf("DeleteStaleSymbolSpanDocs calls = %d, want 0: failed upserts must keep stale docs", got)
 	}
 }
+
+// TestBackfillContinuesPastResetWorkspace covers the #782 review: a reset of
+// one workspace during the startup symbol backfill stops only that
+// workspace's collection, not the collections of other workspaces.
+func TestBackfillContinuesPastResetWorkspace(t *testing.T) {
+	for i := 0; i < 8; i++ {
+		dirA, dirB := t.TempDir(), t.TempDir()
+		pathA, pathB := filepath.Join(dirA, "a.go"), filepath.Join(dirB, "b.go")
+		for _, p := range []string{pathA, pathB} {
+			if err := os.WriteFile(p, []byte("package x\n\nfunc Foo() {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mq := newMockQuerier()
+		mq.staleRows = []sqlc.ListFilesWithStaleSymbolSpansRow{{FilePath: pathA, ParentIndexed: true}, {FilePath: pathB, ParentIndexed: true}}
+		w := newTestWatcher(mq, 100, 3600)
+		w.WithSymbolRegistry(symbol.NewRegistry(fakeExtractor{ext: ".go"}))
+		if err := w.Watch("code", dirA, "a", "**/*"); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Watch("code", dirB, "b", "**/*"); err != nil {
+			t.Fatal(err)
+		}
+		w.startupAdmitted = map[collectionKey]map[string]bool{
+			{workspaceHash: "a", dirPath: dirA}: {pathA: true},
+			{workspaceHash: "b", dirPath: dirB}: {pathB: true},
+		}
+		// A reset of "a" has started: its leases are cancelled.
+		w.workspaceGate("a").cancel()
+
+		w.backfillSymbolSpans(context.Background())
+
+		if got := mq.upsertDocCalls.Load(); got == 0 {
+			t.Fatal("a reset of workspace a stopped the backfill of workspace b")
+		}
+	}
+}

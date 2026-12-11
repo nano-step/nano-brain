@@ -1,6 +1,6 @@
 # smoke:e2e evidence: #782 reset-workspace
 
-Server: `NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1 NANO_BRAIN_SERVER_PORT=3199 ./bin/nano-brain --config config.test.yml serve --unsafe-no-auth` against `nanobrain_test`. Never :3100 or `nanobrain_dev`.
+Server (DATABASE_URL and NANO_BRAIN_DATABASE_URL both pinned to nanobrain_test): `NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1 NANO_BRAIN_SERVER_PORT=3199 ./bin/nano-brain --config config.test.yml serve --unsafe-no-auth` against `nanobrain_test`. Never :3100 or `nanobrain_dev`.
 Fixture: a temp `express-app` workspace (app.js mounts an items router under /api/v1, so graph edges and a flowchart exist). Script: `smoke.sh`. Raw output: `smoke.log` (this branch) and `smoke-control-master.log` (same script on origin/master).
 
 ## Reset
@@ -16,7 +16,7 @@ HTTP/1.1 200 OK
 | Step | This branch | origin/master (control) |
 |---|---|---|
 | Indexed | 6 7 15 1 | 6 7 15 1 |
-| Right after the reset | 4 5 12 0 (the watcher was nudged and is already re-indexing) | 0 0 14 1 |
+| Right after the reset | 3 3 5 0 (the watcher was nudged and is already re-indexing) | 0 0 14 1 |
 | Settled, no restart, no file touched | 6 7 15 1 | 0 0 14 1 |
 | Pre-reset rows still present (document ids, edges and flowcharts created before the reset) | 0 0 0 | 0 14 1 |
 | Result | ALL PASS | FAILURES |

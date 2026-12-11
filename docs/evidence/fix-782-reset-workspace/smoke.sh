@@ -4,6 +4,8 @@ set -u
 cd "$(git rev-parse --show-toplevel)"
 export GOFLAGS=-buildvcs=false
 export NANO_BRAIN_DATABASE_URL="postgres://nanobrain:nanobrain@localhost:5432/nanobrain_test?sslmode=disable"
+# DATABASE_URL overrides the config file, so pin it to the test database too.
+export DATABASE_URL="$NANO_BRAIN_DATABASE_URL"
 export NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1
 export NANO_BRAIN_SERVER_PORT=3199
 export NANO_BRAIN_SERVER_HOST=127.0.0.1

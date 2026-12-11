@@ -426,16 +426,26 @@ func (w *Watcher) leaseWorkspace(parent context.Context, workspaceHash string) (
 
 // ResetWorkspace wipes a workspace's index with wipe while none of the
 // watcher's writers for it runs (#782): it cancels the workspace's scans and
-// backfill, waits for them to end and calls wipe. After a successful wipe it
-// drops the workspace's fileCache entries (other workspaces sharing the paths
-// keep theirs, #714) and watcher state. Either way it marks the workspace's
+// backfill, waits for them to end and calls wipe, which must not call back into
+// the watcher. After a successful wipe it drops the workspace's fileCache
+// entries (other workspaces sharing the paths keep theirs, #714), alias maps
+// and watcher state. Either way it marks the workspace's
 // collections dirty, so the next tick re-indexes every file. A nil watcher
 // (serve-only mode) just calls wipe.
 func (w *Watcher) ResetWorkspace(ctx context.Context, workspaceHash string, wipe func(context.Context) error) error {
 	if w == nil {
 		return wipe(ctx)
 	}
-	g := w.workspaceGate(workspaceHash)
+	w.mu.Lock()
+	g := w.gates[workspaceHash]
+	if g == nil {
+		// No lease was ever taken, so the watcher holds no state for the
+		// workspace. Wiping under mu orders any first lease or registration
+		// after the wipe without keeping a gate for an unknown workspace.
+		defer w.mu.Unlock()
+		return wipe(ctx)
+	}
+	w.mu.Unlock()
 	g.mu.Lock()
 	g.cancel()
 	g.mu.Unlock()
@@ -460,6 +470,9 @@ func (w *Watcher) ResetWorkspace(ctx context.Context, workspaceHash string, wipe
 		if err == nil {
 			delete(w.warmed, key)
 			delete(w.startupAdmitted, key)
+			// The alias map is rebuilt from the current tsconfig on next use.
+			w.aliasIndexes.Delete(key.dirPath)
+			w.aliasIndexes.Delete(w.collections[key].withRealRoot().dirPath)
 		}
 		w.dirty[key] = true
 	}
@@ -716,42 +729,49 @@ func (w *Watcher) handleFSEvent(event fsnotify.Event, debounce *time.Timer) {
 
 func (w *Watcher) processDirty(ctx context.Context) {
 	w.mu.Lock()
-	cols := make(map[string][]watchedCollection)
+	keys := make(map[string][]collectionKey)
 	for k := range w.dirty {
-		if col, ok := w.collections[k]; ok {
-			cols[k.workspaceHash] = append(cols[k.workspaceHash], col)
-		}
+		keys[k.workspaceHash] = append(keys[k.workspaceHash], k)
 	}
 	w.dirty = make(map[collectionKey]bool)
 	reextract := w.contextualReextract
 	w.contextualReextract = make(map[string]bool)
 	w.mu.Unlock()
 
-	workspaces := make([]string, 0, len(cols)+len(reextract))
-	for ws := range cols {
+	workspaces := make([]string, 0, len(keys)+len(reextract))
+	for ws := range keys {
 		workspaces = append(workspaces, ws)
 	}
 	for ws := range reextract {
-		if _, ok := cols[ws]; !ok {
+		if _, ok := keys[ws]; !ok {
 			workspaces = append(workspaces, ws)
 		}
 	}
 	sort.Strings(workspaces)
 	for _, ws := range workspaces {
-		w.processWorkspace(ctx, ws, cols[ws], reextract[ws], false)
+		w.processWorkspace(ctx, ws, keys[ws], reextract[ws], false)
 	}
 }
 
 // processWorkspace runs one tick's work for a workspace under its lease: the
-// scans of cols, a contextual re-extraction, the extraction version (when
-// record is set and every scan was complete) and then, once, the Express mount
-// pass, after all of the tick's extraction and Ruby passes.
-func (w *Watcher) processWorkspace(ctx context.Context, workspaceHash string, cols []watchedCollection, reextract, record bool) {
+// scans of the collections keys name, a contextual re-extraction, the
+// extraction version (when record is set and every scan was complete) and
+// then, once, the Express mount pass, after all of the tick's extraction and
+// Ruby passes. Each key is resolved right before its scan, so a collection
+// renamed or unwatched since the tick began is not scanned under its old
+// registration.
+func (w *Watcher) processWorkspace(ctx context.Context, workspaceHash string, keys []collectionKey, reextract, record bool) {
 	ctx, release := w.leaseWorkspace(ctx, workspaceHash)
 	defer release()
-	sort.Slice(cols, func(i, j int) bool { return cols[i].dirPath < cols[j].dirPath })
+	sort.Slice(keys, func(i, j int) bool { return keys[i].dirPath < keys[j].dirPath })
 	complete := true
-	for _, col := range cols {
+	for _, k := range keys {
+		w.mu.Lock()
+		col, ok := w.collections[k]
+		w.mu.Unlock()
+		if !ok {
+			continue
+		}
 		if !w.scanCollectionNoMounts(ctx, col) {
 			complete = false
 		}
@@ -778,19 +798,19 @@ func isContextualSourcePath(filePath string) bool {
 
 func (w *Watcher) processAll(ctx context.Context) {
 	w.mu.Lock()
-	cols := make(map[string][]watchedCollection)
-	for _, col := range w.collections {
-		cols[col.workspaceHash] = append(cols[col.workspaceHash], col)
+	keys := make(map[string][]collectionKey)
+	for k := range w.collections {
+		keys[k.workspaceHash] = append(keys[k.workspaceHash], k)
 	}
 	w.mu.Unlock()
 
-	workspaces := make([]string, 0, len(cols))
-	for ws := range cols {
+	workspaces := make([]string, 0, len(keys))
+	for ws := range keys {
 		workspaces = append(workspaces, ws)
 	}
 	sort.Strings(workspaces)
 	for _, ws := range workspaces {
-		w.processWorkspace(ctx, ws, cols[ws], false, true)
+		w.processWorkspace(ctx, ws, keys[ws], false, true)
 	}
 }
 
@@ -2046,15 +2066,16 @@ func (w *Watcher) backfillSymbolSpans(ctx context.Context) {
 	w.mu.Unlock()
 
 	for _, col := range cols {
-		if !w.backfillCollectionSymbolSpans(ctx, col) {
+		w.backfillCollectionSymbolSpans(ctx, col)
+		if ctx.Err() != nil {
 			return
 		}
 	}
 }
 
 // backfillCollectionSymbolSpans is backfillSymbolSpans for one collection,
-// under its workspace's lease. It reports false when ctx ended.
-func (w *Watcher) backfillCollectionSymbolSpans(ctx context.Context, col watchedCollection) bool {
+// under its workspace's lease. A reset of the workspace stops it early.
+func (w *Watcher) backfillCollectionSymbolSpans(ctx context.Context, col watchedCollection) {
 	ctx, release := w.leaseWorkspace(ctx, col.workspaceHash)
 	defer release()
 	col = col.withRealRoot()
@@ -2064,12 +2085,12 @@ func (w *Watcher) backfillCollectionSymbolSpans(ctx context.Context, col watched
 	})
 	if err != nil {
 		w.logger.Warn().Err(err).Str("collection", col.name).Msg("stale symbol span query failed")
-		return true
+		return
 	}
 	var repaired, removed int64
 	for _, row := range rows {
 		if ctx.Err() != nil {
-			return false
+			return
 		}
 		path := row.FilePath
 		keep := func(msg string) {
@@ -2150,7 +2171,6 @@ func (w *Watcher) backfillCollectionSymbolSpans(ctx context.Context, col watched
 			Int64("repaired", repaired).Int64("removed", removed).
 			Msg("backfilled stale symbol line spans")
 	}
-	return true
 }
 
 // deleteStaleSymbolSpanDocs removes the pre-#539 symbol docs still lacking a
