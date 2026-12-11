@@ -21,7 +21,13 @@ type ClaudeCodeDiscoveryHarvester struct {
 	logger         zerolog.Logger
 	resolveBaseDir func() []string
 	summarizer     SessionSummarizer
+	exportCleanup  exportCleanup
 	processed      *claudeProcessedFiles
+}
+
+func (h *ClaudeCodeDiscoveryHarvester) WithExportCleanup(cleanup exportCleanup) *ClaudeCodeDiscoveryHarvester {
+	h.exportCleanup = cleanup
+	return h
 }
 
 // NewClaudeCodeDiscoveryHarvester constructs a dynamic multi-root Claude
@@ -84,6 +90,7 @@ func (h *ClaudeCodeDiscoveryHarvester) HarvestAll(ctx context.Context, enqueuer 
 		leaf := NewClaudeCodeHarvesterWithWorkspacePath(h.db, h.logger, binding.leafDir, primary.Hash, primary.Path, ambiguousCwdLess).
 			withAttribution(attributor, h.processed)
 		leaf.setSummarizer(h.summarizer)
+		leaf.exportCleanup = h.exportCleanup
 		harvestedN, skippedN, errN := leaf.HarvestAll(ctx, enqueuer)
 		harvested += harvestedN
 		skipped += skippedN

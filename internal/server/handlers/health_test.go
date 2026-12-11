@@ -2,6 +2,7 @@ package handlers_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,11 +11,37 @@ import (
 	"testing"
 	"time"
 
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/labstack/echo/v4"
 	"github.com/nano-brain/nano-brain/internal/config"
 	"github.com/nano-brain/nano-brain/internal/server/handlers"
 	"github.com/rs/zerolog"
 )
+
+func TestStatusKeepsOutageDetailsWhenExportCountsUnavailable(t *testing.T) {
+	db, err := sql.Open("pgx", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	getCfg := func() (config.HarvesterConfig, config.IntervalsConfig) {
+		return config.HarvesterConfig{}, config.IntervalsConfig{}
+	}
+	h := handlers.NewHealth(&mockPool{pingErr: errors.New("offline")}, zerolog.Nop(), "test", time.Now(), nil, getCfg, nil, config.EmbeddingConfig{}, 0)
+	h.SetExportCleanupDB(db)
+	rec := httptest.NewRecorder()
+	if err := h.Status(echo.New().NewContext(httptest.NewRequest(http.MethodGet, "/api/status", nil), rec)); err != nil {
+		t.Fatal(err)
+	}
+	body := decodeJSON(t, rec.Body)
+	_, hasPending := body["export_cleanup_pending"]
+	_, hasStuck := body["export_cleanup_stuck"]
+	if rec.Code != http.StatusOK || body["pg_status"] != "unreachable" || hasPending || hasStuck {
+		t.Fatalf("code=%d status=%v", rec.Code, body)
+	}
+}
 
 type mockPool struct{ pingErr error }
 
@@ -22,10 +49,10 @@ func (m *mockPool) Ping(_ context.Context) error { return m.pingErr }
 
 type mockQueue struct{}
 
-func (m *mockQueue) Depth() int           { return 0 }
-func (m *mockQueue) Capacity() int        { return 0 }
-func (m *mockQueue) Status() string       { return "idle" }
-func (m *mockQueue) PendingCount() int64  { return 0 }
+func (m *mockQueue) Depth() int          { return 0 }
+func (m *mockQueue) Capacity() int       { return 0 }
+func (m *mockQueue) Status() string      { return "idle" }
+func (m *mockQueue) PendingCount() int64 { return 0 }
 
 type mockCounter struct {
 	count int64

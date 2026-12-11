@@ -9,14 +9,82 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/labstack/echo/v4"
+	"github.com/nano-brain/nano-brain/internal/config"
 	"github.com/nano-brain/nano-brain/internal/server/handlers"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/nano-brain/nano-brain/internal/testutil"
 	"github.com/rs/zerolog"
 )
+
+func TestStatusReportsPendingAndStuckExports(t *testing.T) {
+	pool := testutil.SetupTestDB(t)
+	db := stdlib.OpenDBFromPool(pool)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	q := sqlc.New(db)
+	const workspace = "export-status-test"
+	if _, err := q.UpsertWorkspace(ctx, sqlc.UpsertWorkspaceParams{Hash: workspace, Name: "test", Path: "/tmp/export-status-test"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO pending_export_removals(path,workspace_hash,session_id,content_sha256,stuck) VALUES('/tmp/a',$1,'s1',ARRAY['hash'],false),('/tmp/b',$1,'s2',ARRAY['hash'],true)`, workspace); err != nil {
+		t.Fatal(err)
+	}
+	health := handlers.NewHealth(pool, zerolog.Nop(), "test", time.Now(), nil, func() (config.HarvesterConfig, config.IntervalsConfig) {
+		return config.HarvesterConfig{}, config.IntervalsConfig{}
+	}, q, config.EmbeddingConfig{}, 34)
+	health.SetExportCleanupDB(db)
+	e := echo.New()
+	rec := httptest.NewRecorder()
+	if err := health.Status(e.NewContext(httptest.NewRequest(http.MethodGet, "/api/status", nil), rec)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rec.Body.String(), `"export_cleanup_pending":1`) || !strings.Contains(rec.Body.String(), `"export_cleanup_stuck":1`) {
+		t.Fatalf("status: %s", rec.Body.String())
+	}
+}
+
+func TestWorkspaceRemovalAndResetClearPendingExports(t *testing.T) {
+	for _, action := range []string{"reset", "remove"} {
+		t.Run(action, func(t *testing.T) {
+			db := stdlib.OpenDBFromPool(testutil.SetupTestDB(t))
+			t.Cleanup(func() { _ = db.Close() })
+			ctx := context.Background()
+			q := sqlc.New(db)
+			const workspace = "pending-export-test"
+			if _, err := q.UpsertWorkspace(ctx, sqlc.UpsertWorkspaceParams{Hash: workspace, Name: "test", Path: "/tmp/pending-export-test"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO pending_export_removals(path,workspace_hash,session_id,content_sha256) VALUES('/tmp/example', $1, 's1', ARRAY['hash'])`, workspace); err != nil {
+				t.Fatal(err)
+			}
+			e := echo.New()
+			var req *http.Request
+			var handler echo.HandlerFunc
+			if action == "reset" {
+				req = httptest.NewRequest(http.MethodPost, "/api/v1/reset-workspace", strings.NewReader(`{"workspace":"`+workspace+`"}`))
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				handler = handlers.ResetWorkspace(q, db, nil, zerolog.Nop())
+			} else {
+				req = httptest.NewRequest(http.MethodDelete, "/api/v1/workspaces/"+workspace, nil)
+				handler = handlers.RemoveWorkspace(q, db, nil, zerolog.Nop())
+			}
+			c := e.NewContext(req, httptest.NewRecorder())
+			c.SetParamNames("hash")
+			c.SetParamValues(workspace)
+			if err := handler(c); err != nil {
+				t.Fatal(err)
+			}
+			var count int
+			if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pending_export_removals`).Scan(&count); err != nil || count != 0 {
+				t.Fatalf("count=%d err=%v", count, err)
+			}
+		})
+	}
+}
 
 // TestRemoveWorkspaceTxCleanupFailureRollsBack covers issue #714: inside the
 // remove/reset transaction a failed summarization-cleanup statement aborts the

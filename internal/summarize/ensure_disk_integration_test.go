@@ -5,12 +5,39 @@ package summarize
 import (
 	"context"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/rs/zerolog"
 )
+
+func TestSaveUnchangedSummaryUpdatesTags(t *testing.T) {
+	db := setupExportCleanupDB(t)
+	ctx := context.Background()
+	q := sqlc.New(db)
+	const workspace = "test-ws-unchanged-tags"
+	if _, err := q.UpsertWorkspace(ctx, sqlc.UpsertWorkspaceParams{Hash: workspace, Name: "test", Path: "/tmp/unchanged-tags"}); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPersister(db, nil, false, "", zerolog.Nop())
+	meta := SessionMetadata{Source: SourceClaude, SessionID: "same-content", WorkspaceHash: workspace, Tags: []string{"harvest-sig:old"}}
+	if err := p.Save(ctx, "same summary", meta); err != nil {
+		t.Fatal(err)
+	}
+	meta.Tags = []string{"harvest-sig:new"}
+	if err := p.Save(ctx, "same summary", meta); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{SourcePath: "summary://claude/same-content", WorkspaceHash: workspace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(doc.Tags, "harvest-sig:new") || slices.Contains(doc.Tags, "harvest-sig:old") {
+		t.Fatalf("unexpected tags: %v", doc.Tags)
+	}
+}
 
 // TestEnsureSummaryOnDisk_BackfillsAndIsIdempotent verifies:
 //  1. EnsureSummaryOnDisk writes a .md file at the expected BuildDiskPath location
@@ -45,6 +72,9 @@ func TestEnsureSummaryOnDisk_BackfillsAndIsIdempotent(t *testing.T) {
 		Title:         "Claude Code Session ses-ensure-disk-001",
 		CreatedAt:     createdAt,
 		WorkspaceHash: wsHash,
+	}
+	if err := NewPersister(pgDB, nil, false, outputDir, zerolog.Nop()).Save(ctx, summaryMarkdown, meta); err != nil {
+		t.Fatal(err)
 	}
 
 	// Construct persister with writeToDisk=true.

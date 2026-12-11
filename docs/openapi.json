@@ -1476,6 +1476,12 @@
           "embedding_queue_depth": {
             "type": "integer"
           },
+          "export_cleanup_pending": {
+            "type": "integer"
+          },
+          "export_cleanup_stuck": {
+            "type": "integer"
+          },
           "harvester_status": {
             "$ref": "#/components/schemas/handlers.harvesterStatusResponse"
           },
