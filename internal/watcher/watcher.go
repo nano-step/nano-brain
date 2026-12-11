@@ -381,6 +381,7 @@ func (w *Watcher) UnwatchWorkspace(workspaceHash string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	delete(w.expressBackfill, workspaceHash)
 	for key := range w.collections {
 		if key.workspaceHash == workspaceHash {
 			delete(w.collections, key)
@@ -677,8 +678,16 @@ func (w *Watcher) processAll(ctx context.Context) {
 
 	touched := map[string]bool{}
 	for _, col := range cols {
-		w.scanCollectionNoMounts(ctx, col)
-		touched[col.workspaceHash] = true
+		complete := w.scanCollectionNoMounts(ctx, col)
+		prev, seen := touched[col.workspaceHash]
+		touched[col.workspaceHash] = complete && (!seen || prev)
+	}
+	// A workspace whose every collection was just extracted in full needs no
+	// upgrade pass: record the extraction version before the mount pass looks.
+	for ws, complete := range touched {
+		if complete {
+			w.recordExpressExtraction(ctx, ws)
+		}
 	}
 	w.resolveExpressMountsOnce(ctx, touched)
 }
@@ -807,13 +816,16 @@ func (w *Watcher) recordStartupAdmission(col watchedCollection, path string) {
 }
 
 func (w *Watcher) scanCollection(ctx context.Context, col watchedCollection) {
-	w.scanCollectionNoMounts(ctx, col)
+	_ = w.scanCollectionNoMounts(ctx, col)
 	w.resolveExpressMounts(ctx, col.workspaceHash)
 }
 
 // scanCollectionNoMounts is scanCollection without the Express mount pass, so
 // a tick that touches several collections of one workspace runs the pass once.
-func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollection) {
+// It reports whether the scan provably extracted graph edges for every file it
+// admitted: the walk finished, ctx stayed live and processFile found each
+// file's edges current (#775).
+func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollection) bool {
 	w.warmFileCacheFromDB(ctx, col)
 	col = col.withRealRoot()
 
@@ -826,6 +838,7 @@ func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollect
 	// delete their documents as false positives (issue #768).
 	seen := make(map[string]bool)
 	sweepSafe := true
+	edgesCurrent := true
 
 	err := filepath.WalkDir(col.dirPath, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -851,7 +864,9 @@ func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollect
 		} else {
 			seen[path] = true
 			w.recordStartupAdmission(col, path)
-			w.processFile(ctx, col, path)
+			if !w.processFile(ctx, col, path) {
+				edgesCurrent = false
+			}
 		}
 		return nil
 	})
@@ -877,6 +892,7 @@ func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollect
 	}
 
 	w.resolveRubyCrossFileCalls(ctx, col)
+	return edgesCurrent && sweepSafe && ctx.Err() == nil
 }
 
 // sweepMissingDocuments deletes documents (plus their chunks, synthetic symbol
@@ -1330,10 +1346,16 @@ func (w *Watcher) deleteGraphRowsForFile(ctx context.Context, col watchedCollect
 	}
 }
 
-func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePath string) {
+// processFile indexes one file. It reports whether the file's graph edges are
+// known current: extracted and persisted just now, or a file full re-extraction
+// would not extract either (binary, oversized, non-regular, outside the
+// collection). A skipped unchanged file, a read or stat failure and an
+// extraction error report false, so a scan can tell whether it covered the
+// whole workspace (#775).
+func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePath string) (edgesCurrent bool) {
 	if isBinaryExtension(filePath) {
 		w.logger.Debug().Str("file", filePath).Msg("skipping binary file (extension)")
-		return
+		return true
 	}
 
 	// Lstat first so a symlink is seen as one: its target must resolve inside
@@ -1351,13 +1373,13 @@ func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePa
 		target, statErr := os.Stat(filePath)
 		if statErr == nil && target.IsDir() {
 			w.logger.Debug().Str("file", filePath).Msg("skipping symlink to directory")
-			return
+			return true
 		}
 		if skip, purge := w.skipResolved(col, filePath); skip {
 			if purge {
 				w.cleanupIgnoredDocument(ctx, col, filePath)
 			}
-			return
+			return true
 		}
 		containmentChecked = true
 		if statErr != nil {
@@ -1368,13 +1390,13 @@ func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePa
 	}
 
 	if info.IsDir() {
-		return
+		return true
 	}
 	// A FIFO blocks the read forever; sockets and devices are not content
 	// either (#675). info is the resolved target for a symlink.
 	if !info.Mode().IsRegular() {
 		w.logger.Debug().Str("file", filePath).Msg("skipping non-regular file")
-		return
+		return true
 	}
 
 	// Re-detect frameworks when manifest files change (go.mod, package.json).
@@ -1411,7 +1433,7 @@ func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePa
 			Int64("size", info.Size()).
 			Int64("max", w.maxFileSize).
 			Msg("file exceeds max size, skipping")
-		return
+		return true
 	}
 
 	// Defence in depth for a leaf that is not itself a symlink. scanCollection,
@@ -1426,7 +1448,7 @@ func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePa
 			if purge {
 				w.cleanupIgnoredDocument(ctx, col, filePath)
 			}
-			return
+			return true
 		}
 	}
 
@@ -1438,7 +1460,7 @@ func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePa
 
 	if isBinaryContent(content) {
 		w.logger.Warn().Str("file", filePath).Msg("skipping binary file (non-UTF8 content)")
-		return
+		return true
 	}
 
 	sum := sha256.Sum256(content)
@@ -1472,7 +1494,7 @@ func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePa
 	}
 
 	if w.graphRegistry != nil {
-		w.extractAndUpsertEdges(ctx, col, filePath, content)
+		edgesCurrent = w.extractAndUpsertEdges(ctx, col, filePath, content, false) == nil
 	}
 
 	chunks := w.chunkContent(string(content), filePath)
@@ -1541,6 +1563,7 @@ func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePa
 			w.flowNotify(col.workspaceHash)
 		}
 	}
+	return edgesCurrent
 }
 
 // extractAndUpsertSymbols parses filePath for language symbols and upserts them
@@ -1652,7 +1675,11 @@ func buildEdgeMetadata(e graph.Edge) ([]byte, error) {
 	return json.Marshal(merged)
 }
 
-func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollection, filePath string, content []byte) error {
+func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollection, filePath string, content []byte, quiet bool) error {
+	log := w.logger
+	if quiet {
+		log = zerolog.Nop()
+	}
 	relPath, err := filepath.Rel(col.dirPath, filePath)
 	if err != nil {
 		relPath = filePath
@@ -1672,13 +1699,13 @@ func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollecti
 	}
 	edges, err := w.graphRegistry.ExtractEdgesForFrameworksWithImports(relFile, content, col.detectedFrameworks, ic)
 	if err != nil {
-		w.logger.Warn().Err(err).Str("file", filePath).Msg("graph edge extraction failed")
+		log.Warn().Err(err).Str("file", filePath).Msg("graph edge extraction failed")
 		return fmt.Errorf("extract graph edges for %s: %w", filePath, err)
 	}
 
 	tx, err := w.db.BeginTx(ctx, nil)
 	if err != nil {
-		w.logger.Warn().Err(err).Str("file", filePath).Msg("graph tx begin failed")
+		log.Warn().Err(err).Str("file", filePath).Msg("graph tx begin failed")
 		return fmt.Errorf("begin graph tx for %s: %w", filePath, err)
 	}
 	defer tx.Rollback() //nolint:errcheck
@@ -1689,7 +1716,7 @@ func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollecti
 			WorkspaceHash: col.workspaceHash,
 			SourceFile:    sf,
 		}); err != nil {
-			w.logger.Warn().Err(err).Str("file", filePath).Msg("graph edge delete failed")
+			log.Warn().Err(err).Str("file", filePath).Msg("graph edge delete failed")
 			return fmt.Errorf("delete graph edges for %s: %w", filePath, err)
 		}
 	}
@@ -1704,17 +1731,17 @@ func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollecti
 			SourceFile:    e.SourceFile,
 			Metadata:      meta,
 		}); err != nil {
-			w.logger.Warn().Err(err).Str("edge", e.SourceNode+"->"+e.TargetNode).Msg("graph edge upsert failed, rolling back")
+			log.Warn().Err(err).Str("edge", e.SourceNode+"->"+e.TargetNode).Msg("graph edge upsert failed, rolling back")
 			return fmt.Errorf("upsert graph edge for %s: %w", filePath, err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		w.logger.Warn().Err(err).Str("file", filePath).Msg("graph tx commit failed")
+		log.Warn().Err(err).Str("file", filePath).Msg("graph tx commit failed")
 		return fmt.Errorf("commit graph edges for %s: %w", filePath, err)
 	}
 
-	w.logger.Info().
+	log.Info().
 		Str("file", filePath).
 		Int("edges", len(edges)).
 		Msg("graph edges extracted")
@@ -2021,7 +2048,18 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res
 	w.mu.Unlock()
 
 	count := 0
+	failedCount := 0
 	var failed []string
+	var firstErr error
+	fail := func(path string, err error) {
+		failedCount++
+		if len(failed) < maxReextractFailureSample {
+			failed = append(failed, path)
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 	admitted := make(map[string]bool)
 	sweepSafe := true
 	for _, col := range cols {
@@ -2037,7 +2075,7 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res
 				// still returns nil overall. Disable the sweep for this run so those
 				// files' existing graph rows are not deleted as false orphans.
 				sweepSafe = false
-				failed = append(failed, path)
+				fail(path, err)
 				return nil
 			}
 			if adm.ignore(path, d.IsDir()) {
@@ -2074,11 +2112,11 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res
 			admitted[path] = true
 			content, err := os.ReadFile(path)
 			if err != nil {
-				failed = append(failed, path)
+				fail(path, err)
 				return nil
 			}
-			if err := w.extractAndUpsertEdges(ctx, col, path, content); err != nil {
-				failed = append(failed, path)
+			if err := w.extractAndUpsertEdges(ctx, col, path, content, true); err != nil {
+				fail(path, err)
 				return nil
 			}
 			if w.graphRegistry.HasControlFlowExtractors() {
@@ -2098,20 +2136,27 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res
 	if sweepSafe {
 		w.sweepOrphanGraphRows(ctx, workspaceHash, admitted)
 	}
-	complete := sweepSafe && len(failed) == 0 && ctx.Err() == nil
+	if failedCount > 0 {
+		w.logger.Warn().Err(firstErr).Str("workspace", workspaceHash).Int("failed_files", failedCount).
+			Strs("sample", failed).Msg("graph re-extraction: some files could not be re-extracted")
+	}
+	complete := sweepSafe && failedCount == 0 && ctx.Err() == nil
 	if complete {
 		w.recordExpressExtraction(ctx, workspaceHash)
 	}
-	return reextractResult{Count: count, Complete: complete, Failed: failed}
+	return reextractResult{Count: count, Complete: complete, Failed: failed, FailedCount: failedCount}
 }
 
 // reextractResult reports a full edge re-extraction. Complete is false when a
-// file could not be read or persisted, the walk stopped early or ctx ended;
-// Failed lists the paths behind it.
+// file could not be read or persisted, the walk stopped early or ctx ended.
+// FailedCount is the total number of such files; Failed keeps only the first
+// maxReextractFailureSample paths, so a workspace-wide failure stays bounded
+// in memory and in the log.
 type reextractResult struct {
-	Count    int
-	Complete bool
-	Failed   []string
+	Count       int
+	Complete    bool
+	Failed      []string
+	FailedCount int
 }
 
 // sweepOrphanGraphRows deletes graph_edges and function_flowcharts for the

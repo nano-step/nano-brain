@@ -1,0 +1,30 @@
+== server up on :3199 (pid 85409)
+== init: {"workspace_hash":"859a5187fae2811d4bb7403996acc0b78d82fc52a44201e897c531ff78c9a82e","root_path":"/var/folders/1g/p8cr1jz96xd483mz315j6d580000gn/T/tmp.orKieucbNy/express-mounts-fixture","name":"express-mounts-fixture","agents_snippet":"## nano-brain Access\n\nnano-brain workspace: 859a5187fae2811d4bb7403996acc0b78d82fc52a44201e897c531ff78c9a82e\nnano-brain is accessed via CLI: `npx nano-brain \u003ccommand\u003e`."}
+== waiting for the watcher to index
+== 1. distinct routes, own handler only
+{"entry":"GET /api/v1/items/data","handlers":["api/routes/items.js::getItemsData"]}
+PASS  items/data handler
+{"entry":"GET /api/v1/users/data","handlers":["api/routes/users.js::getUserData"]}
+PASS  users/data handler
+== 2. memory_impact on the handler lists the frontend caller (static URL)
+[{"node":"api/routes/items.js","depth":1,"edge_type":"contains"},{"node":"GET /api/v1/items/data","depth":1,"edge_type":"http"},{"node":"api/app.js","depth":2,"edge_type":"imports"},{"node":"GET /api/v1/items/:id","depth":2,"edge_type":"imports"},{"node":"web/network/items.js::getItems","depth":2,"edge_type":"integration"},{"node":"web/network/items.js","depth":3,"edge_type":"contains"},{"node":"GET /api/v1/items/${id}?expand=1","depth":3,"edge_type":"reconcile"}]
+PASS  static caller in impact
+== 2b. memory_impact on the handler file
+[{"node":"api/app.js","depth":1,"edge_type":"imports"},{"node":"GET /api/v1/items/data","depth":1,"edge_type":"imports"},{"node":"GET /api/v1/items/:id","depth":1,"edge_type":"imports"},{"node":"web/network/items.js::getItems","depth":2,"edge_type":"integration"},{"node":"GET /api/v1/items/${id}?expand=1","depth":2,"edge_type":"reconcile"},{"node":"web/network/items.js","depth":3,"edge_type":"contains"},{"node":"web/network/items.js::getItem","depth":3,"edge_type":"integration"}]
+PASS  file-level impact lists callers
+== 3. :id route matches the template-string caller
+[{"node":"api/routes/items.js","depth":1,"edge_type":"contains"},{"node":"GET /api/v1/items/:id","depth":1,"edge_type":"http"},{"node":"api/app.js","depth":2,"edge_type":"imports"},{"node":"GET /api/v1/items/data","depth":2,"edge_type":"imports"},{"node":"GET /api/v1/items/${id}?expand=1","depth":2,"edge_type":"reconcile"},{"node":"web/network/items.js::getItem","depth":3,"edge_type":"integration"},{"node":"web/network/items.js::getItems","depth":3,"edge_type":"integration"}]
+PASS  template caller in impact
+== 4. flow from the caller continues into the handler
+{"entry":"web/network/items.js::getItems","nodes":[{"id":"web/network/items.js::getItems","role":"entry"},{"id":"GET /api/v1/items/data","role":"integration"},{"id":"api/routes/items.js::getItemsData","role":"handler"}],"edges":[{"from":"web/network/items.js::getItems","to":"GET /api/v1/items/data","kind":"integration"},{"from":"GET /api/v1/items/data","to":"api/routes/items.js::getItemsData","kind":"http"}]}
+PASS  caller flow reaches handler
+== 5. router-local key still resolves (alias kept)
+{"found":true,"handlers":["getItemsData","getUserData"]}
+PASS  legacy key found
+== 6. endpoint listing hides aliased router-local keys, keeps full mounted keys
++ curl -s -i 'http://localhost:3199/api/v1/graph/flow/endpoints?workspace=859a5187fae2811d4bb7403996acc0b78d82fc52a44201e897c531ff78c9a82e'
+HTTP/1.1 200 OK
+{"endpoints":[{"source":"GET /api/v1/items/data","target":"api/routes/items.js::getItemsData"},{"source":"GET /api/v1/items/:id","target":"api/routes/items.js::getItem"},{"source":"GET /api/v1/users/data","target":"api/routes/users.js::getUserData"},{"source":"USE /api/v1/items","target":"itemsRouter"},{"source":"USE /api/v1/users","target":"usersRouter"}]}
+PASS  full mounted keys listed
+PASS  aliased router-local keys gone
+== result: ALL PASS

@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -217,6 +218,30 @@ func TestExpressMountPrefixResolution(t *testing.T) {
 		w.resolveExpressMounts(ctx, ws)
 		if got := flowHandlers(t, workspaceEdges(t, q, ws), "GET /api/v1/items/data"); len(got) != 1 {
 			t.Errorf("backfill did not restore mounted routes: %v", got)
+		}
+	})
+
+	t.Run("endpoint listing hides aliased router-local keys", func(t *testing.T) {
+		rows, err := q.ListHTTPEndpointsByWorkspace(ctx, ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keys []string
+		for _, r := range rows {
+			keys = append(keys, r.SourceNode)
+		}
+		if containsNode(keys, "GET /data") && !containsNode(keys, "GET /api/v1/items/data") {
+			t.Fatalf("setup: mounted keys missing from %v", keys)
+		}
+		for _, k := range keys {
+			if k == "GET /data" || k == "GET /:id" || k == "GET /summary" || k == "GET /" {
+				t.Errorf("aliased router-local key %q is still listed: %v", k, keys)
+			}
+		}
+		for _, want := range []string{"GET /api/v1/items/data", "GET /api/v1/users/data", "GET /api/v1/orders/summary"} {
+			if !containsNode(keys, want) {
+				t.Errorf("full mounted key %q missing: %v", want, keys)
+			}
 		}
 	})
 
@@ -512,8 +537,8 @@ func TestExpressMountDoesNotRecordVersionAfterPersistenceFailure(t *testing.T) {
 	if f.w.expressVersionCurrent(ctx, f.ws) {
 		t.Fatal("a file whose edges could not be persisted must not let the upgrade record the extraction version")
 	}
-	if !strings.Contains(buf.String(), "express mounts: file could not be re-extracted") {
-		t.Errorf("failing path was not logged at warn level:\n%s", buf.String())
+	if !strings.Contains(buf.String(), "graph re-extraction: some files could not be re-extracted") {
+		t.Errorf("failing files were not summarised at warn level:\n%s", buf.String())
 	}
 
 	restore()
@@ -564,5 +589,65 @@ func TestExpressMountBackfillBacksOffBetweenFailures(t *testing.T) {
 	}
 	if expressBackfillDelay(3) != 4*time.Hour {
 		t.Errorf("delay after 3 failures = %v, want 4h", expressBackfillDelay(3))
+	}
+}
+
+func TestExpressMountReextractionFailureLoggingIsBounded(t *testing.T) {
+	const files = 30
+	fixture := map[string]string{
+		"api/package.json":    mountOnlyFiles["api/package.json"],
+		"api/app.js":          mountOnlyFiles["api/app.js"],
+		"api/routes/items.js": mountOnlyFiles["api/routes/items.js"],
+	}
+	for i := 0; i < files; i++ {
+		fixture[fmt.Sprintf("api/routes/r%02d.js", i)] = mountOnlyFiles["api/routes/index.js"]
+	}
+	var buf bytes.Buffer
+	f := newMountFixture(t, fixture, zerolog.New(&buf))
+	injectPersistenceFailure(t, f.db)
+	buf.Reset()
+
+	res := f.w.reextractEdges(context.Background(), f.ws)
+	if res.Complete || res.FailedCount != files {
+		t.Fatalf("Complete=%v FailedCount=%d, want incomplete with %d failures", res.Complete, res.FailedCount, files)
+	}
+	if len(res.Failed) != maxReextractFailureSample {
+		t.Errorf("kept %d failed paths in memory, want the first %d", len(res.Failed), maxReextractFailureSample)
+	}
+	out := buf.String()
+	for _, perFile := range []string{"graph edge upsert failed", "graph edge extraction failed", "graph tx begin failed"} {
+		if n := strings.Count(out, perFile); n != 0 {
+			t.Errorf("%d per-file %q lines during the full pass, want 0", n, perFile)
+		}
+	}
+	if n := strings.Count(out, "some files could not be re-extracted"); n != 1 {
+		t.Errorf("%d failure summaries, want exactly 1:\n%s", n, out)
+	}
+	if !strings.Contains(out, fmt.Sprintf("\"failed_files\":%d", files)) {
+		t.Errorf("summary does not carry the total failure count:\n%s", out)
+	}
+}
+
+func TestExpressMountFreshWorkspaceSkipsUpgradePass(t *testing.T) {
+	var buf bytes.Buffer
+	f := newMountFixture(t, mountOnlyFiles, zerolog.New(&buf))
+	ctx := context.Background()
+	const upgradeMsg = "re-extracting graph edges for the Express extraction upgrade"
+
+	f.w.processAll(ctx)
+	if !f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Error("a fresh scan that extracted every file must record the extraction version")
+	}
+	if strings.Contains(buf.String(), upgradeMsg) {
+		t.Errorf("fresh workspace paid an extra full re-extraction:\n%s", buf.String())
+	}
+	if got := flowHandlers(t, workspaceEdges(t, f.q, f.ws), "GET /api/x"); len(got) != 1 {
+		t.Errorf("fresh scan did not compose the mounted route: %v", got)
+	}
+
+	deleteMountState(t, f.db, f.ws, "sf.node_key = 'api/routes/index.js'")
+	f.w.processAll(ctx)
+	if !strings.Contains(buf.String(), upgradeMsg) {
+		t.Error("a rescan that skipped unchanged files cannot prove completeness, so the upgrade must still run")
 	}
 }

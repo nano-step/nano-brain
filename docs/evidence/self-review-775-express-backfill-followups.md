@@ -1,0 +1,27 @@
+## Self-Review: fix/775-express-backfill-followups
+Date: 2026-12-11
+Reviewer: implementing agent (self-review ladder only; the independent review gate is the PR review)
+
+## Actions Taken
+- Re-read the full diff against each #775 item; checked every new identifier has a caller in the diff (`beginExpressBackfill`, `finishExpressBackfill`, `maxReextractFailureSample`, `FailedCount`, the `quiet` and `edgesCurrent` values).
+- Mutation-checked each new test by undoing its change (SQL filter, version record, quiet flag, in-flight flag, unwatch delete); each test failed, then the change was restored.
+- Ran the validation ladder: build, `-race -short`, `-race -tags=integration` on `nanobrain_test`, and the smoke on :3199.
+- Grepped the diff for private workspace names and paths.
+
+## Files Changed
+- internal/watcher/express_mounts.go
+- internal/watcher/watcher.go
+- internal/storage/queries/graph.sql
+- internal/storage/sqlc/graph.sql.go (regenerated with sqlc v1.31.1)
+- internal/watcher/express_backfill_test.go
+- internal/watcher/express_mounts_769_integration_test.go
+- docs/evidence/fix-775-express-backfill-followups/
+- docs/evidence/smoke-e2e-775-express-backfill-followups.md
+
+## Findings Summary
+- Critical: 0, Major: 0, Minor: 2
+- Minor: the full re-extraction pass no longer logs the per-file "graph edges extracted" info line, only the failure summary.
+- Minor: the backoff clock now starts when a failed run finishes instead of when it starts, so a long run is not retried immediately.
+
+## Resolution Status
+Both minor items are intended behaviour changes and are listed in the PR description. No open critical or major findings.
