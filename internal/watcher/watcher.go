@@ -2166,7 +2166,15 @@ func (w *Watcher) backfillSymbolSpans(ctx context.Context) {
 // backfillCollectionSymbolSpans is backfillSymbolSpans for one collection,
 // under its workspace's lease. A reset of the workspace stops it early.
 func (w *Watcher) backfillCollectionSymbolSpans(ctx context.Context, col watchedCollection) {
-	ctx, release := w.leaseWorkspace(ctx, col.workspaceHash)
+	ctx, release, ok := w.tryLeaseWorkspace(ctx, col.workspaceHash)
+	if !ok {
+		w.mu.Lock()
+		if _, registered := w.collections[col.key()]; registered {
+			w.dirty[col.key()] = true
+		}
+		w.mu.Unlock()
+		return
+	}
 	defer release()
 	col = col.withRealRoot()
 	rows, err := w.queries.ListFilesWithStaleSymbolSpans(ctx, sqlc.ListFilesWithStaleSymbolSpansParams{

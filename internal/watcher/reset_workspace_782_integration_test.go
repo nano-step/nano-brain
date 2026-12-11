@@ -4,13 +4,137 @@ package watcher
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/nano-brain/nano-brain/internal/config"
 	"github.com/nano-brain/nano-brain/internal/graph"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
+	"github.com/nano-brain/nano-brain/internal/symbol"
 	"github.com/rs/zerolog"
 )
+
+type startupResetQuerier struct {
+	*sqlc.Queries
+	backfill chan string
+	upserts  chan sqlc.UpsertDocumentBySourcePathParams
+}
+
+func (q *startupResetQuerier) ListFilesWithStaleSymbolSpans(ctx context.Context, p sqlc.ListFilesWithStaleSymbolSpansParams) ([]sqlc.ListFilesWithStaleSymbolSpansRow, error) {
+	rows, err := q.Queries.ListFilesWithStaleSymbolSpans(ctx, p)
+	q.backfill <- p.WorkspaceHash
+	return rows, err
+}
+
+func (q *startupResetQuerier) UpsertDocumentBySourcePath(ctx context.Context, p sqlc.UpsertDocumentBySourcePathParams) (sqlc.UpsertDocumentBySourcePathRow, error) {
+	row, err := q.Queries.UpsertDocumentBySourcePath(ctx, p)
+	q.upserts <- p
+	return row, err
+}
+
+func TestRunStartupSkipsResetWorkspaceAndProcessesEvents(t *testing.T) {
+	f := newMountFixture(t, map[string]string{}, zerolog.Nop())
+	ctx := context.Background()
+	const wsA, wsB = "!startup-reset-a", "startup-reset-b"
+	dirA, dirB := t.TempDir(), t.TempDir()
+	pathA, pathB := filepath.Join(dirA, "app.js"), filepath.Join(dirB, "app.js")
+	for _, path := range []string{pathA, pathB} {
+		if err := os.WriteFile(path, []byte("function before() {}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dirA, "package.json"), []byte(`{"dependencies":{"express":"^4.0.0"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, ws := range []struct{ hash, dir string }{{wsA, dirA}, {wsB, dirB}} {
+		if _, err := f.q.UpsertWorkspace(ctx, sqlc.UpsertWorkspaceParams{Hash: ws.hash, Name: ws.hash, Path: ws.dir}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	missingPath := filepath.Join(dirA, "missing.js")
+	if _, err := f.q.UpsertDocumentBySourcePath(ctx, sqlc.UpsertDocumentBySourcePathParams{WorkspaceHash: wsA, SourcePath: missingPath, Collection: "code", Title: "missing.js", Content: "old", ContentHash: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	q := &startupResetQuerier{Queries: f.q, backfill: make(chan string, 16), upserts: make(chan sqlc.UpsertDocumentBySourcePathParams, 128)}
+	js, err := symbol.NewJavaScriptExtractor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(f.db, q, zerolog.Nop(), config.Config{Watcher: config.WatcherConfig{DebounceMs: 1, ReindexInterval: 3600}, Storage: config.StorageConfig{MaxFileSize: 1 << 20}}).WithSymbolRegistry(symbol.NewRegistry(js)).WithGraphRegistry(f.w.graphRegistry, f.q).WithFrameworkDetector(f.w.frameworkDetector)
+	for _, ws := range []struct{ hash, dir string }{{wsA, dirA}, {wsB, dirB}} {
+		if err := w.Watch("code", ws.dir, ws.hash, "**/*"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.mu.Lock()
+	keyA := collectionKey{workspaceHash: wsA, dirPath: dirA}
+	colA := w.collections[keyA]
+	colA.detectedFrameworks = []string{"express"}
+	w.collections[keyA] = colA
+	w.mu.Unlock()
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var resumeOnce sync.Once
+	resetDone := make(chan error, 1)
+	go func() {
+		defer close(resetDone)
+		resetDone <- w.ResetWorkspace(ctx, wsA, func(ctx context.Context) error { close(entered); <-resume; return wipeWorkspace(f.q, wsA)(ctx) })
+	}()
+	<-entered
+	runCtx, cancel := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() { runDone <- w.Run(runCtx) }()
+	t.Cleanup(func() { resumeOnce.Do(func() { close(resume) }); <-resetDone; cancel(); <-runDone })
+	waitFor := func(ch <-chan string, want string) {
+		t.Helper()
+		for {
+			select {
+			case got := <-ch:
+				if got == want {
+					return
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("timed out waiting for %s", want)
+			}
+		}
+	}
+	waitFor(q.backfill, wsB)
+	if _, err := f.q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{WorkspaceHash: wsA, SourcePath: missingPath}); err != nil {
+		t.Fatalf("skipped initial scan swept workspace A: %v", err)
+	}
+	if got := countIndex(t, f, wsA); got.edges != 0 {
+		t.Fatalf("skipped startup wrote graph marker: %+v", got)
+	}
+	if err := os.WriteFile(pathB, []byte("function after() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	seen := make(chan string, 1)
+	go func() {
+		for p := range q.upserts {
+			if p.WorkspaceHash == wsB && p.Title == "after" {
+				seen <- wsB
+				return
+			}
+		}
+	}()
+	waitFor(seen, wsB)
+	resumeOnce.Do(func() { close(resume) })
+	if err := <-resetDone; err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case p := <-q.upserts:
+			if p.WorkspaceHash == wsA && p.Title == "before" {
+				return
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("workspace A was not indexed after reset")
+		}
+	}
+}
 
 // wipeWorkspace is the reset handler's delete set for one workspace.
 func wipeWorkspace(q *sqlc.Queries, ws string) func(context.Context) error {

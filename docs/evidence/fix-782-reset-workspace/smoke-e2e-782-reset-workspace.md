@@ -28,3 +28,5 @@ Endpoint listing before and after the re-index on this branch: `["GET /api/v1/it
 ## Review fixes rerun
 
 The same test-only smoke script returned HTTP 200 and `{"deleted_documents":6,"workspace":"<workspace hash>"}`. Counts before reset and after the unchanged-file rescan were `6 7 15 1`; surviving pre-reset document, edge and flowchart rows were `0 0 0`. Result: `ALL PASS`.
+
+After the startup backfill fix, the same curl returned HTTP 200 and `{"deleted_documents":6,"workspace":"<workspace hash>"}`. Counts returned from `6 7 15 1` to `6 7 15 1` without restarting, with `0 0 0` pre-reset documents, edges and flowcharts surviving; result: `ALL PASS`.
