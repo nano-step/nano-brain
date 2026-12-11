@@ -72,7 +72,7 @@ func TestResetWorkspaceReindexesUnchangedFilesWithoutRestart(t *testing.T) {
 	if before.docs == 0 || before.chunks == 0 || before.edges == 0 || before.flowcharts == 0 || before.cached == 0 {
 		t.Fatalf("setup: %+v", before)
 	}
-	if _, ok := f.w.aliasIndexes.Load(watchedCollection{dirPath: f.root}.withRealRoot().dirPath); !ok {
+	if _, ok := f.w.aliasIndexes.Load(collectionKey{workspaceHash: f.ws, dirPath: watchedCollection{dirPath: f.root}.withRealRoot().dirPath}); !ok {
 		t.Fatal("setup: the scan did not build an alias map")
 	}
 
@@ -83,7 +83,7 @@ func TestResetWorkspaceReindexesUnchangedFilesWithoutRestart(t *testing.T) {
 		t.Fatalf("after reset: %+v, want nothing left", got)
 	}
 	realRoot := watchedCollection{dirPath: f.root}.withRealRoot().dirPath
-	if _, ok := f.w.aliasIndexes.Load(realRoot); ok {
+	if _, ok := f.w.aliasIndexes.Load(collectionKey{workspaceHash: f.ws, dirPath: realRoot}); ok {
 		t.Error("the alias map survived the reset, so a changed tsconfig alias would not be picked up")
 	}
 
@@ -216,12 +216,20 @@ func TestResetWorkspaceLeavesWorkspaceSharingPathsUntouched(t *testing.T) {
 	f.w.processAll(ctx)
 	seedResetFlowchart(t, f.q, other)
 	otherBefore := countIndex(t, f, other)
+	aliasKey := collectionKey{workspaceHash: other, dirPath: watchedCollection{dirPath: f.root}.withRealRoot().dirPath}
+	aliasBefore, ok := f.w.aliasIndexes.Load(aliasKey)
+	if !ok {
+		t.Fatal("other workspace alias cache missing")
+	}
 	if otherBefore.docs == 0 || otherBefore.edges == 0 || otherBefore.cached == 0 {
 		t.Fatalf("setup: %+v", otherBefore)
 	}
 
 	if err := f.w.ResetWorkspace(ctx, f.ws, wipeWorkspace(f.q, f.ws)); err != nil {
 		t.Fatal(err)
+	}
+	if aliasAfter, ok := f.w.aliasIndexes.Load(aliasKey); !ok || aliasAfter != aliasBefore {
+		t.Error("reset evicted the other workspace alias cache")
 	}
 	if got := countIndex(t, f, other); got != otherBefore {
 		t.Errorf("resetting one workspace changed the other: %+v, want %+v", got, otherBefore)
@@ -235,5 +243,67 @@ func TestResetWorkspaceLeavesWorkspaceSharingPathsUntouched(t *testing.T) {
 	f.w.mu.Unlock()
 	if got := countIndex(t, f, f.ws); got != (indexCounts{}) {
 		t.Errorf("reset workspace kept %+v", got)
+	}
+}
+
+func TestDirtyScanSkipsResetAndIndexesOtherWorkspace(t *testing.T) {
+	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
+	ctx := context.Background()
+	const blocked = "!blocked"
+	key := collectionKey{workspaceHash: blocked, dirPath: f.root}
+	f.w.mu.Lock()
+	f.w.collections[key] = watchedCollection{workspaceHash: blocked, dirPath: f.root}
+	f.w.dirty[key] = true
+	f.w.dirty[collectionKey{workspaceHash: f.ws, dirPath: f.root}] = true
+	f.w.mu.Unlock()
+	entered, resume, resetDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		resetDone <- f.w.ResetWorkspace(ctx, blocked, func(context.Context) error { close(entered); <-resume; return nil })
+	}()
+	<-entered
+	scanDone := make(chan struct{})
+	go func() { f.w.processDirty(ctx); close(scanDone) }()
+	<-scanDone
+	if got := countIndex(t, f, f.ws); got.docs == 0 {
+		t.Fatal("other workspace did not scan")
+	}
+	f.w.mu.Lock()
+	dirty := f.w.dirty[key]
+	f.w.mu.Unlock()
+	if !dirty {
+		t.Error("blocked workspace was not left dirty")
+	}
+	close(resume)
+	if err := <-resetDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnknownResetAllowsOtherRegistrationAndScan(t *testing.T) {
+	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
+	ctx := context.Background()
+	entered, resume, resetDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		resetDone <- f.w.ResetWorkspace(ctx, "unknown", func(context.Context) error { close(entered); <-resume; return nil })
+	}()
+	<-entered
+	scanDone := make(chan error, 1)
+	go func() {
+		if err := f.w.WatchWithFilter("code", f.root, f.ws, "**/*", nil, []string{".js"}); err != nil {
+			scanDone <- err
+			return
+		}
+		f.w.processAll(ctx)
+		scanDone <- nil
+	}()
+	if err := <-scanDone; err != nil {
+		t.Fatal(err)
+	}
+	if got := countIndex(t, f, f.ws); got.docs == 0 {
+		t.Fatal("other workspace did not scan")
+	}
+	close(resume)
+	if err := <-resetDone; err != nil {
+		t.Fatal(err)
 	}
 }

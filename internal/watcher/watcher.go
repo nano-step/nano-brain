@@ -109,8 +109,7 @@ type Watcher struct {
 	dispatcher        *chunker.Dispatcher
 
 	// aliasIndexes caches one *aliasIndexEntry (guarding a *graph.AliasIndex
-	// build with a sync.Once) per collection root, keyed by
-	// watchedCollection.dirPath, built lazily on first import
+	// build with a sync.Once) per workspace and collection root, built lazily on first import
 	// extraction for that collection. A single Watcher processes many
 	// collections/workspaces against a shared graphRegistry, so the alias
 	// map cannot live on the extractor instances (see G3 in
@@ -379,15 +378,15 @@ func (w *Watcher) UnwatchCollection(workspaceHash, dirPath string) error {
 // read lease for their whole run; a reset cancels the leases, waits until they
 // end and wipes the workspace while it holds the write side, so a writer
 // started before the reset cannot leave rows or a version marker behind.
-//
-// ponytail: the reset waits for the slowest lease with no bound. Every lease
-// honors its cancelled ctx or has its own deadline (expressWriteTimeout); add a
-// bound here if an extractor ever ignores ctx for long.
 type workspaceGate struct {
-	rw     sync.RWMutex
-	mu     sync.Mutex
-	ctx    context.Context
-	cancel context.CancelFunc
+	rw        sync.RWMutex
+	mu        sync.Mutex
+	ctx       context.Context
+	cancel    context.CancelFunc
+	reset     chan struct{}
+	refs      int
+	ephemeral bool
+	resetting bool
 }
 
 func (w *Watcher) workspaceGate(workspaceHash string) *workspaceGate {
@@ -398,11 +397,34 @@ func (w *Watcher) workspaceGate(workspaceHash string) *workspaceGate {
 	}
 	g := w.gates[workspaceHash]
 	if g == nil {
-		g = &workspaceGate{}
+		g = &workspaceGate{reset: make(chan struct{}, 1)}
 		g.ctx, g.cancel = context.WithCancel(context.Background())
 		w.gates[workspaceHash] = g
 	}
 	return g
+}
+
+func (w *Watcher) acquireGate(workspaceHash string, ephemeral bool) (*workspaceGate, func()) {
+	w.mu.Lock()
+	if w.gates == nil {
+		w.gates = make(map[string]*workspaceGate)
+	}
+	g := w.gates[workspaceHash]
+	if g == nil {
+		g = &workspaceGate{reset: make(chan struct{}, 1), ephemeral: ephemeral}
+		g.ctx, g.cancel = context.WithCancel(context.Background())
+		w.gates[workspaceHash] = g
+	}
+	g.refs++
+	w.mu.Unlock()
+	return g, func() {
+		w.mu.Lock()
+		g.refs--
+		if g.ephemeral && g.refs == 0 {
+			delete(w.gates, workspaceHash)
+		}
+		w.mu.Unlock()
+	}
 }
 
 // leaseWorkspace takes a read lease on workspaceHash. The returned ctx is
@@ -410,7 +432,7 @@ func (w *Watcher) workspaceGate(workspaceHash string) *workspaceGate {
 // the work ends. Leases do not nest: never take one inside another for the
 // same workspace, or a pending reset deadlocks them.
 func (w *Watcher) leaseWorkspace(parent context.Context, workspaceHash string) (context.Context, func()) {
-	g := w.workspaceGate(workspaceHash)
+	g, done := w.acquireGate(workspaceHash, false)
 	g.rw.RLock()
 	g.mu.Lock()
 	resetCtx := g.ctx
@@ -421,8 +443,28 @@ func (w *Watcher) leaseWorkspace(parent context.Context, workspaceHash string) (
 		stop()
 		cancel()
 		g.rw.RUnlock()
+		done()
 	}
 }
+
+func (w *Watcher) tryLeaseWorkspace(parent context.Context, workspaceHash string) (context.Context, func(), bool) {
+	g, done := w.acquireGate(workspaceHash, false)
+	g.mu.Lock()
+	if g.resetting || !g.rw.TryRLock() {
+		g.mu.Unlock()
+		done()
+		return nil, nil, false
+	}
+	resetCtx := g.ctx
+	g.mu.Unlock()
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(resetCtx, cancel)
+	return ctx, func() { stop(); cancel(); g.rw.RUnlock(); done() }, true
+}
+
+var ErrResetBusy = errors.New("workspace reset is busy; retry")
+
+const resetDrainTimeout = 30 * time.Second
 
 // ResetWorkspace wipes a workspace's index with wipe while none of the
 // watcher's writers for it runs (#782): it cancels the workspace's scans and
@@ -436,24 +478,47 @@ func (w *Watcher) ResetWorkspace(ctx context.Context, workspaceHash string, wipe
 	if w == nil {
 		return wipe(ctx)
 	}
-	w.mu.Lock()
-	g := w.gates[workspaceHash]
-	if g == nil {
-		// No lease was ever taken, so the watcher holds no state for the
-		// workspace. Wiping under mu orders any first lease or registration
-		// after the wipe without keeping a gate for an unknown workspace.
-		defer w.mu.Unlock()
-		return wipe(ctx)
+	g, done := w.acquireGate(workspaceHash, true)
+	defer done()
+	waitCtx, cancel := context.WithTimeout(ctx, resetDrainTimeout)
+	defer cancel()
+	select {
+	case g.reset <- struct{}{}:
+	case <-waitCtx.Done():
+		return ErrResetBusy
 	}
-	w.mu.Unlock()
+	defer func() { <-g.reset }()
 	g.mu.Lock()
+	g.resetting = true
 	g.cancel()
 	g.mu.Unlock()
-	g.rw.Lock()
+	defer func() { g.mu.Lock(); g.resetting = false; g.mu.Unlock() }()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for !g.rw.TryLock() {
+		select {
+		case <-waitCtx.Done():
+			g.mu.Lock()
+			g.ctx, g.cancel = context.WithCancel(context.Background())
+			g.mu.Unlock()
+			w.mu.Lock()
+			for key := range w.collections {
+				if key.workspaceHash == workspaceHash {
+					w.dirty[key] = true
+				}
+			}
+			w.mu.Unlock()
+			return ErrResetBusy
+		case <-ticker.C:
+		}
+	}
 	defer g.rw.Unlock()
 	g.mu.Lock()
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 	g.mu.Unlock()
+	if waitCtx.Err() != nil {
+		return ErrResetBusy
+	}
 
 	err := wipe(ctx)
 
@@ -471,8 +536,8 @@ func (w *Watcher) ResetWorkspace(ctx context.Context, workspaceHash string, wipe
 			delete(w.warmed, key)
 			delete(w.startupAdmitted, key)
 			// The alias map is rebuilt from the current tsconfig on next use.
-			w.aliasIndexes.Delete(key.dirPath)
-			w.aliasIndexes.Delete(w.collections[key].withRealRoot().dirPath)
+			w.aliasIndexes.Delete(key)
+			w.aliasIndexes.Delete(collectionKey{workspaceHash: workspaceHash, dirPath: w.collections[key].withRealRoot().dirPath})
 		}
 		w.dirty[key] = true
 	}
@@ -761,7 +826,18 @@ func (w *Watcher) processDirty(ctx context.Context) {
 // renamed or unwatched since the tick began is not scanned under its old
 // registration.
 func (w *Watcher) processWorkspace(ctx context.Context, workspaceHash string, keys []collectionKey, reextract, record bool) {
-	ctx, release := w.leaseWorkspace(ctx, workspaceHash)
+	ctx, release, ok := w.tryLeaseWorkspace(ctx, workspaceHash)
+	if !ok {
+		w.mu.Lock()
+		for _, key := range keys {
+			w.dirty[key] = true
+		}
+		if reextract {
+			w.contextualReextract[workspaceHash] = true
+		}
+		w.mu.Unlock()
+		return
+	}
 	defer release()
 	sort.Slice(keys, func(i, j int) bool { return keys[i].dirPath < keys[j].dirPath })
 	complete := true
@@ -1814,8 +1890,8 @@ type aliasIndexEntry struct {
 // building it (once) on first use via graph.BuildAliasIndex. Building walks
 // dirPath for tsconfig.json/jsconfig.json — cheap relative to the file watch
 // itself, but still only paid once per collection rather than per file.
-func (w *Watcher) aliasIndexFor(dirPath string) *graph.AliasIndex {
-	val, _ := w.aliasIndexes.LoadOrStore(dirPath, &aliasIndexEntry{})
+func (w *Watcher) aliasIndexFor(workspaceHash, dirPath string) *graph.AliasIndex {
+	val, _ := w.aliasIndexes.LoadOrStore(collectionKey{workspaceHash: workspaceHash, dirPath: dirPath}, &aliasIndexEntry{})
 	entry := val.(*aliasIndexEntry)
 	entry.once.Do(func() {
 		idx, err := graph.BuildAliasIndex(dirPath)
@@ -1852,7 +1928,7 @@ func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollecti
 	relFile := filepath.ToSlash(relPath)
 
 	ic := graph.ImportContext{
-		AliasMap: w.aliasIndexFor(col.dirPath).AliasMapFor(relFile),
+		AliasMap: w.aliasIndexFor(col.workspaceHash, col.dirPath).AliasMapFor(relFile),
 		Exists:   graph.DiskExistsChecker(col.dirPath),
 		ReadFile: func(workspaceRelPath string) ([]byte, error) {
 			p := filepath.Join(col.dirPath, filepath.FromSlash(workspaceRelPath))

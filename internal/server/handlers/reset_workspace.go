@@ -3,10 +3,12 @@ package handlers
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 
 	"github.com/labstack/echo/v4"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
+	"github.com/nano-brain/nano-brain/internal/watcher"
 	"github.com/rs/zerolog"
 )
 
@@ -98,6 +100,9 @@ func ResetWorkspace(q ResetWorkspaceQuerier, db resetWorkspaceTxBeginner, fw Wor
 			err = wipe(ctx)
 		}
 		if err != nil {
+			if errors.Is(err, watcher.ErrResetBusy) {
+				return echo.NewHTTPError(http.StatusServiceUnavailable, "workspace reset is busy; retry")
+			}
 			return err
 		}
 

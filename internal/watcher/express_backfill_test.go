@@ -2,6 +2,7 @@ package watcher
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -211,6 +212,50 @@ func TestResetWorkspaceOfUnknownWorkspaceKeepsNoGate(t *testing.T) {
 	}
 	if len(w.gates) != 0 {
 		t.Errorf("a reset of a workspace the watcher never leased kept %d gate(s)", len(w.gates))
+	}
+}
+
+func TestResetCancellationDoesNotWipeHeldLease(t *testing.T) {
+	w := &Watcher{dirty: map[collectionKey]bool{}}
+	lease, release := w.leaseWorkspace(context.Background(), "ws")
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	wiped := false
+	done := make(chan error, 1)
+	go func() { done <- w.ResetWorkspace(ctx, "ws", func(context.Context) error { wiped = true; return nil }) }()
+	<-lease.Done()
+	cancel()
+	if err := <-done; !errors.Is(err, ErrResetBusy) {
+		t.Fatalf("got %v", err)
+	}
+	if wiped {
+		t.Fatal("wipe ran while writer held the lease")
+	}
+}
+
+func TestUnknownResetDoesNotHoldWatcherMutex(t *testing.T) {
+	w := &Watcher{dirty: map[collectionKey]bool{}}
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		done <- w.ResetWorkspace(context.Background(), "unknown", func(context.Context) error { close(entered); <-release; return nil })
+	}()
+	<-entered
+	registered := make(chan struct{})
+	go func() {
+		w.mu.Lock()
+		w.collections = map[collectionKey]watchedCollection{{workspaceHash: "other"}: {workspaceHash: "other"}}
+		w.mu.Unlock()
+		close(registered)
+	}()
+	<-registered
+	_, finish, ok := w.tryLeaseWorkspace(context.Background(), "other")
+	if !ok {
+		t.Fatal("other workspace blocked")
+	}
+	finish()
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

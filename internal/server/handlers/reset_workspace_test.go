@@ -36,6 +36,27 @@ func (m *mockResetQuerier) DeleteAllFunctionFlowcharts(ctx context.Context, hash
 
 type recordingResetter struct{ wiped bool }
 
+type busyResetter struct{}
+
+func (busyResetter) ResetWorkspace(context.Context, string, func(context.Context) error) error {
+	return watcher.ErrResetBusy
+}
+
+func TestResetWorkspaceBusyReturnsServiceUnavailable(t *testing.T) {
+	q := &mockResetQuerier{}
+	e := echo.New()
+	req := httptest.NewRequest(http.MethodPost, "/reset", strings.NewReader(`{"workspace":"ws"}`))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	err := handlers.ResetWorkspace(q, nil, busyResetter{}, zerolog.Nop())(e.NewContext(req, httptest.NewRecorder()))
+	he, ok := err.(*echo.HTTPError)
+	if !ok || he.Code != http.StatusServiceUnavailable {
+		t.Fatalf("got %v, want 503", err)
+	}
+	if q.docDelCalled || q.graphDelCalled || q.flowDelCalled {
+		t.Fatal("busy reset wiped data")
+	}
+}
+
 func (r *recordingResetter) ResetWorkspace(ctx context.Context, ws string, wipe func(context.Context) error) error {
 	err := wipe(ctx)
 	r.wiped = err == nil
