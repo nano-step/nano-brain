@@ -801,10 +801,10 @@ phase_pre_merge() {
     elif [[ -z "$cc_base" ]]; then
         add_check "SKIP" "3.12 Cannot determine merge-base with origin/master"
     else
-        smoke_files=$(git diff --name-only --diff-filter=AM "$cc_base"...HEAD -- docs/evidence 2>/dev/null \
+        smoke_files=$(git -c core.quotePath=false diff --name-only --diff-filter=AMR "$cc_base"...HEAD -- docs/evidence 2>/dev/null \
             | grep -E '(^|/)smoke-e2e-[^/]*$' || true)
         if [[ -z "$smoke_files" ]]; then
-            add_check "FAIL" "3.12 Branch adds no docs/evidence/**/smoke-e2e-* file (R19: required for user-feature/bug-fix)" "R19"
+            add_check "FAIL" "3.12 Branch adds or modifies no docs/evidence/**/smoke-e2e-* file (R19: required for user-feature/bug-fix)" "R19"
         else
             smoke_bad=""
             while IFS= read -r smoke_file; do

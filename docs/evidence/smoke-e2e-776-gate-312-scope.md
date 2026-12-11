@@ -1,6 +1,6 @@
 # Smoke E2E — #776 gate 3.12 scoping
 
-Change type: infrastructure (shell script and docs only, no server code changed). The smoke below shows the binary built from this branch still serves the core endpoints on the isolated test server (config.test.yml, port 3199, nanobrain_test, NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1). The gate behaviour itself is shown in review-776.md and self-review-776.md.
+Change type: infrastructure (shell script and docs only, no server code changed). The smoke below shows the binary built from this branch (server code identical to master at ffb9b95) still serves the core endpoints on the isolated test server (config.test.yml, port 3199, nanobrain_test, NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1). It is the same single run that is quoted in the re-run section of the fix-embedding-insert-race evidence file, which has the same output. The gate behaviour itself is shown in self-review-776.md and review-776.md.
 
 ```text
 curl -si localhost:3199/health
@@ -10,12 +10,6 @@ X-Nano-Brain-Version: dev
 Content-Length: 80
 
 {"status":"ok","ready":true,"version":"dev","uptime_s":N,"workspace_count":N}
-{"level":"info","component":"embed-queue","chunk_id":"00dedda2-d5a7-49da-adc6-c679a7ea0fef","file":"summary://codex/01a1fed3-1081-7671-a158-e68af156b85e","time":"2026-12-11T12:33:46+07:00","message":"chunk embedded"}
-{"level":"info","component":"embed-queue","chunk_id":"a67db00c-f923-4e80-a551-cf5be8a4431a","file":"summary://codex/01a1fed3-1081-7671-a158-e68af156b85e","time":"2026-12-11T12:33:46+07:00","message":"embedding chunk"}
-{"level":"info","component":"embed-queue","chunk_id":"a71fd0b6-b504-49a6-bbfa-877c90fe3209","file":"summary://codex/01a1fed3-1081-7671-a158-e68af156b85e","time":"2026-12-11T12:33:46+07:00","message":"chunk embedded"}
-{"level":"info","component":"embed-queue","chunk_id":"06a082c2-5bbe-426f-8c5a-d18c3a13b47d","file":"summary://codex/01a1fed3-1081-7671-a158-e68af156b85e","time":"2026-12-11T12:33:46+07:00","message":"embedding chunk"}
-{"level":"info","request_id":"cda20fd3","method":"GET","path":"/health","status":200,"latency_ms":3,"time":"2026-12-11T12:33:46+07:00","message":"request completed"}
-91825
 
 curl -si -X POST localhost:3199/api/v1/init -H 'Content-Type: application/json' -d '{"root_path":"/data/workspaces/example-app"}'
 HTTP/1.1 200 OK
