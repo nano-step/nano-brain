@@ -141,10 +141,11 @@ type Watcher struct {
 	watchedDirs map[string]bool
 	// startupAdmitted records, per collection key, the files the initial
 	// scan admitted — set before the first processAll and released after
-	// backfillSymbolSpans, so poll ticks never grow it. A surviving file doc
+	// backfillSymbolSpans, or rebuilt for a deferred backfill. A surviving file doc
 	// does not prove a file is admitted (the walk may not have reached it),
 	// but this set does (issue #584).
-	startupAdmitted map[collectionKey]map[string]bool
+	startupAdmitted        map[collectionKey]map[string]bool
+	startupBackfillPending map[collectionKey]bool
 	// hotRegisterCh signals Run() that a workspace was registered at runtime so
 	// the dirty map should be processed without waiting for fsnotify events.
 	// Buffered=1 so WatchWithFilter never blocks. See issue #308.
@@ -342,6 +343,7 @@ func (w *Watcher) UnwatchCollection(workspaceHash, dirPath string) error {
 	delete(w.dirty, key)
 	delete(w.warmed, key)
 	delete(w.startupAdmitted, key)
+	delete(w.startupBackfillPending, key)
 
 	w.fileCacheMu.Lock()
 	for cachedPath, byWorkspace := range w.fileCache {
@@ -553,6 +555,7 @@ func (w *Watcher) ResetWorkspace(ctx context.Context, workspaceHash string, wipe
 		if err == nil {
 			delete(w.warmed, key)
 			delete(w.startupAdmitted, key)
+			delete(w.startupBackfillPending, key)
 			// The alias map is rebuilt from the current tsconfig on next use.
 			w.aliasIndexes.Delete(key)
 			w.aliasIndexes.Delete(collectionKey{workspaceHash: workspaceHash, dirPath: w.collections[key].withRealRoot().dirPath})
@@ -594,6 +597,7 @@ func (w *Watcher) UnwatchWorkspace(workspaceHash string) error {
 			delete(w.dirty, key)
 			delete(w.warmed, key)
 			delete(w.startupAdmitted, key)
+			delete(w.startupBackfillPending, key)
 		}
 	}
 
@@ -858,12 +862,31 @@ func (w *Watcher) processWorkspace(ctx context.Context, workspaceHash string, ke
 	for _, k := range keys {
 		w.mu.Lock()
 		col, ok := w.collections[k]
+		retryBackfill := w.startupBackfillPending[k]
+		if ok && retryBackfill {
+			if w.startupAdmitted == nil {
+				w.startupAdmitted = make(map[collectionKey]map[string]bool)
+			}
+			w.startupAdmitted[k] = make(map[string]bool)
+		}
 		w.mu.Unlock()
 		if !ok {
 			continue
 		}
-		if !w.scanCollectionNoMounts(ctx, col) {
+		scanned := w.scanCollectionNoMounts(ctx, col)
+		if !scanned {
 			complete = false
+		}
+		if retryBackfill {
+			if ctx.Err() == nil {
+				w.backfillCollectionSymbolSpansLeased(ctx, col)
+			}
+			w.mu.Lock()
+			delete(w.startupAdmitted, k)
+			if scanned && ctx.Err() == nil {
+				delete(w.startupBackfillPending, k)
+			}
+			w.mu.Unlock()
 		}
 	}
 	if reextract {
@@ -1008,11 +1031,10 @@ func (w *Watcher) warmFileCacheFromDB(ctx context.Context, col watchedCollection
 	w.logger.Debug().Str("collection", col.name).Int("warmed", count).Msg("warmed file cache from DB")
 }
 
-// recordStartupAdmission marks path as admitted by the initial scan so
+// recordStartupAdmission marks path as admitted by a scan so
 // backfillSymbolSpans can distinguish files the scan really processed from
 // files whose docs merely survived an unreachable subtree (issue #584).
-// No-op outside the startup pass — startupAdmitted is nil after the
-// backfill, so poll-tick scans never grow it.
+// No-op outside the startup pass and deferred backfill scans.
 func (w *Watcher) recordStartupAdmission(col watchedCollection, path string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -2171,11 +2193,19 @@ func (w *Watcher) backfillCollectionSymbolSpans(ctx context.Context, col watched
 		w.mu.Lock()
 		if _, registered := w.collections[col.key()]; registered {
 			w.dirty[col.key()] = true
+			if w.startupBackfillPending == nil {
+				w.startupBackfillPending = make(map[collectionKey]bool)
+			}
+			w.startupBackfillPending[col.key()] = true
 		}
 		w.mu.Unlock()
 		return
 	}
 	defer release()
+	w.backfillCollectionSymbolSpansLeased(ctx, col)
+}
+
+func (w *Watcher) backfillCollectionSymbolSpansLeased(ctx context.Context, col watchedCollection) {
 	col = col.withRealRoot()
 	rows, err := w.queries.ListFilesWithStaleSymbolSpans(ctx, sqlc.ListFilesWithStaleSymbolSpansParams{
 		WorkspaceHash: col.workspaceHash,
