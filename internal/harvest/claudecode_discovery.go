@@ -21,6 +21,7 @@ type ClaudeCodeDiscoveryHarvester struct {
 	logger         zerolog.Logger
 	resolveBaseDir func() []string
 	summarizer     SessionSummarizer
+	processed      *claudeProcessedFiles
 }
 
 // NewClaudeCodeDiscoveryHarvester constructs a dynamic multi-root Claude
@@ -31,6 +32,7 @@ func NewClaudeCodeDiscoveryHarvester(db *sql.DB, logger zerolog.Logger, resolveB
 		db:             db,
 		logger:         logger.With().Str("component", "claudecode-discovery-harvester").Logger(),
 		resolveBaseDir: resolveBaseDirs,
+		processed:      newClaudeProcessedFiles(),
 	}
 }
 
@@ -57,6 +59,11 @@ func (h *ClaudeCodeDiscoveryHarvester) HarvestAll(ctx context.Context, enqueuer 
 		return 0, 0, 0
 	}
 	sort.Slice(workspaces, func(i, j int) bool { return workspaces[i].Path < workspaces[j].Path })
+	registered := make([]claudeWorkspaceRef, 0, len(workspaces))
+	for _, ws := range workspaces {
+		registered = append(registered, claudeWorkspaceRef{hash: ws.Hash, path: ws.Path})
+	}
+	attributor := newCwdAttributor(registered)
 
 	for _, binding := range discoverClaudeLeafBindings(baseDirs, workspaces) {
 		if ctx.Err() != nil {
@@ -69,17 +76,17 @@ func (h *ClaudeCodeDiscoveryHarvester) HarvestAll(ctx context.Context, enqueuer 
 		sort.Slice(boundWorkspaces, func(i, j int) bool { return boundWorkspaces[i].Path < boundWorkspaces[j].Path })
 		ambiguousCwdLess := len(boundWorkspaces) > 1
 
-		for _, ws := range boundWorkspaces {
-			if ctx.Err() != nil {
-				return harvested, skipped, errCount
-			}
-			leaf := NewClaudeCodeHarvesterWithWorkspacePath(h.db, h.logger, binding.leafDir, ws.Hash, ws.Path, ambiguousCwdLess)
-			leaf.setSummarizer(h.summarizer)
-			harvestedN, skippedN, errN := leaf.HarvestAll(ctx, enqueuer)
-			harvested += harvestedN
-			skipped += skippedN
-			errCount += errN
-		}
+		// One harvester per leaf: a transcript is read once and each record
+		// goes to the registered workspace its cwd attributes to, which may be
+		// a different workspace than the one that owns the leaf.
+		primary := boundWorkspaces[0]
+		leaf := NewClaudeCodeHarvesterWithWorkspacePath(h.db, h.logger, binding.leafDir, primary.Hash, primary.Path, ambiguousCwdLess).
+			withAttribution(attributor, h.processed)
+		leaf.setSummarizer(h.summarizer)
+		harvestedN, skippedN, errN := leaf.HarvestAll(ctx, enqueuer)
+		harvested += harvestedN
+		skipped += skippedN
+		errCount += errN
 	}
 	return harvested, skipped, errCount
 }

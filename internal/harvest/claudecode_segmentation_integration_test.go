@@ -1,0 +1,274 @@
+//go:build integration
+
+package harvest
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/nano-brain/nano-brain/internal/storage"
+	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
+	"github.com/nano-brain/nano-brain/internal/testutil"
+	"github.com/rs/zerolog"
+)
+
+type segFixture struct {
+	t       *testing.T
+	ctx     context.Context
+	q       *sqlc.Queries
+	h       *ClaudeCodeDiscoveryHarvester
+	leafDir string
+	baseDir string
+	hashes  map[string]string
+	paths   map[string]string
+	outside string
+}
+
+// newSegFixture registers alpha, beta, and alpha/inner (nested inside alpha)
+// under a temp root, with a projects leaf for alpha and beta.
+func newSegFixture(t *testing.T) *segFixture {
+	t.Helper()
+	pool := testutil.SetupTestDB(t)
+	db := stdlib.OpenDBFromPool(pool)
+	t.Cleanup(func() { _ = db.Close() })
+	f := &segFixture{t: t, ctx: context.Background(), q: sqlc.New(db), hashes: map[string]string{}, paths: map[string]string{}}
+
+	root := t.TempDir()
+	f.paths["alpha"] = filepath.Join(root, "alpha")
+	f.paths["inner"] = filepath.Join(root, "alpha", "inner")
+	f.paths["beta"] = filepath.Join(root, "beta")
+	f.outside = filepath.Join(root, "gamma")
+	for _, p := range []string{f.paths["inner"], f.paths["beta"], f.outside, filepath.Join(f.paths["alpha"], "pkg"), filepath.Join(f.paths["inner"], "src")} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseDir := filepath.Join(root, "projects")
+	f.leafDir = filepath.Join(baseDir, EncodeClaudeProjectsDir(f.paths["alpha"]))
+	betaLeaf := filepath.Join(baseDir, EncodeClaudeProjectsDir(f.paths["beta"]))
+	for _, p := range []string{f.leafDir, betaLeaf} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, path := range f.paths {
+		hash, err := storage.WorkspaceHash(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.hashes[name] = hash
+		if _, err := f.q.UpsertWorkspace(f.ctx, sqlc.UpsertWorkspaceParams{Hash: hash, Path: path, Name: "seg-" + name}); err != nil {
+			t.Fatalf("register %s: %v", name, err)
+		}
+	}
+	f.baseDir = baseDir
+	f.h = NewClaudeCodeDiscoveryHarvester(db, zerolog.Nop(), func() []string { return []string{baseDir} })
+	return f
+}
+
+// turns builds n user/assistant pairs in cwd whose text is tag-0, tag-1, ...
+func segTurns(cwd, tag string, n int) []map[string]any {
+	var out []map[string]any
+	for i := 0; i < n; i++ {
+		rec := func(typ string, content any) map[string]any {
+			r := map[string]any{"type": typ, "timestamp": "2026-01-01T10:00:00Z", "message": map[string]any{"role": typ, "content": content}}
+			if cwd != "" {
+				r["cwd"] = cwd
+			}
+			return r
+		}
+		out = append(out, rec("user", fmt.Sprintf("%s-q%d", tag, i)),
+			rec("assistant", []map[string]any{{"type": "text", "text": fmt.Sprintf("%s-a%d", tag, i)}}))
+	}
+	return out
+}
+
+func (f *segFixture) write(name string, parts ...[]map[string]any) {
+	f.t.Helper()
+	var buf bytes.Buffer
+	for _, part := range parts {
+		for _, rec := range part {
+			line, err := json.Marshal(rec)
+			if err != nil {
+				f.t.Fatal(err)
+			}
+			buf.Write(line)
+			buf.WriteByte('\n')
+		}
+	}
+	if err := os.WriteFile(filepath.Join(f.leafDir, name+".jsonl"), buf.Bytes(), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *segFixture) harvest() (int, int) {
+	f.t.Helper()
+	harvested, _, errCount := f.h.HarvestAll(f.ctx, nil)
+	return harvested, errCount
+}
+
+// doc returns the stored document of a session in a workspace, or nil.
+func (f *segFixture) doc(ws, session string) *sqlc.DocumentView {
+	f.t.Helper()
+	row, err := f.q.GetDocumentBySourcePath(f.ctx, sqlc.GetDocumentBySourcePathParams{
+		SourcePath: "summary://claude/" + session, WorkspaceHash: f.hashes[ws]})
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return &row
+}
+
+func (f *segFixture) assertContent(ws, session string, present, absent []string) {
+	f.t.Helper()
+	d := f.doc(ws, session)
+	if d == nil {
+		f.t.Fatalf("%s: no document in %s", session, ws)
+	}
+	for _, s := range present {
+		if !strings.Contains(d.Content, s) {
+			f.t.Errorf("%s in %s: missing %q", session, ws, s)
+		}
+	}
+	for _, s := range absent {
+		if strings.Contains(d.Content, s) {
+			f.t.Errorf("%s in %s: must not contain %q", session, ws, s)
+		}
+	}
+}
+
+func (f *segFixture) assertNoDoc(ws, session string) {
+	f.t.Helper()
+	if f.doc(ws, session) != nil {
+		f.t.Fatalf("%s must not be persisted in %s", session, ws)
+	}
+}
+
+// TestClaudeDiscoverySegmentation drives the discovery harvester over every
+// attribution scenario against a real schema and asserts, per workspace, which
+// records landed where.
+func TestClaudeDiscoverySegmentation(t *testing.T) {
+	f := newSegFixture(t)
+	alpha, inner, beta := f.paths["alpha"], f.paths["inner"], f.paths["beta"]
+	alphaSub, innerSub := filepath.Join(alpha, "pkg"), filepath.Join(inner, "src")
+
+	f.write("ses_single", segTurns(alpha, "single", 3))
+	f.write("ses_subdirs", segTurns(alpha, "rootpart", 3), segTurns(alphaSub, "subpart", 3))
+	f.write("ses_move", segTurns(alpha, "mvA", 3), segTurns(alphaSub, "mvAsub", 2), segTurns(beta, "mvB", 3))
+	f.write("ses_nested", segTurns(alpha, "nestA", 3), segTurns(innerSub, "nestInner", 3))
+	f.write("ses_outside", segTurns(f.outside, "out", 4))
+	f.write("ses_mixed", segTurns(alpha, "mixA", 3), segTurns(f.outside, "mixOut", 3))
+	f.write("ses_lead", segTurns("", "lead", 1), segTurns(alpha, "leadA", 2))
+	f.write("ses_middle", segTurns(alpha, "midA", 2), segTurns("", "midNoCwd", 1), segTurns(alpha, "midB", 2))
+	f.write("ses_boundary", segTurns(alpha, "bndA", 3), segTurns("", "bndNoCwd", 1), segTurns(beta, "bndB", 3))
+	f.write("ses_nocwd", segTurns("", "nocwd", 2))
+
+	harvested, errCount := f.harvest()
+	if harvested != 12 || errCount != 0 {
+		t.Fatalf("harvest = %d harvested, %d errors; want 12/0", harvested, errCount)
+	}
+
+	f.assertContent("alpha", "ses_single", []string{"single-q0", "single-a2"}, []string{"segment break"})
+	f.assertContent("alpha", "ses_subdirs", []string{"rootpart-q0", "subpart-a2"}, []string{"segment break"})
+	f.assertNoDoc("beta", "ses_subdirs")
+
+	// alpha -> alpha/pkg -> beta: boundary records are the last two of alpha's
+	// view (mvAsub turn 1) and the first two of beta's (mvB turn 0).
+	f.assertContent("alpha", "ses_move", []string{"mvA-q0", "mvA-a2", "mvAsub-q0", "mvAsub-a0"}, []string{"mvAsub-q1", "mvB"})
+	f.assertContent("beta", "ses_move", []string{"mvB-q1", "mvB-a2"}, []string{"mvB-q0", "mvB-a0", "mvA"})
+
+	// alpha/inner is its own registered workspace nested inside alpha.
+	f.assertContent("alpha", "ses_nested", []string{"nestA-q0"}, []string{"nestInner"})
+	f.assertContent("inner", "ses_nested", []string{"nestInner-q1"}, []string{"nestA", "nestInner-q0"})
+
+	for _, ws := range []string{"alpha", "inner", "beta"} {
+		f.assertNoDoc(ws, "ses_outside")
+	}
+	f.assertContent("alpha", "ses_mixed", []string{"mixA-q0"}, []string{"mixOut"})
+
+	f.assertContent("alpha", "ses_lead", []string{"lead-q0", "leadA-q1"}, nil)
+	f.assertContent("alpha", "ses_middle", []string{"midA-q0", "midNoCwd-q0", "midB-a1"}, nil)
+
+	// The cwd-less turn right before the move sits inside alpha's boundary
+	// window and is dropped; neither side sees it.
+	f.assertContent("alpha", "ses_boundary", []string{"bndA-q0", "bndA-a2"}, []string{"bndNoCwd", "bndB"})
+	f.assertContent("beta", "ses_boundary", []string{"bndB-q1"}, []string{"bndNoCwd", "bndB-q0", "bndA"})
+
+	f.assertContent("alpha", "ses_nocwd", []string{"nocwd-q0", "nocwd-a1"}, nil)
+
+	// Provenance: whole transcripts carry none, segmented ones say what was
+	// omitted and never name another workspace's location.
+	var meta map[string]any
+	if err := json.Unmarshal(f.doc("alpha", "ses_single").Metadata.RawMessage, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := meta["segmentation"]; has {
+		t.Fatalf("whole transcript must not carry segmentation metadata: %v", meta)
+	}
+	raw := f.doc("alpha", "ses_move").Metadata.RawMessage
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	seg, ok := meta["segmentation"].(map[string]any)
+	if !ok {
+		t.Fatalf("segmented transcript missing segmentation metadata: %s", raw)
+	}
+	if omitted := seg["omitted"].(map[string]any); omitted["other_workspace"].(float64) != 6 {
+		t.Fatalf("omitted = %v, want 6 records owned by the other workspace", omitted)
+	}
+	for _, s := range []string{beta, "beta", f.hashes["beta"]} {
+		if strings.Contains(string(raw), s) {
+			t.Fatalf("alpha's provenance leaks %q: %s", s, raw)
+		}
+	}
+
+	// A second cycle has nothing new to do and duplicates nothing.
+	if harvested, errCount := f.harvest(); harvested != 0 || errCount != 0 {
+		t.Fatalf("second cycle = %d harvested, %d errors; want 0/0", harvested, errCount)
+	}
+}
+
+// TestClaudeDiscoverySegmentationSymlinkedRoot registers a workspace through a
+// symlink while the transcript records the real path of a subdirectory.
+func TestClaudeDiscoverySegmentationSymlinkedRoot(t *testing.T) {
+	f := newSegFixture(t)
+	root := t.TempDir()
+	real := filepath.Join(root, "real")
+	link := filepath.Join(root, "link")
+	if err := os.MkdirAll(filepath.Join(real, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	hash, err := storage.WorkspaceHash(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.q.UpsertWorkspace(f.ctx, sqlc.UpsertWorkspaceParams{Hash: hash, Path: link, Name: "seg-link"}); err != nil {
+		t.Fatal(err)
+	}
+	f.hashes["link"] = hash
+	leaf := filepath.Join(f.baseDir, EncodeClaudeProjectsDir(link))
+	if err := os.MkdirAll(leaf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.leafDir = leaf
+	f.write("ses_link", segTurns(filepath.Join(real, "pkg"), "viaReal", 2))
+
+	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
+		t.Fatalf("harvest = %d/%d, want 1/0", harvested, errCount)
+	}
+	f.assertContent("link", "ses_link", []string{"viaReal-q0", "viaReal-a1"}, nil)
+}

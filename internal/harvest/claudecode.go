@@ -43,7 +43,14 @@ type ClaudeCodeHarvester struct {
 	workspace            string
 	workspacePath        string
 	failClosedWithoutCwd bool
+	attributor           *cwdAttributor
+	processed            *claudeProcessedFiles
 	summarizer           SessionSummarizer
+}
+
+// harvestTally counts what one transcript produced across its owners.
+type harvestTally struct {
+	summary, fallback, skipped int
 }
 
 // WorkspaceHash returns the workspace hash this harvester was created for.
@@ -77,6 +84,15 @@ func NewClaudeCodeHarvesterWithWorkspacePath(db *sql.DB, logger zerolog.Logger, 
 	h := NewClaudeCodeHarvester(db, logger, sessionDir, workspace)
 	h.workspacePath = workspacePath
 	h.failClosedWithoutCwd = failClosedWithoutCwd
+	return h
+}
+
+// withAttribution lets a path-bound harvester attribute transcript cwds to any
+// of the registered workspaces, not only its own, and remember transcripts it
+// has fully processed so unchanged files are not re-parsed every cycle.
+func (h *ClaudeCodeHarvester) withAttribution(attributor *cwdAttributor, processed *claudeProcessedFiles) *ClaudeCodeHarvester {
+	h.attributor = attributor
+	h.processed = processed
 	return h
 }
 
@@ -154,19 +170,13 @@ func (h *ClaudeCodeHarvester) HarvestAll(ctx context.Context, enqueuer ChunkEnqu
 			continue
 		}
 		filePath := filepath.Join(h.sessionDir, e.Name())
-		res, err := h.harvestSession(ctx, filePath, enqueuer)
+		tally, err := h.harvestSession(ctx, filePath, enqueuer)
+		summarySuccess += tally.summary
+		summaryFallback += tally.fallback
+		skipped += tally.skipped
 		if err != nil {
 			h.logger.Error().Err(err).Str("file", filePath).Msg("failed to harvest session")
 			errCount++
-			continue
-		}
-		switch res {
-		case harvestSummary:
-			summarySuccess++
-		case harvestFallback:
-			summaryFallback++
-		case harvestSkipped:
-			skipped++
 		}
 	}
 
@@ -181,97 +191,158 @@ func (h *ClaudeCodeHarvester) HarvestAll(ctx context.Context, enqueuer ChunkEnqu
 	return
 }
 
-func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile string, enqueuer ChunkEnqueuer) (harvestResult, error) {
-	// The session's identity comes from its filename, so the presence check that
-	// decides whether this file needs any work is answerable without reading it.
-	// It runs first for that reason: the parse, render and hash below are pure
-	// waste on the skip path, which is every already-harvested session on every
-	// cycle. Ordering matches OpenCodeSQLiteHarvester.HarvestAll.
+func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile string, enqueuer ChunkEnqueuer) (harvestTally, error) {
 	// A file name is not guaranteed to be valid UTF-8. sessionFile stays raw
 	// for opening the file; the id used for the source path, title and
 	// metadata is sanitized once here so the lookup and the write agree.
 	sessionID := sanitizeID(strings.TrimSuffix(filepath.Base(sessionFile), ".jsonl"))
 	sourcePath := "summary://claude/" + sessionID
 
-	queries := sqlc.New(h.db)
-	existing, err := queries.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
+	// The presence check that decides whether a file needs any work is
+	// answerable without reading it, so it runs before the parse. A
+	// path-bound harvester cannot know the owners before parsing, so it
+	// skips unchanged files it has already fully processed instead.
+	if h.workspacePath == "" {
+		skip, err := h.sessionAlreadyHarvested(ctx, h.workspace, sessionID, sourcePath)
+		if err != nil {
+			return harvestTally{}, err
+		}
+		if skip {
+			return harvestTally{skipped: 1}, nil
+		}
+	} else if h.processed.unchanged(sessionFile) {
+		return harvestTally{skipped: 1}, nil
+	}
+
+	msgs, parseErr := parseJSONLFile(sessionFile)
+	if parseErr != nil {
+		return harvestTally{}, fmt.Errorf("parse JSONL: %w", parseErr)
+	}
+
+	plans := h.planOwners(sessionID, msgs)
+	if len(plans) == 0 {
+		h.processed.record(sessionFile)
+		return harvestTally{skipped: 1}, nil
+	}
+
+	var tally harvestTally
+	var firstErr error
+	for _, plan := range plans {
+		res, err := h.harvestOwnerPlan(ctx, sessionID, sourcePath, plan, enqueuer)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		switch res {
+		case harvestSummary:
+			tally.summary++
+		case harvestFallback:
+			tally.fallback++
+		case harvestSkipped:
+			tally.skipped++
+		}
+	}
+	if firstErr == nil {
+		h.processed.record(sessionFile)
+	}
+	return tally, firstErr
+}
+
+// planOwners decides which workspaces get which records of a transcript.
+// Without a bound workspace path the whole transcript belongs to the one
+// workspace. A transcript with no cwd at all belongs to the bound workspace
+// unless several workspaces share the leaf, in which case it is dropped.
+// Otherwise every record is attributed through its cwd (see
+// planClaudeOwners); a record is persisted only to the workspace it
+// attributes to.
+func (h *ClaudeCodeHarvester) planOwners(sessionID string, msgs []claudeCodeMessage) []claudeOwnerPlan {
+	if len(msgs) == 0 {
+		return nil
+	}
+	whole := []claudeOwnerPlan{{workspace: h.workspace, msgs: msgs}}
+	if h.workspacePath == "" {
+		return whole
+	}
+	hasCwd := false
+	for i := range msgs {
+		if msgs[i].Cwd != "" {
+			hasCwd = true
+			break
+		}
+	}
+	if !hasCwd {
+		if h.failClosedWithoutCwd {
+			h.logger.Warn().
+				Str("session", sessionID).
+				Msg("skipping cwd-less session in ambiguous encoded workspace leaf")
+			return nil
+		}
+		return whole
+	}
+
+	attributor := h.attributor
+	if attributor == nil {
+		attributor = newCwdAttributor([]claudeWorkspaceRef{{hash: h.workspace, path: h.workspacePath}})
+	}
+	plans := planClaudeOwners(sessionID, msgs, attributor)
+	kept := 0
+	for _, plan := range plans {
+		kept += len(plan.msgs)
+	}
+	h.logger.Info().
+		Str("session", sessionID).
+		Int("records", len(msgs)).
+		Int("owners", len(plans)).
+		Int("records_kept", kept).
+		Int("records_dropped", len(msgs)-kept).
+		Msg("attributed transcript records by cwd")
+	return plans
+}
+
+// sessionAlreadyHarvested reports whether a summary document already exists
+// for the session in the workspace.
+func (h *ClaudeCodeHarvester) sessionAlreadyHarvested(ctx context.Context, workspace, sessionID, sourcePath string) (bool, error) {
+	existing, err := sqlc.New(h.db).GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
 		SourcePath:    sourcePath,
-		WorkspaceHash: h.workspace,
+		WorkspaceHash: workspace,
 	})
 	// A non-"no rows" DB error (e.g. a connection blip) must NOT fall through to
 	// re-summarization — that would burn an LLM call on every session every cycle
 	// during an outage. Skip this session for now; the next cycle retries.
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return harvestSkipped, fmt.Errorf("lookup existing summary: %w", err)
+		return true, fmt.Errorf("lookup existing summary: %w", err)
 	}
 	// Presence-based dedup (mirrors OpenCodeSQLiteHarvester): once a session
-	// has been summarized, skip it — don't re-run the LLM every cycle. The old
-	// `existing.ContentHash == contentHash` compared the transcript hash against
-	// the stored SUMMARY hash, which never matched, so every session was
-	// re-summarized on every harvest cycle (burning tokens, never reaching the
-	// disk-backfill skip path).
-	if err == nil && existing.ContentHash != "" {
-		// Opportunistically backfill disk: if this summary was created before
-		// write_to_disk was enabled, the file may be absent. The type assertion
-		// keeps the SessionSummarizer interface stable — mocks and other
-		// implementations that do not support disk backfill are unaffected.
-		if dw, ok := h.summarizer.(interface {
-			EnsureSummaryOnDisk(context.Context, string, SummaryMeta)
-		}); ok {
-			dw.EnsureSummaryOnDisk(ctx, existing.Content, sanitizeSummaryMeta(SummaryMeta{
-				Source:        "claude",
-				SessionID:     sessionID,
-				Title:         "Claude Code Session " + sessionID,
-				CreatedAt:     existing.CreatedAt,
-				WorkspaceHash: h.workspace,
-			}))
-		}
-		return harvestSkipped, nil
+	// has been summarized, skip it — don't re-run the LLM every cycle.
+	if err != nil || existing.ContentHash == "" {
+		return false, nil
 	}
-
-	// Only now is the file's content needed.
-	msgs, parseErr := parseJSONLFile(sessionFile)
-	if parseErr != nil {
-		return harvestSkipped, fmt.Errorf("parse JSONL: %w", parseErr)
+	// Opportunistically backfill disk: if this summary was created before
+	// write_to_disk was enabled, the file may be absent. The type assertion
+	// keeps the SessionSummarizer interface stable — mocks and other
+	// implementations that do not support disk backfill are unaffected.
+	if dw, ok := h.summarizer.(interface {
+		EnsureSummaryOnDisk(context.Context, string, SummaryMeta)
+	}); ok {
+		dw.EnsureSummaryOnDisk(ctx, existing.Content, sanitizeSummaryMeta(SummaryMeta{
+			Source:        "claude",
+			SessionID:     sessionID,
+			Title:         "Claude Code Session " + sessionID,
+			CreatedAt:     existing.CreatedAt,
+			WorkspaceHash: workspace,
+		}))
 	}
+	return true, nil
+}
 
-	if len(msgs) == 0 {
-		return harvestSkipped, nil
+// harvestOwnerPlan persists one owner's share of a transcript.
+func (h *ClaudeCodeHarvester) harvestOwnerPlan(ctx context.Context, sessionID, sourcePath string, plan claudeOwnerPlan, enqueuer ChunkEnqueuer) (harvestResult, error) {
+	if skip, err := h.sessionAlreadyHarvested(ctx, plan.workspace, sessionID, sourcePath); err != nil || skip {
+		return harvestSkipped, err
 	}
-
-	if h.workspacePath != "" {
-		// Claude Code sessions can change directory mid-session (e.g. `/cd`),
-		// so every record's cwd participates in attribution — not just the
-		// first. A transcript spanning 2+ distinct canonical working
-		// directories cannot be attributed to a single workspace and is
-		// skipped for all of them (fail closed) before any per-workspace
-		// matching is even attempted.
-		cwds := distinctCanonicalClaudeCodeCwds(msgs)
-		if len(cwds) > 1 {
-			h.logger.Warn().
-				Str("session", sessionID).
-				Int("distinct_cwds", len(cwds)).
-				Str("workspace_path", h.workspacePath).
-				Msg("skipping session spanning multiple distinct working directories")
-			return harvestSkipped, nil
-		}
-		if len(cwds) == 1 && !sameFilesystemPath(cwds[0], h.workspacePath) {
-			h.logger.Warn().
-				Str("session", sessionID).
-				Str("cwd", cwds[0]).
-				Str("workspace_path", h.workspacePath).
-				Msg("skipping session whose cwd does not match bound workspace")
-			return harvestSkipped, nil
-		}
-		if len(cwds) == 0 && h.failClosedWithoutCwd {
-			h.logger.Warn().
-				Str("session", sessionID).
-				Str("workspace_path", h.workspacePath).
-				Msg("skipping cwd-less session in ambiguous encoded workspace leaf")
-			return harvestSkipped, nil
-		}
-	}
-
+	msgs := plan.msgs
 	md := renderClaudeCodeMarkdown(sessionID, msgs)
 
 	sum := sha256.Sum256([]byte(md))
@@ -301,6 +372,16 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 	}
 	ticketTags := sessionTicketTags(md, branch)
 
+	if plan.provenance != nil {
+		h.logger.Info().
+			Str("session", sessionID).
+			Str("workspace", plan.workspace).
+			Int("segments", len(plan.provenance.Segments)).
+			Int("omitted_other_workspace", plan.provenance.Omitted.OtherWorkspace).
+			Int("omitted_unattributed", plan.provenance.Omitted.Unattributed).
+			Msg("persisting segmented transcript")
+	}
+
 	if h.summarizer != nil {
 		smeta := sanitizeSummaryMeta(SummaryMeta{
 			Source:        "claude",
@@ -309,11 +390,11 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 			CreatedAt:     createdAt,
 			Branch:        branch,
 			Tags:          ticketTags,
-			WorkspaceHash: h.workspace,
+			WorkspaceHash: plan.workspace,
 		})
 		if sumErr := h.summarizer.SummarizeAndPersist(ctx, md, smeta); sumErr != nil {
 			h.logger.Warn().Err(sumErr).Str("session", sessionID).Msg("summarization failed, falling back to raw")
-			if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(msgs), ticketTags, enqueuer); fbErr != nil {
+			if fbErr := h.writeRawFallback(ctx, plan, sessionID, md, contentHash, title, sourcePath, ticketTags, enqueuer); fbErr != nil {
 				return harvestSkipped, fmt.Errorf("raw fallback failed: %w", fbErr)
 			}
 			return harvestFallback, nil
@@ -321,31 +402,10 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 		return harvestSummary, nil
 	}
 
-	if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(msgs), ticketTags, enqueuer); fbErr != nil {
+	if fbErr := h.writeRawFallback(ctx, plan, sessionID, md, contentHash, title, sourcePath, ticketTags, enqueuer); fbErr != nil {
 		return harvestSkipped, fmt.Errorf("raw fallback failed: %w", fbErr)
 	}
 	return harvestFallback, nil
-}
-
-// distinctCanonicalClaudeCodeCwds collects every distinct cwd carried by the
-// transcript's records, canonicalized so lexically different spellings of the
-// same directory (trailing `/.`, symlink aliases) count as one. Order of first
-// appearance is preserved for deterministic logging.
-func distinctCanonicalClaudeCodeCwds(msgs []claudeCodeMessage) []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for _, msg := range msgs {
-		if msg.Cwd == "" {
-			continue
-		}
-		canonical := canonicalFilesystemPath(msg.Cwd)
-		if _, dup := seen[canonical]; dup {
-			continue
-		}
-		seen[canonical] = struct{}{}
-		out = append(out, canonical)
-	}
-	return out
 }
 
 func sameFilesystemPath(a, b string) bool {
@@ -387,7 +447,7 @@ func canonicalFilesystemPath(p string) string {
 	// NFC-normalize the final result — deliberately AFTER EvalSymlinks, whose
 	// output may carry the filesystem's own (often NFD on macOS) spelling.
 	// Canonically equivalent Unicode spellings of the same path must compare
-	// equal; this also makes sameFilesystemPath, distinctCanonicalClaudeCodeCwds
+	// equal; this also makes sameFilesystemPath, cwdAttributor
 	// and the discovery grouping keys Unicode-aware, since all of them compare
 	// canonical forms.
 	return norm.NFC.String(filepath.Clean(p))
@@ -395,23 +455,28 @@ func canonicalFilesystemPath(p string) string {
 
 func (h *ClaudeCodeHarvester) writeRawFallback(
 	ctx context.Context,
+	plan claudeOwnerPlan,
 	sessionID, md, contentHash, title, sourcePath string,
-	messageCount int,
 	ticketTags []string,
 	enqueuer ChunkEnqueuer,
 ) error {
-	metaBytes, _ := json.Marshal(sanitizeMetadata(map[string]any{
+	workspace := plan.workspace
+	metadata := map[string]any{
 		"source":        "claude",
 		"session_id":    sessionID,
-		"message_count": messageCount,
+		"message_count": len(plan.msgs),
 		"fallback":      true,
-	}))
+	}
+	if plan.provenance != nil {
+		metadata["segmentation"] = plan.provenance
+	}
+	metaBytes, _ := json.Marshal(sanitizeMetadata(metadata))
 	meta := pqtype.NullRawMessage{RawMessage: metaBytes, Valid: true}
 
 	md = sanitizeText(md)
 	chunks := chunk.Split(md, chunk.DefaultConfig())
 	params := sanitizeDocParams(sqlc.UpsertDocumentBySourcePathParams{
-		WorkspaceHash: h.workspace,
+		WorkspaceHash: workspace,
 		ContentHash:   contentHash,
 		Title:         title,
 		Content:       md,
@@ -435,7 +500,7 @@ func (h *ClaudeCodeHarvester) writeRawFallback(
 
 	if err := tq.DeleteChunksByDocumentID(ctx, sqlc.DeleteChunksByDocumentIDParams{
 		DocumentID:    docRow.ID,
-		WorkspaceHash: h.workspace,
+		WorkspaceHash: workspace,
 	}); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("delete old chunks: %w", err)
@@ -446,7 +511,7 @@ func (h *ClaudeCodeHarvester) writeRawFallback(
 		chunkHash := sha256.Sum256([]byte(c.Content))
 		chunkID, err := tq.UpsertChunk(ctx, sqlc.UpsertChunkParams{
 			DocumentID:        docRow.ID,
-			WorkspaceHash:     h.workspace,
+			WorkspaceHash:     workspace,
 			ContentHash:       hex.EncodeToString(chunkHash[:]),
 			Content:           c.Content,
 			ChunkIndex:        int32(i),
@@ -498,6 +563,12 @@ type claudeCodeMessage struct {
 	GitBranch   string `json:"gitBranch"`
 	Cwd         string `json:"cwd"`
 	IsSidechain bool   `json:"isSidechain"`
+
+	// line is the 1-based transcript line the record was parsed from.
+	line int
+	// gapBefore marks the first kept record of a segment that does not follow
+	// the previous kept record directly.
+	gapBefore bool
 }
 
 // contentBlock is one element of an assistant message's content array.
@@ -589,7 +660,9 @@ func parseJSONLFile(path string) ([]claudeCodeMessage, error) {
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024) // 10MB max line
 
+	lineNo := 0
 	for scanner.Scan() {
+		lineNo++
 		line := scanner.Bytes()
 		if len(line) == 0 {
 			continue
@@ -601,6 +674,7 @@ func parseJSONLFile(path string) ([]claudeCodeMessage, error) {
 		if msg.Type == "" {
 			continue
 		}
+		msg.line = lineNo
 		msgs = append(msgs, msg)
 	}
 
@@ -645,6 +719,9 @@ func renderClaudeCodeMarkdown(sessionID string, msgs []claudeCodeMessage) string
 
 	for _, msg := range msgs {
 		ts := msg.Timestamp
+		if msg.gapBefore {
+			b.WriteString("\n> [segment break: records from other working directories omitted]\n")
+		}
 		switch msg.Type {
 		case "user":
 			fmt.Fprintf(&b, "\n## human (%s)\n\n", ts)

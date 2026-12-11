@@ -333,14 +333,3 @@ func TestSameFilesystemPathRejectsRelativeAgainstDaemonCwd(t *testing.T) {
 		t.Fatal("two relative paths must not match each other")
 	}
 }
-
-func TestDistinctCanonicalClaudeCodeCwdsDoesNotCollapseRelativeToDaemonCwd(t *testing.T) {
-	daemonCwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	msgs := []claudeCodeMessage{{Cwd: daemonCwd}, {Cwd: "."}}
-	if got := distinctCanonicalClaudeCodeCwds(msgs); len(got) != 2 {
-		t.Fatalf("distinctCanonicalClaudeCodeCwds() len = %d, want 2 (got %v)", len(got), got)
-	}
-}
