@@ -2057,100 +2057,98 @@ func (w *Watcher) backfillSymbolSpans(ctx context.Context) {
 func (w *Watcher) backfillCollectionSymbolSpans(ctx context.Context, col watchedCollection) bool {
 	ctx, release := w.leaseWorkspace(ctx, col.workspaceHash)
 	defer release()
-	{
-		col = col.withRealRoot()
-		rows, err := w.queries.ListFilesWithStaleSymbolSpans(ctx, sqlc.ListFilesWithStaleSymbolSpansParams{
-			WorkspaceHash: col.workspaceHash,
-			Collection:    col.name,
-		})
-		if err != nil {
-			w.logger.Warn().Err(err).Str("collection", col.name).Msg("stale symbol span query failed")
-			return true
+	col = col.withRealRoot()
+	rows, err := w.queries.ListFilesWithStaleSymbolSpans(ctx, sqlc.ListFilesWithStaleSymbolSpansParams{
+		WorkspaceHash: col.workspaceHash,
+		Collection:    col.name,
+	})
+	if err != nil {
+		w.logger.Warn().Err(err).Str("collection", col.name).Msg("stale symbol span query failed")
+		return true
+	}
+	var repaired, removed int64
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			return false
 		}
-		var repaired, removed int64
-		for _, row := range rows {
-			if ctx.Err() != nil {
-				return false
-			}
-			path := row.FilePath
-			keep := func(msg string) {
-				w.logger.Debug().Str("file", path).Msg("stale symbol docs kept: " + msg)
-			}
-			remove := func() { removed += w.deleteStaleSymbolSpanDocs(ctx, col, path) }
-			// The initial scan deleted the file doc of every ignored file,
-			// so a missing parent means the file is not admitted — drop its
-			// stale symbols without reading it.
-			if !row.ParentIndexed {
-				remove()
-				continue
-			}
-			// The file doc exists, so only a complete re-extraction proves
-			// the stale docs are orphans. Everything else keeps them —
-			// starting with files the initial scan never admitted at all:
-			// their doc survived because the walk could not reach them
-			// (unreadable parent, transient cleanup failure), not because
-			// they passed admission.
-			w.mu.Lock()
-			admittedByScan := w.startupAdmitted[col.key()][path]
-			w.mu.Unlock()
-			if !admittedByScan {
-				keep("not admitted by initial scan")
-				continue
-			}
-			if col.filter != nil && col.filter.ShouldSkip(path, false) {
-				keep("ignored by collection filter")
-				continue
-			}
-			if skip, _ := w.skipResolved(col, path); skip {
-				keep("path cannot be resolved")
-				continue
-			}
-			info, statErr := os.Stat(path)
-			switch {
-			case statErr != nil:
-				w.logger.Debug().Err(statErr).Str("file", path).Msg("stale symbol docs kept: stat failed")
-				continue
-			case !info.Mode().IsRegular():
-				keep("not a regular file")
-				continue
-			case info.Size() > w.maxFileSize:
-				keep("file exceeds max_file_size")
-				continue
-			}
-			if !w.symbolRegistry.Supports(filepath.Ext(path)) {
-				keep("no extractor for extension")
-				continue
-			}
-			if isBinaryExtension(path) {
-				keep("binary extension")
-				continue
-			}
-			content, err := os.ReadFile(path)
-			if err != nil {
-				w.logger.Debug().Err(err).Str("file", path).Msg("stale symbol docs kept: read failed")
-				continue
-			}
-			if isBinaryContent(content) {
-				keep("binary content")
-				continue
-			}
-			n, complete := w.extractAndUpsertSymbols(ctx, col, path, content)
-			if n > 0 {
-				repaired++
-			}
-			if !complete {
-				w.logger.Warn().Str("file", path).Msg("stale symbol docs kept: re-extraction incomplete")
-				continue
-			}
-			// Re-emitted symbols carry end_line and survive; whatever this
-			// deletes was an orphan for a symbol no longer emitted.
+		path := row.FilePath
+		keep := func(msg string) {
+			w.logger.Debug().Str("file", path).Msg("stale symbol docs kept: " + msg)
+		}
+		remove := func() { removed += w.deleteStaleSymbolSpanDocs(ctx, col, path) }
+		// The initial scan deleted the file doc of every ignored file,
+		// so a missing parent means the file is not admitted — drop its
+		// stale symbols without reading it.
+		if !row.ParentIndexed {
 			remove()
+			continue
 		}
-		if repaired > 0 || removed > 0 {
-			w.logger.Info().Str("collection", col.name).
-				Int64("repaired", repaired).Int64("removed", removed).
-				Msg("backfilled stale symbol line spans")
+		// The file doc exists, so only a complete re-extraction proves
+		// the stale docs are orphans. Everything else keeps them —
+		// starting with files the initial scan never admitted at all:
+		// their doc survived because the walk could not reach them
+		// (unreadable parent, transient cleanup failure), not because
+		// they passed admission.
+		w.mu.Lock()
+		admittedByScan := w.startupAdmitted[col.key()][path]
+		w.mu.Unlock()
+		if !admittedByScan {
+			keep("not admitted by initial scan")
+			continue
 		}
+		if col.filter != nil && col.filter.ShouldSkip(path, false) {
+			keep("ignored by collection filter")
+			continue
+		}
+		if skip, _ := w.skipResolved(col, path); skip {
+			keep("path cannot be resolved")
+			continue
+		}
+		info, statErr := os.Stat(path)
+		switch {
+		case statErr != nil:
+			w.logger.Debug().Err(statErr).Str("file", path).Msg("stale symbol docs kept: stat failed")
+			continue
+		case !info.Mode().IsRegular():
+			keep("not a regular file")
+			continue
+		case info.Size() > w.maxFileSize:
+			keep("file exceeds max_file_size")
+			continue
+		}
+		if !w.symbolRegistry.Supports(filepath.Ext(path)) {
+			keep("no extractor for extension")
+			continue
+		}
+		if isBinaryExtension(path) {
+			keep("binary extension")
+			continue
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			w.logger.Debug().Err(err).Str("file", path).Msg("stale symbol docs kept: read failed")
+			continue
+		}
+		if isBinaryContent(content) {
+			keep("binary content")
+			continue
+		}
+		n, complete := w.extractAndUpsertSymbols(ctx, col, path, content)
+		if n > 0 {
+			repaired++
+		}
+		if !complete {
+			w.logger.Warn().Str("file", path).Msg("stale symbol docs kept: re-extraction incomplete")
+			continue
+		}
+		// Re-emitted symbols carry end_line and survive; whatever this
+		// deletes was an orphan for a symbol no longer emitted.
+		remove()
+	}
+	if repaired > 0 || removed > 0 {
+		w.logger.Info().Str("collection", col.name).
+			Int64("repaired", repaired).Int64("removed", removed).
+			Msg("backfilled stale symbol line spans")
 	}
 	return true
 }

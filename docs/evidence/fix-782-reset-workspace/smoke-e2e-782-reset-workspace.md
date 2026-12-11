@@ -1,0 +1,26 @@
+# smoke:e2e evidence: #782 reset-workspace
+
+Server: `NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1 NANO_BRAIN_SERVER_PORT=3199 ./bin/nano-brain --config config.test.yml serve --unsafe-no-auth` against `nanobrain_test`. Never :3100 or `nanobrain_dev`.
+Fixture: a temp `express-app` workspace (app.js mounts an items router under /api/v1, so graph edges and a flowchart exist). Script: `smoke.sh`. Raw output: `smoke.log` (this branch) and `smoke-control-master.log` (same script on origin/master).
+
+## Reset
+
+```
+curl -s -i -X POST http://localhost:3199/api/v1/reset-workspace -H 'Content-Type: application/json' -d '{"workspace":"<workspace hash>"}'
+HTTP/1.1 200 OK
+{"deleted_documents":6,"workspace":"<workspace hash>"}
+```
+
+## Counts (documents chunks graph_edges flowcharts, from nanobrain_test)
+
+| Step | This branch | origin/master (control) |
+|---|---|---|
+| Indexed | 6 7 15 1 | 6 7 15 1 |
+| Right after the reset | 4 5 12 0 (the watcher was nudged and is already re-indexing) | 0 0 14 1 |
+| Settled, no restart, no file touched | 6 7 15 1 | 0 0 14 1 |
+| Pre-reset rows still present (document ids, edges and flowcharts created before the reset) | 0 0 0 | 0 14 1 |
+| Result | ALL PASS | FAILURES |
+
+On master the reset leaves 14 graph edges and the flowchart behind, and the unchanged files are never re-indexed. On this branch every pre-reset row is gone and the next scan re-creates all of them, back to the original counts, without a restart.
+
+Endpoint listing before and after the re-index on this branch: `["GET /api/v1/items/data","USE /api/v1/items"]`.
