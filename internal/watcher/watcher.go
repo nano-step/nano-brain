@@ -168,6 +168,9 @@ type Watcher struct {
 
 	warmed map[collectionKey]bool
 
+	// gates holds one workspaceGate per workspace hash. Guarded by mu.
+	gates map[string]*workspaceGate
+
 	// symlinkWarned holds the paths already reported at Warn as symlinks leaving
 	// their workspace root, so repeat scans log them at Debug (issue #655).
 	symlinkWarned   map[string]bool
@@ -371,31 +374,113 @@ func (w *Watcher) UnwatchCollection(workspaceHash, dirPath string) error {
 	return nil
 }
 
-// ResetWorkspaceState drops the Express backfill state of a workspace whose
-// index is being reset. A run still re-extracting is cancelled and drained
-// first (bounded by expressDrainTimeout), its in-flight marker kept meanwhile
-// so no second run overlaps it. Then the recorded extraction version is
-// removed, so a marker a racing run managed to write does not survive the
-// reset. Call it before the reset deletes any data.
-func (w *Watcher) ResetWorkspaceState(ctx context.Context, workspaceHash string) {
-	if w == nil {
-		return
-	}
-	w.mu.Lock()
-	done := w.cancelExpressBackfillLocked(workspaceHash)
-	w.mu.Unlock()
-	if done != nil {
-		select {
-		case <-done:
-		case <-time.After(expressDrainTimeout):
-			w.logger.Warn().Str("workspace", workspaceHash).Msg("express mounts: reset did not wait for a backfill that is still running")
-		}
-	}
-	w.clearExpressExtraction(ctx, workspaceHash)
+// workspaceGate orders a workspace reset against the watcher's own writes to
+// that workspace (#782). Scans, re-extractions and the Express backfill hold a
+// read lease for their whole run; a reset cancels the leases, waits until they
+// end and wipes the workspace while it holds the write side, so a writer
+// started before the reset cannot leave rows or a version marker behind.
+//
+// ponytail: the reset waits for the slowest lease with no bound. Every lease
+// honors its cancelled ctx or has its own deadline (expressWriteTimeout); add a
+// bound here if an extractor ever ignores ctx for long.
+type workspaceGate struct {
+	rw     sync.RWMutex
+	mu     sync.Mutex
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (w *Watcher) workspaceGate(workspaceHash string) *workspaceGate {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if st := w.expressBackfill[workspaceHash]; st != nil && !st.running {
-		delete(w.expressBackfill, workspaceHash)
+	if w.gates == nil {
+		w.gates = make(map[string]*workspaceGate)
+	}
+	g := w.gates[workspaceHash]
+	if g == nil {
+		g = &workspaceGate{}
+		g.ctx, g.cancel = context.WithCancel(context.Background())
+		w.gates[workspaceHash] = g
+	}
+	return g
+}
+
+// leaseWorkspace takes a read lease on workspaceHash. The returned ctx is
+// cancelled when a reset of the workspace starts; release must be called when
+// the work ends. Leases do not nest: never take one inside another for the
+// same workspace, or a pending reset deadlocks them.
+func (w *Watcher) leaseWorkspace(parent context.Context, workspaceHash string) (context.Context, func()) {
+	g := w.workspaceGate(workspaceHash)
+	g.rw.RLock()
+	g.mu.Lock()
+	resetCtx := g.ctx
+	g.mu.Unlock()
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(resetCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+		g.rw.RUnlock()
+	}
+}
+
+// ResetWorkspace wipes a workspace's index with wipe while none of the
+// watcher's writers for it runs (#782): it cancels the workspace's scans and
+// backfill, waits for them to end and calls wipe. After a successful wipe it
+// drops the workspace's fileCache entries (other workspaces sharing the paths
+// keep theirs, #714) and watcher state. Either way it marks the workspace's
+// collections dirty, so the next tick re-indexes every file. A nil watcher
+// (serve-only mode) just calls wipe.
+func (w *Watcher) ResetWorkspace(ctx context.Context, workspaceHash string, wipe func(context.Context) error) error {
+	if w == nil {
+		return wipe(ctx)
+	}
+	g := w.workspaceGate(workspaceHash)
+	g.mu.Lock()
+	g.cancel()
+	g.mu.Unlock()
+	g.rw.Lock()
+	defer g.rw.Unlock()
+	g.mu.Lock()
+	g.ctx, g.cancel = context.WithCancel(context.Background())
+	g.mu.Unlock()
+
+	err := wipe(ctx)
+
+	w.mu.Lock()
+	if err == nil {
+		w.dropExpressBackfillLocked(workspaceHash)
+		delete(w.contextualReextract, workspaceHash)
+		w.dropFileCacheForWorkspace(workspaceHash)
+	}
+	for key := range w.collections {
+		if key.workspaceHash != workspaceHash {
+			continue
+		}
+		if err == nil {
+			delete(w.warmed, key)
+			delete(w.startupAdmitted, key)
+		}
+		w.dirty[key] = true
+	}
+	w.mu.Unlock()
+	select {
+	case w.hotRegisterCh <- struct{}{}:
+	default:
+	}
+	return err
+}
+
+// dropFileCacheForWorkspace removes every fileCache fingerprint of
+// workspaceHash, keeping other workspaces' entries for the same paths (#714).
+func (w *Watcher) dropFileCacheForWorkspace(workspaceHash string) {
+	w.fileCacheMu.Lock()
+	defer w.fileCacheMu.Unlock()
+	for cachedPath, byWorkspace := range w.fileCache {
+		delete(byWorkspace, workspaceHash)
+		if len(byWorkspace) == 0 {
+			delete(w.fileCache, cachedPath)
+		}
 	}
 }
 
@@ -420,14 +505,7 @@ func (w *Watcher) UnwatchWorkspace(workspaceHash string) error {
 		}
 	}
 
-	w.fileCacheMu.Lock()
-	for cachedPath, byWorkspace := range w.fileCache {
-		delete(byWorkspace, workspaceHash)
-		if len(byWorkspace) == 0 {
-			delete(w.fileCache, cachedPath)
-		}
-	}
-	w.fileCacheMu.Unlock()
+	w.dropFileCacheForWorkspace(workspaceHash)
 
 	delete(w.contextualReextract, workspaceHash)
 	delete(w.rateLimiters, workspaceHash)
@@ -638,54 +716,55 @@ func (w *Watcher) handleFSEvent(event fsnotify.Event, debounce *time.Timer) {
 
 func (w *Watcher) processDirty(ctx context.Context) {
 	w.mu.Lock()
-	keys := make([]collectionKey, 0, len(w.dirty))
+	cols := make(map[string][]watchedCollection)
 	for k := range w.dirty {
-		keys = append(keys, k)
+		if col, ok := w.collections[k]; ok {
+			cols[k.workspaceHash] = append(cols[k.workspaceHash], col)
+		}
 	}
 	w.dirty = make(map[collectionKey]bool)
-	workspaces := make([]string, 0, len(w.contextualReextract))
-	for workspace := range w.contextualReextract {
-		workspaces = append(workspaces, workspace)
-	}
+	reextract := w.contextualReextract
 	w.contextualReextract = make(map[string]bool)
 	w.mu.Unlock()
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].dirPath != keys[j].dirPath {
-			return keys[i].dirPath < keys[j].dirPath
-		}
-		return keys[i].workspaceHash < keys[j].workspaceHash
-	})
-	sort.Strings(workspaces)
 
-	touched := map[string]bool{}
-	for _, k := range keys {
-		w.mu.Lock()
-		col, ok := w.collections[k]
-		w.mu.Unlock()
-		if !ok {
-			continue
-		}
-		w.scanCollectionNoMounts(ctx, col)
-		touched[col.workspaceHash] = true
-	}
-	for _, workspace := range workspaces {
-		w.reextractEdges(ctx, workspace)
-		touched[workspace] = true
-	}
-	w.resolveExpressMountsOnce(ctx, touched)
-}
-
-// resolveExpressMountsOnce runs the Express mount pass once for each workspace
-// a tick touched, after all of that tick's extraction and Ruby passes.
-func (w *Watcher) resolveExpressMountsOnce(ctx context.Context, touched map[string]bool) {
-	workspaces := make([]string, 0, len(touched))
-	for ws := range touched {
+	workspaces := make([]string, 0, len(cols)+len(reextract))
+	for ws := range cols {
 		workspaces = append(workspaces, ws)
+	}
+	for ws := range reextract {
+		if _, ok := cols[ws]; !ok {
+			workspaces = append(workspaces, ws)
+		}
 	}
 	sort.Strings(workspaces)
 	for _, ws := range workspaces {
-		w.resolveExpressMounts(ctx, ws)
+		w.processWorkspace(ctx, ws, cols[ws], reextract[ws], false)
 	}
+}
+
+// processWorkspace runs one tick's work for a workspace under its lease: the
+// scans of cols, a contextual re-extraction, the extraction version (when
+// record is set and every scan was complete) and then, once, the Express mount
+// pass, after all of the tick's extraction and Ruby passes.
+func (w *Watcher) processWorkspace(ctx context.Context, workspaceHash string, cols []watchedCollection, reextract, record bool) {
+	ctx, release := w.leaseWorkspace(ctx, workspaceHash)
+	defer release()
+	sort.Slice(cols, func(i, j int) bool { return cols[i].dirPath < cols[j].dirPath })
+	complete := true
+	for _, col := range cols {
+		if !w.scanCollectionNoMounts(ctx, col) {
+			complete = false
+		}
+	}
+	if reextract {
+		w.reextractEdges(ctx, workspaceHash)
+	}
+	// A workspace whose every collection was just extracted in full needs no
+	// upgrade pass: record the extraction version before the mount pass looks.
+	if record && complete {
+		w.recordExpressExtraction(ctx, workspaceHash)
+	}
+	w.resolveExpressMounts(ctx, workspaceHash)
 }
 
 func isContextualSourcePath(filePath string) bool {
@@ -699,26 +778,20 @@ func isContextualSourcePath(filePath string) bool {
 
 func (w *Watcher) processAll(ctx context.Context) {
 	w.mu.Lock()
-	cols := make([]watchedCollection, 0, len(w.collections))
+	cols := make(map[string][]watchedCollection)
 	for _, col := range w.collections {
-		cols = append(cols, col)
+		cols[col.workspaceHash] = append(cols[col.workspaceHash], col)
 	}
 	w.mu.Unlock()
 
-	touched := map[string]bool{}
-	for _, col := range cols {
-		complete := w.scanCollectionNoMounts(ctx, col)
-		prev, seen := touched[col.workspaceHash]
-		touched[col.workspaceHash] = complete && (!seen || prev)
+	workspaces := make([]string, 0, len(cols))
+	for ws := range cols {
+		workspaces = append(workspaces, ws)
 	}
-	// A workspace whose every collection was just extracted in full needs no
-	// upgrade pass: record the extraction version before the mount pass looks.
-	for ws, complete := range touched {
-		if complete {
-			w.recordExpressExtraction(ctx, ws)
-		}
+	sort.Strings(workspaces)
+	for _, ws := range workspaces {
+		w.processWorkspace(ctx, ws, cols[ws], false, true)
 	}
-	w.resolveExpressMountsOnce(ctx, touched)
 }
 
 // watchDir registers an fsnotify watch on dir unless it is already watched.
@@ -1892,6 +1965,8 @@ func (w *Watcher) ReextractSymbolsForWorkspace(ctx context.Context, workspaceHas
 	if w.symbolRegistry == nil {
 		return 0
 	}
+	ctx, release := w.leaseWorkspace(ctx, workspaceHash)
+	defer release()
 
 	w.mu.Lock()
 	var cols []watchedCollection
@@ -1971,6 +2046,18 @@ func (w *Watcher) backfillSymbolSpans(ctx context.Context) {
 	w.mu.Unlock()
 
 	for _, col := range cols {
+		if !w.backfillCollectionSymbolSpans(ctx, col) {
+			return
+		}
+	}
+}
+
+// backfillCollectionSymbolSpans is backfillSymbolSpans for one collection,
+// under its workspace's lease. It reports false when ctx ended.
+func (w *Watcher) backfillCollectionSymbolSpans(ctx context.Context, col watchedCollection) bool {
+	ctx, release := w.leaseWorkspace(ctx, col.workspaceHash)
+	defer release()
+	{
 		col = col.withRealRoot()
 		rows, err := w.queries.ListFilesWithStaleSymbolSpans(ctx, sqlc.ListFilesWithStaleSymbolSpansParams{
 			WorkspaceHash: col.workspaceHash,
@@ -1978,12 +2065,12 @@ func (w *Watcher) backfillSymbolSpans(ctx context.Context) {
 		})
 		if err != nil {
 			w.logger.Warn().Err(err).Str("collection", col.name).Msg("stale symbol span query failed")
-			continue
+			return true
 		}
 		var repaired, removed int64
 		for _, row := range rows {
 			if ctx.Err() != nil {
-				return
+				return false
 			}
 			path := row.FilePath
 			keep := func(msg string) {
@@ -2065,6 +2152,7 @@ func (w *Watcher) backfillSymbolSpans(ctx context.Context) {
 				Msg("backfilled stale symbol line spans")
 		}
 	}
+	return true
 }
 
 // deleteStaleSymbolSpanDocs removes the pre-#539 symbol docs still lacking a
@@ -2094,6 +2182,8 @@ func (w *Watcher) deleteStaleSymbolSpanDocs(ctx context.Context, col watchedColl
 // that were not admitted, reconciling orphans left by earlier index runs or by
 // files that became gitignored/oversized/deleted.
 func (w *Watcher) ReextractEdgesForWorkspace(ctx context.Context, workspaceHash string) int {
+	ctx, release := w.leaseWorkspace(ctx, workspaceHash)
+	defer release()
 	res := w.reextractEdges(ctx, workspaceHash)
 	if w.graphRegistry != nil {
 		w.resolveExpressMounts(ctx, workspaceHash)
@@ -2229,9 +2319,6 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res
 	}
 	complete := sweepSafe && sweepOK && failedCount == 0 && ctx.Err() == nil
 	if complete {
-		if beforeExpressVersionWrite != nil {
-			beforeExpressVersionWrite()
-		}
 		w.recordExpressExtraction(ctx, workspaceHash)
 	}
 	return reextractResult{Count: count, Complete: complete, Failed: failed, FailedCount: failedCount}

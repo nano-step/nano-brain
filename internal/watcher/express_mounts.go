@@ -60,7 +60,6 @@ type expressBackfillState struct {
 	running  bool
 	canceled bool
 	cancel   context.CancelFunc
-	done     chan struct{}
 }
 
 const recordExpressVersionSQL = `INSERT INTO graph_edges (workspace_id, source_node_id, target_node_id, edge_type, source_file_id, metadata)
@@ -88,35 +87,25 @@ func (w *Watcher) expressVersionCurrent(ctx context.Context, workspaceHash strin
 	return err != nil || n > 0
 }
 
-const clearExpressVersionSQL = `DELETE FROM graph_edges ge USING graph_nodes sf
-WHERE ge.workspace_id = resolve_workspace_short_id($1)
-  AND ge.source_file_id = sf.id
-  AND sf.node_key = $2`
-
-// expressDrainTimeout bounds how long a reset waits for a cancelled backfill
-// to exit. A run only holds the reset up while it is inside its short marker
-// write (an extractor stuck without honoring ctx cannot reach that write once
-// ctx is cancelled), so the bound is a safety net. Variable so tests can
-// shorten it.
-var expressDrainTimeout = 30 * time.Second
-
-// expressWriteTimeout bounds the marker INSERT and DELETE. They ignore the
-// cancellation of the run (a reset must not abort a started INSERT) but must
-// not hang the watcher or shutdown on an unavailable database.
+// expressWriteTimeout bounds the marker INSERT. It ignores the cancellation of
+// the run but must not hang the watcher or shutdown on an unavailable
+// database, nor a reset waiting for the run's lease.
 var expressWriteTimeout = 10 * time.Second
 
-// beforeExpressVersionWrite is a test seam called between the cancellation
-// check and the marker write of a full re-extraction.
-var beforeExpressVersionWrite func()
+// beforeExpressVersionWrite is a test seam called with the run's ctx right
+// before the marker write.
+var beforeExpressVersionWrite func(context.Context)
 
 // recordExpressExtraction stores the current version after a complete
-// re-extraction of an Express workspace. The write ignores cancellation of
-// ctx: it is one short statement, so it either did not start or finished
-// before a reset that cancelled the run has drained it, and the reset then
-// removes the marker (clearExpressExtraction).
+// extraction of an Express workspace. The write ignores cancellation of ctx:
+// the caller holds the workspace lease, so a reset waits for the write to end
+// and then wipes the marker with the rest of the workspace (#782).
 func (w *Watcher) recordExpressExtraction(ctx context.Context, workspaceHash string) {
 	if w.db == nil || !w.workspaceHasExpress(workspaceHash) {
 		return
+	}
+	if beforeExpressVersionWrite != nil {
+		beforeExpressVersionWrite(ctx)
 	}
 	meta, _ := json.Marshal(map[string]any{"kind": expressVersionKind, "version": expressExtractionVersion})
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), expressWriteTimeout)
@@ -124,19 +113,6 @@ func (w *Watcher) recordExpressExtraction(ctx context.Context, workspaceHash str
 	if _, err := w.db.ExecContext(wctx, recordExpressVersionSQL,
 		workspaceHash, expressVersionFile, expressVersionFile+"::express", meta); err != nil {
 		w.logger.Warn().Err(err).Str("workspace", workspaceHash).Msg("express mounts: record extraction version failed")
-	}
-}
-
-// clearExpressExtraction removes the recorded extraction version, so the next
-// pass re-extracts the workspace.
-func (w *Watcher) clearExpressExtraction(ctx context.Context, workspaceHash string) {
-	if w.db == nil {
-		return
-	}
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), expressWriteTimeout)
-	defer cancel()
-	if _, err := w.db.ExecContext(wctx, clearExpressVersionSQL, workspaceHash, expressVersionFile); err != nil {
-		w.logger.Warn().Err(err).Str("workspace", workspaceHash).Msg("express mounts: clear extraction version failed")
 	}
 }
 
@@ -160,7 +136,6 @@ func (w *Watcher) beginExpressBackfill(workspaceHash string) (*expressBackfillSt
 	st.running = true
 	st.canceled = false
 	st.cancel = nil
-	st.done = make(chan struct{})
 	return st, true
 }
 
@@ -175,18 +150,17 @@ func (w *Watcher) attachExpressBackfillCancel(st *expressBackfillState, cancel c
 	}
 }
 
-// cancelExpressBackfillLocked cancels the workspace's in-flight run, if any,
-// and returns a channel closed when that run has finished. Caller holds w.mu.
-func (w *Watcher) cancelExpressBackfillLocked(workspaceHash string) <-chan struct{} {
+// cancelExpressBackfillLocked cancels the workspace's in-flight run, if any.
+// Caller holds w.mu.
+func (w *Watcher) cancelExpressBackfillLocked(workspaceHash string) {
 	st := w.expressBackfill[workspaceHash]
 	if st == nil || !st.running {
-		return nil
+		return
 	}
 	st.canceled = true
 	if st.cancel != nil {
 		st.cancel()
 	}
-	return st.done
 }
 
 // dropExpressBackfillLocked forgets a workspace that was removed: its run is
@@ -206,10 +180,6 @@ func (w *Watcher) finishExpressBackfill(workspaceHash string, st *expressBackfil
 	defer w.mu.Unlock()
 	st.running = false
 	st.cancel = nil
-	if st.done != nil {
-		close(st.done)
-		st.done = nil
-	}
 	if w.expressBackfill[workspaceHash] != st {
 		return 0
 	}

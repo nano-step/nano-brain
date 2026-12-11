@@ -105,7 +105,7 @@ func TestExpressBackfillStateClearedOnLastCollectionUnwatchAndReset(t *testing.T
 	dir := t.TempDir()
 	other := t.TempDir()
 	newWatcher := func() *Watcher {
-		w := &Watcher{collections: map[collectionKey]watchedCollection{
+		w := &Watcher{dirty: map[collectionKey]bool{}, collections: map[collectionKey]watchedCollection{
 			{workspaceHash: "ws", dirPath: dir}:   {workspaceHash: "ws", dirPath: dir},
 			{workspaceHash: "ws", dirPath: other}: {workspaceHash: "ws", dirPath: other},
 		}}
@@ -131,7 +131,9 @@ func TestExpressBackfillStateClearedOnLastCollectionUnwatchAndReset(t *testing.T
 
 	w = newWatcher()
 	w.finishExpressBackfill("ws", w.expressBackfill["ws"], false)
-	w.ResetWorkspaceState(context.Background(), "ws")
+	if err := w.ResetWorkspace(context.Background(), "ws", func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
 	if _, kept := w.expressBackfill["ws"]; kept {
 		t.Error("a workspace reset must drop the backoff entry")
 	}
@@ -139,7 +141,7 @@ func TestExpressBackfillStateClearedOnLastCollectionUnwatchAndReset(t *testing.T
 
 func TestExpressBackfillStateLifecycleIsRaceFree(t *testing.T) {
 	dir := t.TempDir()
-	w := &Watcher{collections: map[collectionKey]watchedCollection{
+	w := &Watcher{dirty: map[collectionKey]bool{}, collections: map[collectionKey]watchedCollection{
 		{workspaceHash: "ws", dirPath: dir}: {workspaceHash: "ws", dirPath: dir},
 	}}
 	var wg sync.WaitGroup
@@ -153,7 +155,7 @@ func TestExpressBackfillStateLifecycleIsRaceFree(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			w.ResetWorkspaceState(context.Background(), "ws")
+			_ = w.ResetWorkspace(context.Background(), "ws", func(context.Context) error { return nil })
 		}()
 		go func() {
 			defer wg.Done()
@@ -163,55 +165,45 @@ func TestExpressBackfillStateLifecycleIsRaceFree(t *testing.T) {
 	wg.Wait()
 }
 
-func TestExpressBackfillResetKeepsGuardUntilRunningRunExits(t *testing.T) {
-	w := &Watcher{}
-	st, ok := w.beginExpressBackfill("ws")
-	if !ok {
-		t.Fatal("setup: begin failed")
-	}
-	cancelled := make(chan struct{})
-	w.attachExpressBackfillCancel(st, func() { close(cancelled) })
+func TestResetWorkspaceWaitsForLeaseAndCancelsOnlyThatWorkspace(t *testing.T) {
+	w := &Watcher{dirty: map[collectionKey]bool{}}
+	ctx, release := w.leaseWorkspace(context.Background(), "ws")
+	otherCtx, releaseOther := w.leaseWorkspace(context.Background(), "other")
+	defer releaseOther()
 
-	resetDone := make(chan struct{})
+	wiped := make(chan struct{})
+	resetDone := make(chan error, 1)
 	go func() {
-		w.ResetWorkspaceState(context.Background(), "ws")
-		close(resetDone)
+		resetDone <- w.ResetWorkspace(context.Background(), "ws", func(context.Context) error {
+			close(wiped)
+			return nil
+		})
 	}()
-	<-cancelled
-
-	if _, ok := w.beginExpressBackfill("ws"); ok {
-		t.Error("a reset deleted the in-flight guard: a second run could overlap the one still re-extracting")
-	}
+	<-ctx.Done()
 	select {
-	case <-resetDone:
-		t.Error("reset returned while the old run was still running")
+	case <-wiped:
+		t.Fatal("reset wiped the workspace while a writer still held its lease")
 	default:
 	}
 
-	w.finishExpressBackfill("ws", st, false)
-	<-resetDone
-	if _, kept := w.expressBackfill["ws"]; kept {
-		t.Error("reset must drop the entry once the old run has exited")
+	release()
+	if err := <-resetDone; err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := w.beginExpressBackfill("ws"); !ok {
-		t.Error("a new run must be able to start after the reset")
+	if otherCtx.Err() != nil {
+		t.Error("a reset cancelled another workspace's lease")
+	}
+	after, releaseAfter := w.leaseWorkspace(context.Background(), "ws")
+	defer releaseAfter()
+	if after.Err() != nil {
+		t.Error("a lease taken after the reset must not be cancelled")
 	}
 }
 
-func TestExpressBackfillResetDrainIsBounded(t *testing.T) {
-	old := expressDrainTimeout
-	expressDrainTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { expressDrainTimeout = old })
-
-	w := &Watcher{}
-	st, ok := w.beginExpressBackfill("ws")
-	if !ok {
-		t.Fatal("setup: begin failed")
-	}
-	w.attachExpressBackfillCancel(st, func() {})
-
-	w.ResetWorkspaceState(context.Background(), "ws")
-	if w.expressBackfill["ws"] == nil || !w.expressBackfill["ws"].running {
-		t.Error("a run that did not exit keeps its in-flight marker after the bounded wait")
+func TestResetWorkspaceWithoutWatcherJustWipes(t *testing.T) {
+	var w *Watcher
+	called := false
+	if err := w.ResetWorkspace(context.Background(), "ws", func(context.Context) error { called = true; return nil }); err != nil || !called {
+		t.Fatalf("nil watcher must run the wipe: called=%v err=%v", called, err)
 	}
 }

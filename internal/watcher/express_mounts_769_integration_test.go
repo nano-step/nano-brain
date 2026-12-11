@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -897,6 +896,15 @@ func (b *blockingExtractor) ExtractEdges(string, []byte) ([]graph.Edge, error) {
 	return nil, nil
 }
 
+// gateResetStarted returns a channel closed once a reset of ws has cancelled
+// the leases taken before it.
+func gateResetStarted(w *Watcher, ws string) <-chan struct{} {
+	g := w.workspaceGate(ws)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.ctx.Done()
+}
+
 func TestExpressMountResetDuringBackfillNeverRecordsVersion(t *testing.T) {
 	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
 	ex := &blockingExtractor{entered: make(chan struct{}), release: make(chan struct{})}
@@ -905,25 +913,18 @@ func TestExpressMountResetDuringBackfillNeverRecordsVersion(t *testing.T) {
 
 	runDone := make(chan struct{})
 	go func() {
-		f.w.upgradeExpressExtraction(ctx, f.ws)
+		f.w.processWorkspace(ctx, f.ws, nil, false, false)
 		close(runDone)
 	}()
 	<-ex.entered
 
+	started := gateResetStarted(f.w, f.ws)
 	resetDone := make(chan struct{})
 	go func() {
-		f.w.ResetWorkspaceState(ctx, f.ws)
+		_ = f.w.ResetWorkspace(ctx, f.ws, func(context.Context) error { return nil })
 		close(resetDone)
 	}()
-	for {
-		f.w.mu.Lock()
-		canceled := f.w.expressBackfill[f.ws].canceled
-		f.w.mu.Unlock()
-		if canceled {
-			break
-		}
-		runtime.Gosched()
-	}
+	<-started
 
 	if _, ok := f.w.beginExpressBackfill(f.ws); ok {
 		t.Fatal("a second backfill started while the reset run was still re-extracting")
@@ -948,48 +949,6 @@ func TestExpressMountNeverIndexedBinaryFileDoesNotBlockUpgrade(t *testing.T) {
 	}
 }
 
-func TestExpressMountResetRemovesMarkerWrittenByRacingRun(t *testing.T) {
-	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
-	ctx := context.Background()
-
-	paused, resume := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	beforeExpressVersionWrite = func() {
-		once.Do(func() { close(paused) })
-		<-resume
-	}
-	t.Cleanup(func() { beforeExpressVersionWrite = nil })
-
-	runDone := make(chan struct{})
-	go func() {
-		f.w.upgradeExpressExtraction(ctx, f.ws)
-		close(runDone)
-	}()
-	<-paused
-
-	resetDone := make(chan struct{})
-	go func() {
-		f.w.ResetWorkspaceState(ctx, f.ws)
-		close(resetDone)
-	}()
-	for {
-		f.w.mu.Lock()
-		canceled := f.w.expressBackfill[f.ws].canceled
-		f.w.mu.Unlock()
-		if canceled {
-			break
-		}
-		runtime.Gosched()
-	}
-
-	close(resume)
-	<-runDone
-	<-resetDone
-	if f.w.expressVersionCurrent(ctx, f.ws) {
-		t.Error("a marker written by a run racing the reset survived it")
-	}
-}
-
 func TestExpressMountMarkerWritesAreBoundedWhenDatabaseBlocks(t *testing.T) {
 	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
 	ctx := context.Background()
@@ -1009,13 +968,12 @@ func TestExpressMountMarkerWritesAreBoundedWhenDatabaseBlocks(t *testing.T) {
 	finished := make(chan struct{})
 	go func() {
 		f.w.recordExpressExtraction(ctx, f.ws)
-		f.w.clearExpressExtraction(ctx, f.ws)
 		close(finished)
 	}()
 	select {
 	case <-finished:
 	case <-time.After(10 * time.Second):
-		t.Fatal("marker writes did not return while the table was locked")
+		t.Fatal("the marker write did not return while the table was locked")
 	}
 
 	if err := lockTx.Rollback(); err != nil {

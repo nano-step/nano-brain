@@ -13,6 +13,8 @@ import (
 type ResetWorkspaceQuerier interface {
 	CountDocumentsByWorkspace(ctx context.Context, workspaceHash string) (int64, error)
 	DeleteDocumentsByWorkspace(ctx context.Context, workspaceHash string) error
+	DeleteGraphEdgesByWorkspace(ctx context.Context, workspaceHash string) error
+	DeleteAllFunctionFlowcharts(ctx context.Context, workspaceHash string) error
 	DeleteCodeSummarizationUsageByWorkspace(ctx context.Context, workspaceHash string) error
 	DeleteCodeSummarizationFailuresByWorkspace(ctx context.Context, workspaceHash string) error
 }
@@ -21,10 +23,12 @@ type resetWorkspaceTxBeginner interface {
 	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 }
 
-// WorkspaceStateResetter drops a watcher's in-memory state for a reset
-// workspace. *watcher.Watcher satisfies it.
-type WorkspaceStateResetter interface {
-	ResetWorkspaceState(ctx context.Context, workspaceHash string)
+// WorkspaceResetter runs a workspace wipe while none of its own writers for
+// that workspace runs, then forgets the workspace's in-memory state so the
+// next scan re-indexes it (#782). *watcher.Watcher satisfies it, a nil one
+// included (serve-only mode).
+type WorkspaceResetter interface {
+	ResetWorkspace(ctx context.Context, workspaceHash string, wipe func(context.Context) error) error
 }
 
 type resetWorkspaceRequest struct {
@@ -38,7 +42,7 @@ type resetWorkspaceResponse struct {
 
 // ResetWorkspace godoc
 // @Summary      Delete all documents in a workspace
-// @Description  Deletes all documents (and related code-summarization data) for a workspace without removing the workspace registration itself
+// @Description  Deletes all documents, graph edges, flowcharts and code-summarization data for a workspace without removing the workspace registration itself
 // @Tags         workspaces
 // @Accept       json
 // @Produce      json
@@ -47,7 +51,7 @@ type resetWorkspaceResponse struct {
 // @Failure      400 {object} map[string]string
 // @Failure      500 {object} map[string]string
 // @Router       /api/v1/reset-workspace [post]
-func ResetWorkspace(q ResetWorkspaceQuerier, db resetWorkspaceTxBeginner, fw WorkspaceStateResetter, logger zerolog.Logger) echo.HandlerFunc {
+func ResetWorkspace(q ResetWorkspaceQuerier, db resetWorkspaceTxBeginner, fw WorkspaceResetter, logger zerolog.Logger) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		var req resetWorkspaceRequest
 		if err := c.Bind(&req); err != nil {
@@ -57,59 +61,44 @@ func ResetWorkspace(q ResetWorkspaceQuerier, db resetWorkspaceTxBeginner, fw Wor
 			return echo.NewHTTPError(http.StatusBadRequest, "workspace is required")
 		}
 
-		ctx := c.Request().Context()
-
-		// Cancel and drain a running backfill before any data is deleted.
-		if fw != nil {
-			fw.ResetWorkspaceState(ctx, req.Workspace)
-		}
-
-		count, err := q.CountDocumentsByWorkspace(ctx, req.Workspace)
-		if err != nil {
-			logger.Error().Err(err).Str("workspace", req.Workspace).Msg("count documents failed")
-			return echo.NewHTTPError(http.StatusInternalServerError, "failed to count documents")
-		}
-
-		if db == nil {
-			if err := q.DeleteDocumentsByWorkspace(ctx, req.Workspace); err != nil {
-				logger.Error().Err(err).Str("workspace", req.Workspace).Msg("delete documents failed")
-				return echo.NewHTTPError(http.StatusInternalServerError, "failed to delete documents")
+		var count int64
+		wipe := func(ctx context.Context) error {
+			n, err := q.CountDocumentsByWorkspace(ctx, req.Workspace)
+			if err != nil {
+				logger.Error().Err(err).Str("workspace", req.Workspace).Msg("count documents failed")
+				return echo.NewHTTPError(http.StatusInternalServerError, "failed to count documents")
 			}
-			if err := q.DeleteCodeSummarizationUsageByWorkspace(ctx, req.Workspace); err != nil {
-				logger.Warn().Err(err).Str("workspace", req.Workspace).Msg("failed to cleanup code summarization usage")
+			count = n
+			if db == nil {
+				return wipeWorkspace(ctx, q, req.Workspace, logger)
 			}
-			if err := q.DeleteCodeSummarizationFailuresByWorkspace(ctx, req.Workspace); err != nil {
-				logger.Warn().Err(err).Str("workspace", req.Workspace).Msg("failed to cleanup code summarization failures")
-			}
-		} else {
 			tx, err := db.BeginTx(ctx, nil)
 			if err != nil {
 				logger.Error().Err(err).Str("workspace", req.Workspace).Msg("begin transaction failed")
 				return echo.NewHTTPError(http.StatusInternalServerError, "failed to begin transaction")
 			}
-			txq := sqlc.New(tx)
-			if err := txq.DeleteDocumentsByWorkspace(ctx, req.Workspace); err != nil {
+			// Inside a tx a failed statement aborts it, so every failure rolls
+			// back and surfaces the real error (issue #714).
+			if err := wipeWorkspace(ctx, sqlc.New(tx), req.Workspace, logger); err != nil {
 				_ = tx.Rollback()
-				logger.Error().Err(err).Str("workspace", req.Workspace).Msg("delete documents failed")
-				return echo.NewHTTPError(http.StatusInternalServerError, "failed to delete documents")
-			}
-			// Inside a tx a failed statement aborts it — warn-and-continue would
-			// make Commit fail with "current transaction is aborted". Roll back
-			// and surface the real error instead (issue #714).
-			if err := txq.DeleteCodeSummarizationUsageByWorkspace(ctx, req.Workspace); err != nil {
-				_ = tx.Rollback()
-				logger.Error().Err(err).Str("workspace", req.Workspace).Msg("failed to cleanup code summarization usage")
-				return echo.NewHTTPError(http.StatusInternalServerError, "failed to cleanup code summarization usage")
-			}
-			if err := txq.DeleteCodeSummarizationFailuresByWorkspace(ctx, req.Workspace); err != nil {
-				_ = tx.Rollback()
-				logger.Error().Err(err).Str("workspace", req.Workspace).Msg("failed to cleanup code summarization failures")
-				return echo.NewHTTPError(http.StatusInternalServerError, "failed to cleanup code summarization failures")
+				return err
 			}
 			if err := tx.Commit(); err != nil {
 				logger.Error().Err(err).Str("workspace", req.Workspace).Msg("commit transaction failed")
 				return echo.NewHTTPError(http.StatusInternalServerError, "failed to commit transaction")
 			}
+			return nil
+		}
+
+		ctx := c.Request().Context()
+		var err error
+		if fw != nil {
+			err = fw.ResetWorkspace(ctx, req.Workspace, wipe)
+		} else {
+			err = wipe(ctx)
+		}
+		if err != nil {
+			return err
 		}
 
 		reqLog := LoggerFromCtx(c, logger)
@@ -124,6 +113,28 @@ func ResetWorkspace(q ResetWorkspaceQuerier, db resetWorkspaceTxBeginner, fw Wor
 			Workspace:        req.Workspace,
 		})
 	}
+}
+
+// wipeWorkspace deletes a workspace's documents (chunks cascade), graph edges
+// and flowcharts (no FK to documents, #535) and code-summarization data.
+func wipeWorkspace(ctx context.Context, q ResetWorkspaceQuerier, workspaceHash string, logger zerolog.Logger) error {
+	steps := []struct {
+		run func(context.Context, string) error
+		msg string
+	}{
+		{q.DeleteDocumentsByWorkspace, "delete documents"},
+		{q.DeleteGraphEdgesByWorkspace, "delete graph edges"},
+		{q.DeleteAllFunctionFlowcharts, "delete flowcharts"},
+		{q.DeleteCodeSummarizationUsageByWorkspace, "cleanup code summarization usage"},
+		{q.DeleteCodeSummarizationFailuresByWorkspace, "cleanup code summarization failures"},
+	}
+	for _, s := range steps {
+		if err := s.run(ctx, workspaceHash); err != nil {
+			logger.Error().Err(err).Str("workspace", workspaceHash).Msg(s.msg + " failed")
+			return echo.NewHTTPError(http.StatusInternalServerError, "failed to "+s.msg)
+		}
+	}
+	return nil
 }
 
 var _ ResetWorkspaceQuerier = (*sqlc.Queries)(nil)
