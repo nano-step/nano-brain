@@ -189,7 +189,7 @@ defines the exact PASS condition.
 Current explicit rules with IDs:
 - **R1** — 1 PR = 1 issue (gate 3.8)
 - **R7** — `[HARNESS-OVERRIDE]: <reason>` mechanism (gate 3.6)
-- **R19, R20** — smoke:e2e evidence required (gate 3.12)
+- **R19, R20** — smoke:e2e evidence required (gate 3.12); only `smoke-e2e-*` files this branch adds or modifies are checked, and none added = FAIL
 - **R27** — Review Verdict: PASS literal required (gate 3.5)
 - **R28** — Archive blocked without Review Verdict: PASS (gate 4.3)
 - **R29** — Max 3 PR commits (gate 3.11)

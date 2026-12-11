@@ -793,25 +793,29 @@ phase_pre_merge() {
         add_check "SKIP" "3.11 Cannot determine merge-base with origin/master"
     fi
 
-    # 3.12 smoke:e2e evidence for user-feature/bug-fix changes (R19, R20)
+    # 3.12 smoke:e2e evidence for user-feature/bug-fix changes (R19, R20).
+    # Only evidence files this branch adds or modifies count: scanning every
+    # docs/evidence/smoke-e2e-* made old, unrelated files fail new PRs.
     if [[ "$change_type" == "docs" || "$change_type" == "test-only" ]]; then
         add_check "SKIP" "3.12 ${change_type} change — no runtime surface, smoke:e2e not required (R92)"
-    elif [[ -n "$branch_slug" ]]; then
-        smoke_file=$(find docs/evidence -name "smoke-e2e-${branch_slug}*" -type f 2>/dev/null | head -1)
-        if [[ -z "$smoke_file" && -n "$story_id" ]]; then
-            smoke_file=$(find docs/evidence -name "smoke-e2e-${story_id}*" -type f 2>/dev/null | head -1)
-        fi
-        if [[ -n "$smoke_file" ]]; then
-            if grep -qE '^(curl|HTTP/[12])' "$smoke_file"; then
+    elif [[ -z "$cc_base" ]]; then
+        add_check "SKIP" "3.12 Cannot determine merge-base with origin/master"
+    else
+        smoke_files=$(git diff --name-only --diff-filter=AM "$cc_base"...HEAD -- docs/evidence 2>/dev/null \
+            | grep -E '(^|/)smoke-e2e-[^/]*$' || true)
+        if [[ -z "$smoke_files" ]]; then
+            add_check "FAIL" "3.12 Branch adds no docs/evidence/**/smoke-e2e-* file (R19: required for user-feature/bug-fix)" "R19"
+        else
+            smoke_bad=""
+            while IFS= read -r smoke_file; do
+                grep -qE '^(curl|HTTP/[12])' "$smoke_file" 2>/dev/null || smoke_bad="$smoke_bad $smoke_file"
+            done <<< "$smoke_files"
+            if [[ -z "$smoke_bad" ]]; then
                 add_check "PASS" "3.12 smoke:e2e evidence with curl/HTTP found (R19, R20)"
             else
-                add_check "FAIL" "3.12 $smoke_file has no curl command or HTTP response" "R20"
+                add_check "FAIL" "3.12 no curl command or HTTP response in:$smoke_bad" "R20"
             fi
-        else
-            add_check "SKIP" "3.12 No smoke-e2e-${branch_slug}*.{md,txt} (R19: required if change-type ∈ {user-feature, bug-fix})"
         fi
-    else
-        add_check "SKIP" "3.12 Cannot determine story ID for smoke:e2e check"
     fi
 
     # 3.13 smoke:ui — REMOVED (UI migrated to standalone dashboard repo)
