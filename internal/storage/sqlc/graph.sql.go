@@ -681,6 +681,7 @@ SELECT DISTINCT source_node, target_node
 FROM graph_edge_views
 WHERE workspace_hash = $1
   AND edge_type = 'http'
+  AND COALESCE(metadata->>'mount', '') <> 'aliased'
 ORDER BY source_node
 `
 

@@ -117,7 +117,7 @@ func TestResetWorkspaceTxCleanupFailureRollsBack(t *testing.T) {
 	rec := httptest.NewRecorder()
 	c := e.NewContext(req, rec)
 
-	h := handlers.ResetWorkspace(q, db, zerolog.Nop())
+	h := handlers.ResetWorkspace(q, db, nil, zerolog.Nop())
 	err := h(c)
 	if err == nil {
 		t.Fatal("expected 500 when summarization cleanup fails inside tx")

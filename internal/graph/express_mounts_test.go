@@ -466,3 +466,15 @@ func TestResolveExpressMounts_DerivedKeyEqualToLocalEdgeIsNotAliased(t *testing.
 		t.Fatalf("the local edge now is the mounted URL's edge and must not be flagged aliased")
 	}
 }
+
+func TestResolveExpressMounts_DirectAndMountedSameRouteIsNotAliased(t *testing.T) {
+	res := graph.ResolveExpressMounts(mountFixtureEdges(t, map[string]string{
+		"api/app.js": "import express from 'express';\nconst app = express();\nconst router = express.Router();\napp.get('/health', getHealth);\nrouter.get('/health', getHealth);\napp.use('/api', router);\n",
+	}))
+	if got := derivedHandlers(res, "GET /api/health"); len(got) != 1 {
+		t.Fatalf("setup: the mounted route must derive GET /api/health, got %v", got)
+	}
+	if got := mountMarks(res)["GET /health -> getHealth"]; got == "aliased" {
+		t.Error("the app serves GET /health directly, so the shared edge must not be flagged aliased")
+	}
+}

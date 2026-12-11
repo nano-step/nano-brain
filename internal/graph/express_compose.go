@@ -165,6 +165,7 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 	type routeKey struct{ key, handler string }
 	var joinable []routeKey
 	seenLink := map[string]bool{}
+	localServed := map[string]bool{}
 	type walked struct {
 		prefixes   []string
 		unresolved bool
@@ -226,6 +227,7 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 		if localKept {
 			joinable = append(joinable, routeKey{localKey, target})
 			link(localKey)
+			localServed[localKey+"\x00"+r.handler] = true
 		}
 
 		want := ""
@@ -249,14 +251,16 @@ func ResolveExpressMounts(edges []Edge) ExpressMountResult {
 
 	// A derived route whose key and handler equal a router-local edge cannot be
 	// written next to it (same identity), so that edge itself serves the
-	// mounted URL and must not be flagged as an unreachable alias.
+	// mounted URL and must not be flagged as an unreachable alias. The same
+	// holds for an edge another registration serves at its own path, such as
+	// app.get and router.get sharing one key and handler.
 	servedByDerived := map[string]bool{}
 	for _, e := range res.Routes {
 		servedByDerived[e.SourceNode+"\x00"+e.TargetNode] = true
 	}
 	kept := res.MountUpdates[:0]
 	for _, u := range res.MountUpdates {
-		if metaString(u.Metadata, "mount") == "aliased" && servedByDerived[u.SourceNode+"\x00"+u.TargetNode] {
+		if metaString(u.Metadata, "mount") == "aliased" && (servedByDerived[u.SourceNode+"\x00"+u.TargetNode] || localServed[u.SourceNode+"\x00"+u.TargetNode]) {
 			if metaString(legacy[u.SourceNode+"\x00"+u.TargetNode].Metadata, "mount") == "" {
 				continue
 			}

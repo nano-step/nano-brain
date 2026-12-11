@@ -21,6 +21,12 @@ type resetWorkspaceTxBeginner interface {
 	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 }
 
+// WorkspaceStateResetter drops a watcher's in-memory state for a reset
+// workspace. *watcher.Watcher satisfies it.
+type WorkspaceStateResetter interface {
+	ResetWorkspaceState(ctx context.Context, workspaceHash string)
+}
+
 type resetWorkspaceRequest struct {
 	Workspace string `json:"workspace"`
 }
@@ -41,7 +47,7 @@ type resetWorkspaceResponse struct {
 // @Failure      400 {object} map[string]string
 // @Failure      500 {object} map[string]string
 // @Router       /api/v1/reset-workspace [post]
-func ResetWorkspace(q ResetWorkspaceQuerier, db resetWorkspaceTxBeginner, logger zerolog.Logger) echo.HandlerFunc {
+func ResetWorkspace(q ResetWorkspaceQuerier, db resetWorkspaceTxBeginner, fw WorkspaceStateResetter, logger zerolog.Logger) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		var req resetWorkspaceRequest
 		if err := c.Bind(&req); err != nil {
@@ -52,6 +58,11 @@ func ResetWorkspace(q ResetWorkspaceQuerier, db resetWorkspaceTxBeginner, logger
 		}
 
 		ctx := c.Request().Context()
+
+		// Cancel and drain a running backfill before any data is deleted.
+		if fw != nil {
+			fw.ResetWorkspaceState(ctx, req.Workspace)
+		}
 
 		count, err := q.CountDocumentsByWorkspace(ctx, req.Workspace)
 		if err != nil {

@@ -60,7 +60,7 @@ func TestResetWorkspace_NonTxPath(t *testing.T) {
 	rec := httptest.NewRecorder()
 	c := e.NewContext(req, rec)
 
-	h := handlers.ResetWorkspace(q, nil, zerolog.Nop())
+	h := handlers.ResetWorkspace(q, nil, nil, zerolog.Nop())
 	if err := h(c); err != nil {
 		t.Fatalf("handler returned error: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestResetWorkspace_MissingWorkspace(t *testing.T) {
 	rec := httptest.NewRecorder()
 	c := e.NewContext(req, rec)
 
-	h := handlers.ResetWorkspace(q, nil, zerolog.Nop())
+	h := handlers.ResetWorkspace(q, nil, nil, zerolog.Nop())
 	err := h(c)
 	if err == nil {
 		t.Fatal("expected error for missing workspace")
