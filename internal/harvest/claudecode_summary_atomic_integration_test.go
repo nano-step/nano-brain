@@ -280,6 +280,27 @@ func TestUnreadableExportFolderDoesNotBlockReconciliation(t *testing.T) {
 	}
 }
 
+func TestExportCleanupQueueRollsBackWithReconciliation(t *testing.T) {
+	e := newAtomicEnv(t)
+	e.h.WithExportCleanup(summarize.NewExportCleanup(e.db, e.out, zerolog.Nop()))
+	if n := e.harvestErrors(); n != 0 {
+		t.Fatalf("initial harvest errors: %d", n)
+	}
+	e.register("child")
+	restore := e.failChildWrites()
+	defer restore()
+	if n := e.harvestErrors(); n == 0 {
+		t.Fatal("expected the injected reconciliation failure")
+	}
+	var count int
+	if err := e.db.QueryRowContext(e.ctx, `SELECT count(*) FROM pending_export_removals`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("pending count=%d err=%v", count, err)
+	}
+	if len(e.exports("parent")) != 2 {
+		t.Fatal("failed reconciliation changed the old exports")
+	}
+}
+
 // TestObsoleteExportThatCannotBeRemovedWarnsAndHarvestSucceeds: removal is best
 // effort. With the parent's export folder read-only the harvest still succeeds,
 // the database is correct, and a warning names the leftover file, its owner and
