@@ -636,4 +636,36 @@ func TestClaudeDiscoveryRevisedDocumentKeepsItsID(t *testing.T) {
 	if after.ID != before.ID || after.ContentHash == before.ContentHash {
 		t.Fatalf("id kept = %v, content revised = %v; want both true", after.ID == before.ID, after.ContentHash != before.ContentHash)
 	}
+	if n := f.pendingRemovals(); n != 1 {
+		t.Fatalf("queued removals = %d, want the replaced raw document's export queued once", n)
+	}
+}
+
+// TestClaudeDiscoveryInterruptedRevisionStillQueuesTheOldExport: a summary that
+// replaced a parent's document commits on its own; if the child's write then
+// fails, the old export must already be queued for removal.
+func TestClaudeDiscoveryInterruptedRevisionStillQueuesTheOldExport(t *testing.T) {
+	f := newSegFixture(t)
+	alpha, innerSub := f.paths["alpha"], filepath.Join(f.paths["inner"], "src")
+	f.unregister("inner")
+	sum := &removingSummarizer{countingSummarizer: countingSummarizer{db: f.q}}
+	f.h.setSummarizer(sum)
+
+	f.write("ses_int", segTurns(alpha, "intParent", 3), segTurns(innerSub, "intChild", 3))
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("cycle 1 errors = %d", errCount)
+	}
+	f.register("inner")
+	restore := f.failDocWritesFor("inner")
+	defer restore()
+	if _, errCount := f.harvest(); errCount == 0 {
+		t.Fatal("cycle 2 must report the injected write failure")
+	}
+	var queued int
+	if err := f.db.QueryRowContext(f.ctx, `SELECT count(*) FROM pending_export_removals WHERE workspace_hash = $1 AND title = 'Claude Code Session ses_int'`, f.hashes["alpha"]).Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued != 1 {
+		t.Fatalf("queued removals for the parent = %d, want 1 although retirement never ran", queued)
+	}
 }

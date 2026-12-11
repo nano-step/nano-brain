@@ -248,7 +248,6 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 	var tally harvestTally
 	var firstErr error
 	planned := make(map[string]bool, len(plans))
-	var superseded []*claudeSessionDoc
 	// Without a summarizer every write is a raw write, so the whole
 	// reconciliation is one transaction and a failure leaves the previous state
 	// exactly as it was. With a summarizer each summary is persisted by its own
@@ -276,9 +275,6 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 			}
 			continue
 		}
-		if res != harvestSkipped && doc != nil {
-			superseded = append(superseded, doc)
-		}
 		switch res {
 		case harvestSummary:
 			tally.summary++
@@ -299,7 +295,7 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 				obsolete = append(obsolete, doc)
 			}
 		}
-		firstErr = h.retireSessionDocs(ctx, sessionID, obsolete, superseded, batch)
+		firstErr = h.retireSessionDocs(ctx, sessionID, obsolete, batch)
 	}
 	if firstErr == nil && batch != nil {
 		if err := batch.tx.Commit(); err != nil {
@@ -331,7 +327,6 @@ type claudeSessionDoc struct {
 	workspace string
 	content   string
 	signature string
-	summary   bool
 }
 
 const claudeSignatureTagPrefix = "harvest-sig:"
@@ -358,9 +353,6 @@ func (h *ClaudeCodeHarvester) sessionDocs(ctx context.Context, sourcePath string
 		for _, tag := range tags {
 			if sig, ok := strings.CutPrefix(tag, claudeSignatureTagPrefix); ok {
 				doc.signature = sig
-			}
-			if tag == "summary" {
-				doc.summary = true
 			}
 		}
 		doc.workspace = workspace
@@ -392,13 +384,29 @@ type rawBatch struct {
 	chunkIDs []uuid.UUID
 }
 
+// queueExportRemoval records the disk export of a stored document that is
+// about to be replaced or deleted, whatever kind of document it is: the export
+// backfill covers raw documents as well as summaries. The entry is keyed by the
+// stored content, so an edited export is never removed.
+func (h *ClaudeCodeHarvester) queueExportRemoval(ctx context.Context, exec interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, sessionID string, doc *claudeSessionDoc) error {
+	sum := sha256.Sum256([]byte(doc.content))
+	if _, err := exec.ExecContext(ctx, `INSERT INTO pending_export_removals (workspace_hash, workspace_name, source, title, content_sha256)
+		SELECT $1, COALESCE((SELECT name FROM workspaces WHERE hash = $1), ''), 'claude', $2, $3
+		ON CONFLICT DO NOTHING`, doc.workspace, "Claude Code Session "+sessionID, hex.EncodeToString(sum[:])); err != nil {
+		return fmt.Errorf("queue export removal: %w", err)
+	}
+	return nil
+}
+
 // retireSessionDocs deletes the obsolete documents (chunks cascade) and queues
-// the disk exports of every deleted or replaced summary for removal. With a
+// their disk exports for removal. With a
 // batch it runs inside the batch's transaction; otherwise it opens its own and
 // then tries the removals once. A removal that cannot be done now stays queued
 // and is retried on later cycles.
-func (h *ClaudeCodeHarvester) retireSessionDocs(ctx context.Context, sessionID string, obsolete, superseded []*claudeSessionDoc, batch *rawBatch) error {
-	if len(obsolete) == 0 && len(superseded) == 0 {
+func (h *ClaudeCodeHarvester) retireSessionDocs(ctx context.Context, sessionID string, obsolete []*claudeSessionDoc, batch *rawBatch) error {
+	if len(obsolete) == 0 {
 		return nil
 	}
 	var tx *sql.Tx
@@ -412,18 +420,10 @@ func (h *ClaudeCodeHarvester) retireSessionDocs(ctx context.Context, sessionID s
 		defer func() { _ = tx.Rollback() }()
 	}
 	tq := sqlc.New(tx)
-	for _, doc := range append(append([]*claudeSessionDoc{}, obsolete...), superseded...) {
-		if !doc.summary {
-			continue
-		}
-		sum := sha256.Sum256([]byte(doc.content))
-		if _, err := tx.ExecContext(ctx, `INSERT INTO pending_export_removals (workspace_hash, workspace_name, source, title, content_sha256)
-			SELECT $1, COALESCE((SELECT name FROM workspaces WHERE hash = $1), ''), 'claude', $2, $3
-			ON CONFLICT DO NOTHING`, doc.workspace, "Claude Code Session "+sessionID, hex.EncodeToString(sum[:])); err != nil {
-			return fmt.Errorf("queue export removal: %w", err)
-		}
-	}
 	for _, doc := range obsolete {
+		if err := h.queueExportRemoval(ctx, tx, sessionID, doc); err != nil {
+			return err
+		}
 		if _, err := tq.DeleteDocumentByIDAndWorkspace(ctx, sqlc.DeleteDocumentByIDAndWorkspaceParams{ID: doc.id, WorkspaceHash: doc.workspace}); err != nil {
 			return fmt.Errorf("remove obsolete session document: %w", err)
 		}
@@ -569,7 +569,21 @@ func (h *ClaudeCodeHarvester) harvestOwnerPlan(ctx context.Context, sessionID, s
 	}
 	// A stale document (ownership of this transcript's records changed since it
 	// was written: a later boundary, a returning owner, a newly registered
-	// nested workspace, a rewritten transcript) is replaced in place below.
+	// nested workspace, a rewritten transcript) is replaced in place below. Its
+	// export is queued for removal first, in the reconciliation's transaction
+	// when there is one, so a replacement that commits on its own (a summary)
+	// can never strand the old export if the run is interrupted afterwards.
+	if doc != nil {
+		var exec interface {
+			ExecContext(context.Context, string, ...any) (sql.Result, error)
+		} = h.db
+		if batch != nil {
+			exec = batch.tx
+		}
+		if err := h.queueExportRemoval(ctx, exec, sessionID, doc); err != nil {
+			return harvestSkipped, err
+		}
+	}
 	msgs := plan.msgs
 	md := renderClaudeCodeMarkdown(sessionID, msgs)
 
