@@ -371,12 +371,13 @@ func (w *Watcher) UnwatchCollection(workspaceHash, dirPath string) error {
 	return nil
 }
 
-// ResetWorkspaceState drops the Express backfill backoff of a workspace whose
-// index was reset, so the next pass retries without waiting out an old delay.
-// A run still re-extracting is cancelled and waited for first, with its
-// in-flight marker kept meanwhile, so no second run overlaps it and a run
-// that was reset can never record the extraction version.
-func (w *Watcher) ResetWorkspaceState(workspaceHash string) {
+// ResetWorkspaceState drops the Express backfill state of a workspace whose
+// index is being reset. A run still re-extracting is cancelled and drained
+// first (bounded by expressDrainTimeout), its in-flight marker kept meanwhile
+// so no second run overlaps it. Then the recorded extraction version is
+// removed, so a marker a racing run managed to write does not survive the
+// reset. Call it before the reset deletes any data.
+func (w *Watcher) ResetWorkspaceState(ctx context.Context, workspaceHash string) {
 	if w == nil {
 		return
 	}
@@ -384,8 +385,13 @@ func (w *Watcher) ResetWorkspaceState(workspaceHash string) {
 	done := w.cancelExpressBackfillLocked(workspaceHash)
 	w.mu.Unlock()
 	if done != nil {
-		<-done
+		select {
+		case <-done:
+		case <-time.After(expressDrainTimeout):
+			w.logger.Warn().Str("workspace", workspaceHash).Msg("express mounts: reset did not wait for a backfill that is still running")
+		}
 	}
+	w.clearExpressExtraction(ctx, workspaceHash)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if st := w.expressBackfill[workspaceHash]; st != nil && !st.running {
@@ -2223,6 +2229,9 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res
 	}
 	complete := sweepSafe && sweepOK && failedCount == 0 && ctx.Err() == nil
 	if complete {
+		if beforeExpressVersionWrite != nil {
+			beforeExpressVersionWrite()
+		}
 		w.recordExpressExtraction(ctx, workspaceHash)
 	}
 	return reextractResult{Count: count, Complete: complete, Failed: failed, FailedCount: failedCount}

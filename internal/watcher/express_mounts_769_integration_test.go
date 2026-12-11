@@ -912,7 +912,7 @@ func TestExpressMountResetDuringBackfillNeverRecordsVersion(t *testing.T) {
 
 	resetDone := make(chan struct{})
 	go func() {
-		f.w.ResetWorkspaceState(f.ws)
+		f.w.ResetWorkspaceState(ctx, f.ws)
 		close(resetDone)
 	}()
 	for {
@@ -945,5 +945,47 @@ func TestExpressMountNeverIndexedBinaryFileDoesNotBlockUpgrade(t *testing.T) {
 	f.w.processAll(context.Background())
 	if !f.w.expressVersionCurrent(context.Background(), f.ws) {
 		t.Error("a binary file that never had graph rows cannot be stale, so it must not keep the backfill incomplete")
+	}
+}
+
+func TestExpressMountResetRemovesMarkerWrittenByRacingRun(t *testing.T) {
+	f := newMountFixture(t, mountOnlyFiles, zerolog.Nop())
+	ctx := context.Background()
+
+	paused, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	beforeExpressVersionWrite = func() {
+		once.Do(func() { close(paused) })
+		<-resume
+	}
+	t.Cleanup(func() { beforeExpressVersionWrite = nil })
+
+	runDone := make(chan struct{})
+	go func() {
+		f.w.upgradeExpressExtraction(ctx, f.ws)
+		close(runDone)
+	}()
+	<-paused
+
+	resetDone := make(chan struct{})
+	go func() {
+		f.w.ResetWorkspaceState(ctx, f.ws)
+		close(resetDone)
+	}()
+	for {
+		f.w.mu.Lock()
+		canceled := f.w.expressBackfill[f.ws].canceled
+		f.w.mu.Unlock()
+		if canceled {
+			break
+		}
+		runtime.Gosched()
+	}
+
+	close(resume)
+	<-runDone
+	<-resetDone
+	if f.w.expressVersionCurrent(ctx, f.ws) {
+		t.Error("a marker written by a run racing the reset survived it")
 	}
 }

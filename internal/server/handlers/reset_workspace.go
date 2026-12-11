@@ -24,7 +24,7 @@ type resetWorkspaceTxBeginner interface {
 // WorkspaceStateResetter drops a watcher's in-memory state for a reset
 // workspace. *watcher.Watcher satisfies it.
 type WorkspaceStateResetter interface {
-	ResetWorkspaceState(workspaceHash string)
+	ResetWorkspaceState(ctx context.Context, workspaceHash string)
 }
 
 type resetWorkspaceRequest struct {
@@ -58,6 +58,11 @@ func ResetWorkspace(q ResetWorkspaceQuerier, db resetWorkspaceTxBeginner, fw Wor
 		}
 
 		ctx := c.Request().Context()
+
+		// Cancel and drain a running backfill before any data is deleted.
+		if fw != nil {
+			fw.ResetWorkspaceState(ctx, req.Workspace)
+		}
 
 		count, err := q.CountDocumentsByWorkspace(ctx, req.Workspace)
 		if err != nil {
@@ -105,10 +110,6 @@ func ResetWorkspace(q ResetWorkspaceQuerier, db resetWorkspaceTxBeginner, fw Wor
 				logger.Error().Err(err).Str("workspace", req.Workspace).Msg("commit transaction failed")
 				return echo.NewHTTPError(http.StatusInternalServerError, "failed to commit transaction")
 			}
-		}
-
-		if fw != nil {
-			fw.ResetWorkspaceState(req.Workspace)
 		}
 
 		reqLog := LoggerFromCtx(c, logger)

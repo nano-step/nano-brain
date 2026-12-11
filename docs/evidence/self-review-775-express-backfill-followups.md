@@ -34,5 +34,8 @@ Reviewer: implementing agent (self-review ladder only; the independent review ga
 - Major: reset deleted the in-flight guard - fixed: reset cancels the running run, keeps the marker until it exits, so a reset run cannot record the version. Tests TestExpressBackfillResetKeepsGuardUntilRunningRunExits and TestExpressMountResetDuringBackfillNeverRecordsVersion.
 - Minor: non-UTF8 policy - chosen (b), graph and documents both keep the last good state and the backfill stays incomplete; test TestExpressMountNonUTF8RouteFileKeepsDocumentAndGraphRows checks both stores.
 
+## Third independent review follow-up
+- Major: the marker write raced reset - fixed: ResetWorkspaceState runs before the handler deletes data, cancels and drains the run (bounded by expressDrainTimeout), then removes the marker; the marker write is uncancellable so it either did not start or finished before the drain returns. Tests TestExpressMountResetRemovesMarkerWrittenByRacingRun (run paused between the cancel check and the write; fails without the marker removal) and TestExpressBackfillResetDrainIsBounded.
+
 ## Resolution Status
 Both minor items are intended behaviour changes and are listed in the PR description. No open critical or major findings.

@@ -88,16 +88,46 @@ func (w *Watcher) expressVersionCurrent(ctx context.Context, workspaceHash strin
 	return err != nil || n > 0
 }
 
+const clearExpressVersionSQL = `DELETE FROM graph_edges ge USING graph_nodes sf
+WHERE ge.workspace_id = resolve_workspace_short_id($1)
+  AND ge.source_file_id = sf.id
+  AND sf.node_key = $2`
+
+// expressDrainTimeout bounds how long a reset waits for a cancelled backfill
+// to exit. A run only holds the reset up while it is inside its short marker
+// write (an extractor stuck without honoring ctx cannot reach that write once
+// ctx is cancelled), so the bound is a safety net. Variable so tests can
+// shorten it.
+var expressDrainTimeout = 30 * time.Second
+
+// beforeExpressVersionWrite is a test seam called between the cancellation
+// check and the marker write of a full re-extraction.
+var beforeExpressVersionWrite func()
+
 // recordExpressExtraction stores the current version after a complete
-// re-extraction of an Express workspace.
+// re-extraction of an Express workspace. The write ignores cancellation of
+// ctx: it is one short statement, so it either did not start or finished
+// before a reset that cancelled the run has drained it, and the reset then
+// removes the marker (clearExpressExtraction).
 func (w *Watcher) recordExpressExtraction(ctx context.Context, workspaceHash string) {
 	if w.db == nil || !w.workspaceHasExpress(workspaceHash) {
 		return
 	}
 	meta, _ := json.Marshal(map[string]any{"kind": expressVersionKind, "version": expressExtractionVersion})
-	if _, err := w.db.ExecContext(ctx, recordExpressVersionSQL,
+	if _, err := w.db.ExecContext(context.WithoutCancel(ctx), recordExpressVersionSQL,
 		workspaceHash, expressVersionFile, expressVersionFile+"::express", meta); err != nil {
 		w.logger.Warn().Err(err).Str("workspace", workspaceHash).Msg("express mounts: record extraction version failed")
+	}
+}
+
+// clearExpressExtraction removes the recorded extraction version, so the next
+// pass re-extracts the workspace.
+func (w *Watcher) clearExpressExtraction(ctx context.Context, workspaceHash string) {
+	if w.db == nil {
+		return
+	}
+	if _, err := w.db.ExecContext(ctx, clearExpressVersionSQL, workspaceHash, expressVersionFile); err != nil {
+		w.logger.Warn().Err(err).Str("workspace", workspaceHash).Msg("express mounts: clear extraction version failed")
 	}
 }
 

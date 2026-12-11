@@ -1,6 +1,7 @@
 package watcher
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -130,7 +131,7 @@ func TestExpressBackfillStateClearedOnLastCollectionUnwatchAndReset(t *testing.T
 
 	w = newWatcher()
 	w.finishExpressBackfill("ws", w.expressBackfill["ws"], false)
-	w.ResetWorkspaceState("ws")
+	w.ResetWorkspaceState(context.Background(), "ws")
 	if _, kept := w.expressBackfill["ws"]; kept {
 		t.Error("a workspace reset must drop the backoff entry")
 	}
@@ -152,7 +153,7 @@ func TestExpressBackfillStateLifecycleIsRaceFree(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			w.ResetWorkspaceState("ws")
+			w.ResetWorkspaceState(context.Background(), "ws")
 		}()
 		go func() {
 			defer wg.Done()
@@ -173,7 +174,7 @@ func TestExpressBackfillResetKeepsGuardUntilRunningRunExits(t *testing.T) {
 
 	resetDone := make(chan struct{})
 	go func() {
-		w.ResetWorkspaceState("ws")
+		w.ResetWorkspaceState(context.Background(), "ws")
 		close(resetDone)
 	}()
 	<-cancelled
@@ -194,5 +195,23 @@ func TestExpressBackfillResetKeepsGuardUntilRunningRunExits(t *testing.T) {
 	}
 	if _, ok := w.beginExpressBackfill("ws"); !ok {
 		t.Error("a new run must be able to start after the reset")
+	}
+}
+
+func TestExpressBackfillResetDrainIsBounded(t *testing.T) {
+	old := expressDrainTimeout
+	expressDrainTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { expressDrainTimeout = old })
+
+	w := &Watcher{}
+	st, ok := w.beginExpressBackfill("ws")
+	if !ok {
+		t.Fatal("setup: begin failed")
+	}
+	w.attachExpressBackfillCancel(st, func() {})
+
+	w.ResetWorkspaceState(context.Background(), "ws")
+	if w.expressBackfill["ws"] == nil || !w.expressBackfill["ws"].running {
+		t.Error("a run that did not exit keeps its in-flight marker after the bounded wait")
 	}
 }
