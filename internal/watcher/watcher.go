@@ -852,6 +852,14 @@ func (w *Watcher) processWorkspace(ctx context.Context, workspaceHash string, ke
 		w.mu.Lock()
 		for _, key := range keys {
 			w.dirty[key] = true
+			if w.startupCollectAll && w.symbolRegistry != nil {
+				if _, registered := w.collections[key]; registered {
+					if w.startupBackfillPending == nil {
+						w.startupBackfillPending = make(map[collectionKey]bool)
+					}
+					w.startupBackfillPending[key] = true
+				}
+			}
 		}
 		if reextract {
 			w.contextualReextract[workspaceHash] = true
@@ -2211,6 +2219,12 @@ func (w *Watcher) backfillCollectionSymbolSpans(ctx context.Context, col watched
 		return
 	}
 	defer release()
+	w.mu.Lock()
+	pending := w.startupBackfillPending[col.key()]
+	w.mu.Unlock()
+	if pending {
+		return
+	}
 	w.backfillCollectionSymbolSpansLeased(ctx, col)
 }
 

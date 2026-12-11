@@ -1317,3 +1317,68 @@ func TestSkippedStartupBackfillRetriesAfterFailedReset(t *testing.T) {
 		t.Fatal("deferred scan tracked an unrelated collection")
 	}
 }
+
+func TestSkippedStartupScanRetriesBackfillAfterResetFails(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(path, []byte("package x\n\nfunc Foo() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mq := newMockQuerier()
+	mq.staleRows = []sqlc.ListFilesWithStaleSymbolSpansRow{{FilePath: path, ParentIndexed: true}}
+	w := newTestWatcher(mq, 100, 3600).WithSymbolRegistry(symbol.NewRegistry(fakeExtractor{ext: ".go"}))
+	if err := w.Watch("code", dir, "a", "**/*"); err != nil {
+		t.Fatal(err)
+	}
+	w.processAll(context.Background())
+	w.startupAdmitted = make(map[collectionKey]map[string]bool)
+	w.startupCollectAll = true
+	entered, resume := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- w.ResetWorkspace(context.Background(), "a", func(context.Context) error { close(entered); <-resume; return errors.New("wipe failed") })
+	}()
+	<-entered
+	w.processAll(context.Background())
+	close(resume)
+	if err := <-done; err == nil {
+		t.Fatal("expected reset failure")
+	}
+	w.backfillSymbolSpans(context.Background())
+	if got := mq.deleteStaleCalls.Load(); got != 0 {
+		t.Fatalf("backfill ran before admission: %d", got)
+	}
+	w.startupAdmitted = nil
+	w.startupCollectAll = false
+	w.processDirty(context.Background())
+	if mq.deleteStaleCalls.Load() == 0 {
+		t.Fatal("dirty scan did not repair stale symbols")
+	}
+}
+
+func TestSuccessfulResetClearsSkippedStartupBackfill(t *testing.T) {
+	dir := t.TempDir()
+	w := newTestWatcher(newMockQuerier(), 100, 3600).WithSymbolRegistry(symbol.NewRegistry(fakeExtractor{ext: ".go"}))
+	if err := w.Watch("code", dir, "a", "**/*"); err != nil {
+		t.Fatal(err)
+	}
+	w.startupAdmitted = make(map[collectionKey]map[string]bool)
+	w.startupCollectAll = true
+	entered, resume := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- w.ResetWorkspace(context.Background(), "a", func(context.Context) error { close(entered); <-resume; return nil })
+	}()
+	<-entered
+	w.processAll(context.Background())
+	close(resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if w.startupBackfillPending[collectionKey{workspaceHash: "a", dirPath: dir}] {
+		t.Fatal("successful reset retained stale backfill state")
+	}
+}
