@@ -86,8 +86,9 @@ func (h *ClaudeCodeHarvester) inheritClaudeParentCwds(child, parent []claudeCode
 	}
 	current, unique, uniqueCwd := first, "", ""
 	type point struct {
-		at  time.Time
-		cwd string
+		at    time.Time
+		cwd   string
+		owner string
 	}
 	var points []point
 	validTimes := true
@@ -111,17 +112,17 @@ func (h *ClaudeCodeHarvester) inheritClaudeParentCwds(child, parent []claudeCode
 			continue
 		}
 		t, err := time.Parse(time.RFC3339Nano, m.Timestamp)
-		if err != nil || (len(points) > 0 && (t.Before(points[len(points)-1].at) || (t.Equal(points[len(points)-1].at) && attr.ownerOf(points[len(points)-1].cwd) != owner))) {
+		if err != nil || (len(points) > 0 && (t.Before(points[len(points)-1].at) || (t.Equal(points[len(points)-1].at) && points[len(points)-1].owner != owner))) {
 			validTimes = false
 			continue
 		}
 		pointCwd := current
-		if dropped[index] {
+		if dropped[index] || (len(points) > 0 && t.Equal(points[len(points)-1].at) && points[len(points)-1].cwd == "unattributed") {
 			pointCwd = "unattributed"
 		}
-		points = append(points, point{t, pointCwd})
+		points = append(points, point{t, pointCwd, owner})
 	}
-	if len(parent) == 0 || !validTimes {
+	if len(parent) == 0 {
 		unique = "?"
 	}
 	for i := range child {

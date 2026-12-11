@@ -73,3 +73,22 @@ func TestClaudeSubagentAmbiguousParentDropsAndReconciles(t *testing.T) {
 	f.assertNoDoc("alpha", "parent/subagent/agent-unknown")
 	f.assertNoDoc("beta", "parent/subagent/agent-unknown")
 }
+
+func TestClaudeSubagentParentParseFailure(t *testing.T) {
+	f := newSegFixture(t)
+	parent := filepath.Join(f.leafDir, "parent.jsonl")
+	if err := os.WriteFile(parent, []byte(strings.Repeat("x", 11*1024*1024)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(f.leafDir, "parent", "subagents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.write("parent/subagents/agent-explicit", segTurns(f.paths["alpha"], "explicit", 4))
+	f.write("parent/subagents/agent-unknown", segTurns("", "unknown", 4))
+	_, errors := f.harvest()
+	if errors != 1 {
+		t.Fatalf("expected the parent parse error, got %d", errors)
+	}
+	f.assertContent("alpha", "parent/subagent/agent-explicit", []string{"explicit-q0"}, nil)
+	f.assertNoDoc("alpha", "parent/subagent/agent-unknown")
+}

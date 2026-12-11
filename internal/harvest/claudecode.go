@@ -270,12 +270,21 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 	if len(msgs) == 0 {
 		return harvestTally{skipped: 1}, nil
 	}
+	cacheable := true
 	if parentFile != "" {
-		parent, err := parseJSONLFile(parentFile)
-		if err != nil {
-			return harvestTally{}, fmt.Errorf("parse parent JSONL: %w", err)
+		needsParent := false
+		for _, msg := range msgs {
+			needsParent = needsParent || msg.Cwd == ""
 		}
-		msgs = h.inheritClaudeParentCwds(msgs, parent)
+		if needsParent {
+			parent, err := parseJSONLFile(parentFile)
+			if err != nil {
+				h.logger.Warn().Err(err).Str("file", parentFile).Msg("cannot attribute cwd-less subagent records from parent")
+				cacheable = false
+				parent = nil
+			}
+			msgs = h.inheritClaudeParentCwds(msgs, parent)
+		}
 	}
 	plans := h.planOwners(sessionID, msgs)
 	for i := range plans {
@@ -336,7 +345,9 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 	for _, plan := range plans {
 		owners = append(owners, plan.workspace)
 	}
-	h.processed.record(sessionFile, stamp, owners)
+	if cacheable {
+		h.processed.record(sessionFile, stamp, owners)
+	}
 	return tally, nil
 }
 

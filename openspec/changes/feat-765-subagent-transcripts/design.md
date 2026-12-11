@@ -6,6 +6,8 @@ Inspect only `<leaf>/<parent>/subagents/*.jsonl` for parent transcript files pre
 
 Subagent records with a cwd use the existing deepest-root attribution. For a record without a cwd, use the parent's attribution at that record's timestamp when it can be established; if timing or ownership is ambiguous, drop it. Where all parent records attribute to the same registered owner, that owner is unambiguous even without timestamps. Apply the existing segmentation and K=2 boundary exclusion to the resulting ownership sequence.
 
+Parent records in a boundary exclusion window cannot supply inherited ownership; equal timestamps inherit no owner if any parent record at that instant is excluded. Invalid or unordered timestamps prevent timeline attribution, but do not invalidate an otherwise unique parent owner. If the parent cannot be parsed, explicitly attributed child records remain eligible and cwd-less records are dropped; that failure is not cached.
+
 ## Identity and provenance
 
 Identity is `summary://claude/<parent>/subagent/<agent-id>`, independent of the parent document and stable across scans. Store parent session and agent identifiers in metadata and tags. Reconciliation and cache invalidation must account for both the child and parent file stamps.

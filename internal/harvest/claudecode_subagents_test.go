@@ -71,3 +71,32 @@ func TestClaudeSubagentInheritedCwd(t *testing.T) {
 		t.Fatalf("single owner: got %q", got[0].Cwd)
 	}
 }
+
+func TestClaudeSubagentParentTimestampEdgeCases(t *testing.T) {
+	a, b := filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b")
+	for _, dir := range []string{a, b} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := &ClaudeCodeHarvester{workspace: "a", workspacePath: a, attributor: newCwdAttributor([]claudeWorkspaceRef{{"a", a}, {"b", b}})}
+	parent := []claudeCodeMessage{}
+	for i, cwd := range []string{a, a, a, a, b, b, b, b} {
+		minute := i
+		if i == 3 {
+			minute = 2
+		}
+		parent = append(parent, claudeCodeMessage{Type: "user", Cwd: cwd, Timestamp: fmt.Sprintf("2026-01-01T10:%02d:00Z", minute)})
+	}
+	child := []claudeCodeMessage{{Timestamp: "2026-01-01T10:02:00Z"}, {Timestamp: "2026-01-01T10:07:00Z"}}
+	got := h.inheritClaudeParentCwds(child, parent)
+	if got[0].Cwd != "unattributed" || got[1].Cwd != b {
+		t.Fatalf("shared boundary timestamp: %q, %q", got[0].Cwd, got[1].Cwd)
+	}
+	parent = parent[:2]
+	parent[0].Timestamp, parent[1].Timestamp = parent[1].Timestamp, parent[0].Timestamp
+	got = h.inheritClaudeParentCwds([]claudeCodeMessage{{}}, parent)
+	if got[0].Cwd != a {
+		t.Fatalf("single owner with out-of-order timestamps: %q", got[0].Cwd)
+	}
+}
