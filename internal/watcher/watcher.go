@@ -2154,6 +2154,14 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res
 				fail(path, err)
 				return nil
 			}
+			// The document indexer never indexes non-UTF8 content, so the graph
+			// must not hold its routes either; leaving it out of admitted lets the
+			// sweep below drop rows an earlier run extracted from it.
+			if isBinaryContent(content) {
+				delete(admitted, collRelFile(col.dirPath, path))
+				delete(admitted, path)
+				return nil
+			}
 			if err := w.extractAndUpsertEdges(ctx, col, path, content, true); err != nil {
 				fail(path, err)
 				return nil

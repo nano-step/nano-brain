@@ -738,13 +738,18 @@ func TestExpressMountScanWithNonUTF8RouteFileStillUpgrades(t *testing.T) {
 
 	deleteMountState(t, f.db, f.ws, "TRUE")
 	writeFixture(t, f.root, map[string]string{
-		"api/app.js":    "\xff\xfe\x01 not utf8\n",
+		"api/app.js":    "import express from 'express';\nconst app = express();\napp.get('/binary', getBinary);\n\xff\n",
 		"api/routes.js": "import express from 'express';\nconst router = express.Router();\nrouter.get('/added', getAdded);\nexport default router;\n",
 	})
 	buf.Reset()
 	f.w.processAll(ctx)
 	if !strings.Contains(buf.String(), "re-extracting graph edges for the Express extraction upgrade") {
 		t.Error("a scan that skipped a route file as binary cannot prove completeness, so the upgrade pass must run")
+	}
+	for _, e := range workspaceEdges(t, f.q, f.ws) {
+		if e.Kind == graph.EdgeHTTP && (e.SourceNode == "GET /binary" || e.SourceNode == "GET /old") {
+			t.Errorf("the upgrade pass kept a route of the non-UTF8 file the document indexer skips: %+v", e)
+		}
 	}
 }
 
