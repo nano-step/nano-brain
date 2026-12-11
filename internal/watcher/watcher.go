@@ -466,6 +466,8 @@ var ErrResetBusy = errors.New("workspace reset is busy; retry")
 
 const resetDrainTimeout = 30 * time.Second
 
+var beforeResetWake func()
+
 // ResetWorkspace wipes a workspace's index with wipe while none of the
 // watcher's writers for it runs (#782): it cancels the workspace's scans and
 // backfill, waits for them to end and calls wipe, which must not call back into
@@ -488,6 +490,15 @@ func (w *Watcher) ResetWorkspace(ctx context.Context, workspaceHash string, wipe
 		return ErrResetBusy
 	}
 	defer func() { <-g.reset }()
+	defer func() {
+		if beforeResetWake != nil {
+			beforeResetWake()
+		}
+		select {
+		case w.hotRegisterCh <- struct{}{}:
+		default:
+		}
+	}()
 	g.mu.Lock()
 	g.resetting = true
 	g.cancel()
@@ -517,6 +528,13 @@ func (w *Watcher) ResetWorkspace(ctx context.Context, workspaceHash string, wipe
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 	g.mu.Unlock()
 	if waitCtx.Err() != nil {
+		w.mu.Lock()
+		for key := range w.collections {
+			if key.workspaceHash == workspaceHash {
+				w.dirty[key] = true
+			}
+		}
+		w.mu.Unlock()
 		return ErrResetBusy
 	}
 
@@ -542,10 +560,6 @@ func (w *Watcher) ResetWorkspace(ctx context.Context, workspaceHash string, wipe
 		w.dirty[key] = true
 	}
 	w.mu.Unlock()
-	select {
-	case w.hotRegisterCh <- struct{}{}:
-	default:
-	}
 	return err
 }
 

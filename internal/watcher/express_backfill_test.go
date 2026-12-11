@@ -233,6 +233,34 @@ func TestResetCancellationDoesNotWipeHeldLease(t *testing.T) {
 	}
 }
 
+func TestResetWakesOnlyAfterGateOpens(t *testing.T) {
+	w := &Watcher{dirty: map[collectionKey]bool{}, hotRegisterCh: make(chan struct{}, 1)}
+	_, release := w.leaseWorkspace(context.Background(), "ws")
+	release()
+	called := false
+	beforeResetWake = func() {
+		called = true
+		_, done, ok := w.tryLeaseWorkspace(context.Background(), "ws")
+		if !ok {
+			t.Error("reset woke scans before opening its gate")
+			return
+		}
+		done()
+	}
+	t.Cleanup(func() { beforeResetWake = nil })
+	if err := w.ResetWorkspace(context.Background(), "ws", func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("missing reset wake")
+	}
+	select {
+	case <-w.hotRegisterCh:
+	default:
+		t.Fatal("missing wake notification")
+	}
+}
+
 func TestUnknownResetDoesNotHoldWatcherMutex(t *testing.T) {
 	w := &Watcher{dirty: map[collectionKey]bool{}}
 	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
