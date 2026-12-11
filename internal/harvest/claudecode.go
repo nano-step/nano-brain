@@ -19,6 +19,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/nano-brain/nano-brain/internal/chunk"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/rs/zerolog"
@@ -43,7 +44,14 @@ type ClaudeCodeHarvester struct {
 	workspace            string
 	workspacePath        string
 	failClosedWithoutCwd bool
+	attributor           *cwdAttributor
+	processed            *claudeProcessedFiles
 	summarizer           SessionSummarizer
+}
+
+// harvestTally counts what one transcript produced across its owners.
+type harvestTally struct {
+	summary, fallback, skipped int
 }
 
 // WorkspaceHash returns the workspace hash this harvester was created for.
@@ -69,7 +77,10 @@ func NewClaudeCodeHarvester(db *sql.DB, logger zerolog.Logger, sessionDir, works
 // NewClaudeCodeHarvesterWithWorkspacePath creates a harvester bound to a
 // registered workspace root. The path is used as a fail-closed guard for
 // modern transcripts that carry cwd, mitigating non-injective encoded leaf
-// collisions when multiple projects roots are scanned. failClosedWithoutCwd
+// collisions when multiple projects roots are scanned. Unless withAttribution
+// supplies the full registered set, cwds attribute against this workspace only,
+// so a nested registered workspace is unknown to it; discovery always supplies
+// the set. failClosedWithoutCwd
 // is set when multiple registered workspaces encode to the same leaf; in that
 // case a cwd-less transcript is ambiguous and is skipped rather than exposed
 // to every colliding workspace.
@@ -77,6 +88,15 @@ func NewClaudeCodeHarvesterWithWorkspacePath(db *sql.DB, logger zerolog.Logger, 
 	h := NewClaudeCodeHarvester(db, logger, sessionDir, workspace)
 	h.workspacePath = workspacePath
 	h.failClosedWithoutCwd = failClosedWithoutCwd
+	return h
+}
+
+// withAttribution lets a path-bound harvester attribute transcript cwds to any
+// of the registered workspaces, not only its own, and remember transcripts it
+// has fully processed so unchanged files are not re-parsed every cycle.
+func (h *ClaudeCodeHarvester) withAttribution(attributor *cwdAttributor, processed *claudeProcessedFiles) *ClaudeCodeHarvester {
+	h.attributor = attributor
+	h.processed = processed
 	return h
 }
 
@@ -154,19 +174,13 @@ func (h *ClaudeCodeHarvester) HarvestAll(ctx context.Context, enqueuer ChunkEnqu
 			continue
 		}
 		filePath := filepath.Join(h.sessionDir, e.Name())
-		res, err := h.harvestSession(ctx, filePath, enqueuer)
+		tally, err := h.harvestSession(ctx, filePath, enqueuer)
+		summarySuccess += tally.summary
+		summaryFallback += tally.fallback
+		skipped += tally.skipped
 		if err != nil {
 			h.logger.Error().Err(err).Str("file", filePath).Msg("failed to harvest session")
 			errCount++
-			continue
-		}
-		switch res {
-		case harvestSummary:
-			summarySuccess++
-		case harvestFallback:
-			summaryFallback++
-		case harvestSkipped:
-			skipped++
 		}
 	}
 
@@ -181,97 +195,381 @@ func (h *ClaudeCodeHarvester) HarvestAll(ctx context.Context, enqueuer ChunkEnqu
 	return
 }
 
-func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile string, enqueuer ChunkEnqueuer) (harvestResult, error) {
-	// The session's identity comes from its filename, so the presence check that
-	// decides whether this file needs any work is answerable without reading it.
-	// It runs first for that reason: the parse, render and hash below are pure
-	// waste on the skip path, which is every already-harvested session on every
-	// cycle. Ordering matches OpenCodeSQLiteHarvester.HarvestAll.
+func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile string, enqueuer ChunkEnqueuer) (harvestTally, error) {
 	// A file name is not guaranteed to be valid UTF-8. sessionFile stays raw
 	// for opening the file; the id used for the source path, title and
 	// metadata is sanitized once here so the lookup and the write agree.
 	sessionID := sanitizeID(strings.TrimSuffix(filepath.Base(sessionFile), ".jsonl"))
 	sourcePath := "summary://claude/" + sessionID
 
-	queries := sqlc.New(h.db)
-	existing, err := queries.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
+	// The presence check that decides whether a file needs any work is
+	// answerable without reading it, so it runs before the parse. A
+	// path-bound harvester cannot know the owners before parsing, so it
+	// skips unchanged files it has already fully processed instead.
+	if h.workspacePath == "" {
+		skip, err := h.sessionAlreadyHarvested(ctx, h.workspace, sessionID, sourcePath)
+		if err != nil {
+			return harvestTally{}, err
+		}
+		if skip {
+			return harvestTally{skipped: 1}, nil
+		}
+	}
+	stamp := claudeFileStamp(sessionFile)
+	if h.workspacePath != "" {
+		if owners, ok := h.processed.unchanged(sessionFile, stamp); ok {
+			if tally, done, err := h.skipIfOwnersPresent(ctx, owners, sessionID, sourcePath); err != nil || done {
+				return tally, err
+			}
+		}
+	}
+
+	msgs, parseErr := parseJSONLFile(sessionFile)
+	if parseErr != nil {
+		return harvestTally{}, fmt.Errorf("parse JSONL: %w", parseErr)
+	}
+
+	if len(msgs) == 0 {
+		return harvestTally{skipped: 1}, nil
+	}
+	plans := h.planOwners(sessionID, msgs)
+	existing, err := h.sessionDocs(ctx, sourcePath)
+	if err != nil {
+		return harvestTally{}, err
+	}
+
+	// Reconcile in two phases. Preparing runs every LLM call and decides, per
+	// owner, what to write, without touching the store. Committing then runs every
+	// database change of the reconciliation in ONE transaction: the owners'
+	// documents and chunks (replaced in place, the upsert keeps the document id),
+	// the deletion of owners that no longer own
+	// any record. A failure anywhere rolls all of it back, so the previous state
+	// is exactly as it was and the next cycle retries. Disk side effects run only
+	// after the commit.
+	writes := make([]ownerWrite, 0, len(plans))
+	planned := make(map[string]bool, len(plans))
+	for _, plan := range plans {
+		planned[plan.workspace] = true
+		w, err := h.prepareOwnerPlan(ctx, sessionID, sourcePath, plan, existing[plan.workspace])
+		if err != nil {
+			return harvestTally{}, err
+		}
+		writes = append(writes, w)
+	}
+	var obsolete []*claudeSessionDoc
+	// A workspace that holds a segmented document of this transcript but no
+	// longer owns any record of it (a nested workspace registered since, or a
+	// later boundary swallowed its share) must not keep that document.
+	for workspace, doc := range existing {
+		if !planned[workspace] && doc.signature != "" && h.workspacePath != "" {
+			doc.workspace = workspace
+			obsolete = append(obsolete, doc)
+		}
+	}
+	if err := h.commitReconciliation(ctx, sessionID, writes, obsolete, enqueuer); err != nil {
+		return harvestTally{}, err
+	}
+
+	var tally harvestTally
+	for _, w := range writes {
+		switch w.res {
+		case harvestSummary:
+			tally.summary++
+		case harvestFallback:
+			tally.fallback++
+		case harvestSkipped:
+			tally.skipped++
+		}
+	}
+	if len(plans) == 0 {
+		tally.skipped++
+	}
+	owners := make([]string, 0, len(plans))
+	for _, plan := range plans {
+		owners = append(owners, plan.workspace)
+	}
+	h.processed.record(sessionFile, stamp, owners)
+	return tally, nil
+}
+
+// ownerWrite is one owner's prepared share of a reconciliation. apply is nil
+// when there is nothing to write (the stored document is current, or a
+// summarizer without a prepare step already persisted it).
+type ownerWrite struct {
+	res   harvestResult
+	doc   *claudeSessionDoc
+	apply func(ctx context.Context, tx *sql.Tx) (after func(), chunkIDs []uuid.UUID, err error)
+}
+
+// summaryPreparer is the optional summarizer capability the atomic
+// reconciliation needs: produce the summary first, store it inside the
+// caller's transaction later. The production HarvestSummarizer has it.
+type summaryPreparer interface {
+	PrepareSummary(ctx context.Context, content string, meta SummaryMeta) (string, error)
+	PersistPreparedInTx(ctx context.Context, tx *sql.Tx, summary string, meta SummaryMeta) (func(), error)
+}
+
+// commitReconciliation runs the database part of a reconciliation in one
+// transaction and the disk side effects after it.
+func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionID string, writes []ownerWrite, obsolete []*claudeSessionDoc, enqueuer ChunkEnqueuer) error {
+	pending := false
+	for _, w := range writes {
+		pending = pending || w.apply != nil
+	}
+	if !pending && len(obsolete) == 0 {
+		return nil
+	}
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin reconcile tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var afters []func()
+	var chunkIDs []uuid.UUID
+	var stale []*claudeSessionDoc // documents whose export the commit leaves behind
+	for _, w := range writes {
+		if w.apply == nil {
+			continue
+		}
+		if w.doc != nil {
+			stale = append(stale, w.doc)
+		}
+		after, ids, err := w.apply(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if after != nil {
+			afters = append(afters, after)
+		}
+		chunkIDs = append(chunkIDs, ids...)
+	}
+	for _, doc := range obsolete {
+		stale = append(stale, doc)
+		if _, err := sqlc.New(tx).DeleteDocumentByIDAndWorkspace(ctx, sqlc.DeleteDocumentByIDAndWorkspaceParams{ID: doc.id, WorkspaceHash: doc.workspace}); err != nil {
+			return fmt.Errorf("remove obsolete session document: %w", err)
+		}
+		h.logger.Info().Str("session", sessionID).Str("workspace", doc.workspace).Msg("removed session document that no longer owns any record")
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit reconcile tx: %w", err)
+	}
+	// Disk side effects only after the commit. The old exports go first, so a
+	// replacement written at the same path is not mistaken for a collision.
+	h.removeExports(ctx, sessionID, stale)
+	for _, after := range afters {
+		after()
+	}
+	h.enqueueChunks(sessionID, chunkIDs, enqueuer)
+	return nil
+}
+
+// claudeSessionDoc is a stored document of one transcript in one workspace.
+type claudeSessionDoc struct {
+	id        uuid.UUID
+	workspace string
+	content   string
+	signature string
+}
+
+const claudeSignatureTagPrefix = "harvest-sig:"
+
+func claudeSignatureTag(signature string) string { return claudeSignatureTagPrefix + signature }
+
+// sessionDocs lists the documents stored for a transcript, by workspace.
+func (h *ClaudeCodeHarvester) sessionDocs(ctx context.Context, sourcePath string) (map[string]*claudeSessionDoc, error) {
+	rows, err := h.db.QueryContext(ctx, `SELECT id, workspace_hash, content, tags FROM document_views WHERE source_path = $1`, sourcePath)
+	if err != nil {
+		return nil, fmt.Errorf("list session documents: %w", err)
+	}
+	defer rows.Close()
+	docs := make(map[string]*claudeSessionDoc)
+	for rows.Next() {
+		var (
+			doc       claudeSessionDoc
+			workspace string
+			tags      []string
+		)
+		if err := rows.Scan(&doc.id, &workspace, &doc.content, pq.Array(&tags)); err != nil {
+			return nil, fmt.Errorf("scan session document: %w", err)
+		}
+		for _, tag := range tags {
+			if sig, ok := strings.CutPrefix(tag, claudeSignatureTagPrefix); ok {
+				doc.signature = sig
+			}
+		}
+		doc.workspace = workspace
+		docs[workspace] = &doc
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list session documents: %w", err)
+	}
+	return docs, nil
+}
+
+// upToDate reports whether a stored document already reflects the plan. A
+// document without a signature predates segmentation and was stored whole, so
+// it stands for a plan that is still whole, and only for that.
+func (d *claudeSessionDoc) upToDate(plan claudeOwnerPlan) bool {
+	switch plan.signature {
+	case "":
+		return true
+	case claudeWholeSignature:
+		return d.signature == "" || d.signature == claudeWholeSignature
+	}
+	return d.signature == plan.signature
+}
+
+// exportRemover is the optional summarizer capability that deletes the disk
+// exports of a stored document. Removal is best effort: the summarizer logs a
+// warning naming each file it could not remove (durable cleanup is #783).
+type exportRemover interface {
+	RemoveSummaryFromDisk(ctx context.Context, content string, meta SummaryMeta)
+}
+
+// removeExports tries to delete the exports of documents that a committed
+// reconciliation replaced or removed. It never fails the harvest.
+func (h *ClaudeCodeHarvester) removeExports(ctx context.Context, sessionID string, docs []*claudeSessionDoc) {
+	rm, ok := h.summarizer.(exportRemover)
+	if !ok {
+		return
+	}
+	for _, doc := range docs {
+		rm.RemoveSummaryFromDisk(ctx, doc.content, sanitizeSummaryMeta(SummaryMeta{
+			Source:        "claude",
+			SessionID:     sessionID,
+			Title:         "Claude Code Session " + sessionID,
+			WorkspaceHash: doc.workspace,
+		}))
+	}
+}
+
+// skipIfOwnersPresent is the cheap path for an unchanged transcript: when every
+// workspace it was persisted to still has its document the file is skipped
+// without a parse. A missing document (a workspace reset) sends it through the
+// full path again.
+func (h *ClaudeCodeHarvester) skipIfOwnersPresent(ctx context.Context, owners []string, sessionID, sourcePath string) (harvestTally, bool, error) {
+	var tally harvestTally
+	for _, owner := range owners {
+		skip, err := h.sessionAlreadyHarvested(ctx, owner, sessionID, sourcePath)
+		if err != nil {
+			return harvestTally{}, true, err
+		}
+		if !skip {
+			return harvestTally{}, false, nil
+		}
+		tally.skipped++
+	}
+	if len(owners) == 0 {
+		tally.skipped = 1
+	}
+	return tally, true, nil
+}
+
+// planOwners decides which workspaces get which records of a transcript.
+// Without a bound workspace path the whole transcript belongs to the one
+// workspace. A transcript with no cwd at all belongs to the bound workspace
+// unless several workspaces share the leaf, in which case it is dropped.
+// Otherwise every record is attributed through its cwd (see
+// planClaudeOwners); a record is persisted only to the workspace it
+// attributes to.
+func (h *ClaudeCodeHarvester) planOwners(sessionID string, msgs []claudeCodeMessage) []claudeOwnerPlan {
+	if len(msgs) == 0 {
+		return nil
+	}
+	whole := []claudeOwnerPlan{{workspace: h.workspace, msgs: msgs}}
+	if h.workspacePath == "" {
+		return whole
+	}
+	hasCwd := false
+	for i := range msgs {
+		if msgs[i].Cwd != "" {
+			hasCwd = true
+			break
+		}
+	}
+	if !hasCwd {
+		if h.failClosedWithoutCwd {
+			h.logger.Warn().
+				Str("session", sessionID).
+				Msg("skipping cwd-less session in ambiguous encoded workspace leaf")
+			return nil
+		}
+		return whole
+	}
+
+	attributor := h.attributor
+	if attributor == nil {
+		attributor = newCwdAttributor([]claudeWorkspaceRef{{hash: h.workspace, path: h.workspacePath}})
+	}
+	plans := planClaudeOwners(sessionID, msgs, attributor)
+	kept := 0
+	for _, plan := range plans {
+		kept += len(plan.msgs)
+	}
+	event := h.logger.Debug()
+	if len(plans) != 1 || kept != len(msgs) {
+		event = h.logger.Info()
+	}
+	event.
+		Str("session", sessionID).
+		Int("records", len(msgs)).
+		Int("owners", len(plans)).
+		Int("records_kept", kept).
+		Int("records_dropped", len(msgs)-kept).
+		Msg("attributed transcript records by cwd")
+	return plans
+}
+
+// sessionAlreadyHarvested reports whether a summary document already exists
+// for the session in the workspace.
+func (h *ClaudeCodeHarvester) sessionAlreadyHarvested(ctx context.Context, workspace, sessionID, sourcePath string) (bool, error) {
+	existing, err := sqlc.New(h.db).GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
 		SourcePath:    sourcePath,
-		WorkspaceHash: h.workspace,
+		WorkspaceHash: workspace,
 	})
 	// A non-"no rows" DB error (e.g. a connection blip) must NOT fall through to
 	// re-summarization — that would burn an LLM call on every session every cycle
 	// during an outage. Skip this session for now; the next cycle retries.
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return harvestSkipped, fmt.Errorf("lookup existing summary: %w", err)
+		return true, fmt.Errorf("lookup existing summary: %w", err)
 	}
 	// Presence-based dedup (mirrors OpenCodeSQLiteHarvester): once a session
-	// has been summarized, skip it — don't re-run the LLM every cycle. The old
-	// `existing.ContentHash == contentHash` compared the transcript hash against
-	// the stored SUMMARY hash, which never matched, so every session was
-	// re-summarized on every harvest cycle (burning tokens, never reaching the
-	// disk-backfill skip path).
-	if err == nil && existing.ContentHash != "" {
-		// Opportunistically backfill disk: if this summary was created before
-		// write_to_disk was enabled, the file may be absent. The type assertion
-		// keeps the SessionSummarizer interface stable — mocks and other
-		// implementations that do not support disk backfill are unaffected.
-		if dw, ok := h.summarizer.(interface {
-			EnsureSummaryOnDisk(context.Context, string, SummaryMeta)
-		}); ok {
-			dw.EnsureSummaryOnDisk(ctx, existing.Content, sanitizeSummaryMeta(SummaryMeta{
-				Source:        "claude",
-				SessionID:     sessionID,
-				Title:         "Claude Code Session " + sessionID,
-				CreatedAt:     existing.CreatedAt,
-				WorkspaceHash: h.workspace,
-			}))
-		}
-		return harvestSkipped, nil
+	// has been summarized, skip it — don't re-run the LLM every cycle.
+	if err != nil || existing.ContentHash == "" {
+		return false, nil
 	}
-
-	// Only now is the file's content needed.
-	msgs, parseErr := parseJSONLFile(sessionFile)
-	if parseErr != nil {
-		return harvestSkipped, fmt.Errorf("parse JSONL: %w", parseErr)
+	// Opportunistically backfill disk: if this summary was created before
+	// write_to_disk was enabled, the file may be absent. The type assertion
+	// keeps the SessionSummarizer interface stable — mocks and other
+	// implementations that do not support disk backfill are unaffected.
+	if dw, ok := h.summarizer.(interface {
+		EnsureSummaryOnDisk(context.Context, string, SummaryMeta)
+	}); ok {
+		dw.EnsureSummaryOnDisk(ctx, existing.Content, sanitizeSummaryMeta(SummaryMeta{
+			Source:        "claude",
+			SessionID:     sessionID,
+			Title:         "Claude Code Session " + sessionID,
+			CreatedAt:     existing.CreatedAt,
+			WorkspaceHash: workspace,
+		}))
 	}
+	return true, nil
+}
 
-	if len(msgs) == 0 {
-		return harvestSkipped, nil
-	}
-
-	if h.workspacePath != "" {
-		// Claude Code sessions can change directory mid-session (e.g. `/cd`),
-		// so every record's cwd participates in attribution — not just the
-		// first. A transcript spanning 2+ distinct canonical working
-		// directories cannot be attributed to a single workspace and is
-		// skipped for all of them (fail closed) before any per-workspace
-		// matching is even attempted.
-		cwds := distinctCanonicalClaudeCodeCwds(msgs)
-		if len(cwds) > 1 {
-			h.logger.Warn().
-				Str("session", sessionID).
-				Int("distinct_cwds", len(cwds)).
-				Str("workspace_path", h.workspacePath).
-				Msg("skipping session spanning multiple distinct working directories")
-			return harvestSkipped, nil
-		}
-		if len(cwds) == 1 && !sameFilesystemPath(cwds[0], h.workspacePath) {
-			h.logger.Warn().
-				Str("session", sessionID).
-				Str("cwd", cwds[0]).
-				Str("workspace_path", h.workspacePath).
-				Msg("skipping session whose cwd does not match bound workspace")
-			return harvestSkipped, nil
-		}
-		if len(cwds) == 0 && h.failClosedWithoutCwd {
-			h.logger.Warn().
-				Str("session", sessionID).
-				Str("workspace_path", h.workspacePath).
-				Msg("skipping cwd-less session in ambiguous encoded workspace leaf")
-			return harvestSkipped, nil
+// prepareOwnerPlan decides what one owner's share of a transcript needs and
+// runs the LLM call when there is one, without writing to the store. The
+// returned write is applied by commitReconciliation inside its transaction.
+func (h *ClaudeCodeHarvester) prepareOwnerPlan(ctx context.Context, sessionID, sourcePath string, plan claudeOwnerPlan, doc *claudeSessionDoc) (ownerWrite, error) {
+	if doc != nil && doc.upToDate(plan) {
+		if skip, err := h.sessionAlreadyHarvested(ctx, plan.workspace, sessionID, sourcePath); err != nil || skip {
+			return ownerWrite{res: harvestSkipped}, err
 		}
 	}
-
+	// A stale document (ownership of this transcript's records changed since it
+	// was written: a later boundary, a returning owner, a newly registered
+	// nested workspace, a rewritten transcript) is replaced in place.
+	msgs := plan.msgs
 	md := renderClaudeCodeMarkdown(sessionID, msgs)
 
 	sum := sha256.Sum256([]byte(md))
@@ -300,118 +598,173 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 		}
 	}
 	ticketTags := sessionTicketTags(md, branch)
+	if plan.signature != "" {
+		ticketTags = append(ticketTags, claudeSignatureTag(plan.signature))
+	}
 
-	if h.summarizer != nil {
-		smeta := sanitizeSummaryMeta(SummaryMeta{
-			Source:        "claude",
-			SessionID:     sessionID,
-			Title:         title,
-			CreatedAt:     createdAt,
-			Branch:        branch,
-			Tags:          ticketTags,
-			WorkspaceHash: h.workspace,
-		})
-		if sumErr := h.summarizer.SummarizeAndPersist(ctx, md, smeta); sumErr != nil {
-			h.logger.Warn().Err(sumErr).Str("session", sessionID).Msg("summarization failed, falling back to raw")
-			if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(msgs), ticketTags, enqueuer); fbErr != nil {
-				return harvestSkipped, fmt.Errorf("raw fallback failed: %w", fbErr)
+	if plan.provenance != nil {
+		h.logger.Info().
+			Str("session", sessionID).
+			Str("workspace", plan.workspace).
+			Int("segments", len(plan.provenance.Segments)).
+			Int("omitted_other_workspace", plan.provenance.Omitted.OtherWorkspace).
+			Int("omitted_unattributed", plan.provenance.Omitted.Unattributed).
+			Msg("persisting segmented transcript")
+	}
+
+	rawWrite := func(res harvestResult) ownerWrite {
+		return ownerWrite{res: res, doc: doc, apply: func(ctx context.Context, tx *sql.Tx) (func(), []uuid.UUID, error) {
+			ids, err := h.writeRawFallbackTx(ctx, tx, plan, sessionID, md, contentHash, title, sourcePath, ticketTags)
+			if err != nil {
+				return nil, nil, fmt.Errorf("raw fallback failed: %w", err)
 			}
-			return harvestFallback, nil
-		}
-		return harvestSummary, nil
+			return nil, ids, nil
+		}}
 	}
 
-	if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(msgs), ticketTags, enqueuer); fbErr != nil {
-		return harvestSkipped, fmt.Errorf("raw fallback failed: %w", fbErr)
+	if h.summarizer == nil {
+		return rawWrite(harvestFallback), nil
 	}
-	return harvestFallback, nil
+	smeta := sanitizeSummaryMeta(SummaryMeta{
+		Source:        "claude",
+		SessionID:     sessionID,
+		Title:         title,
+		CreatedAt:     createdAt,
+		Branch:        branch,
+		Tags:          ticketTags,
+		WorkspaceHash: plan.workspace,
+	})
+	if p, ok := h.summarizer.(summaryPreparer); ok {
+		summary, err := p.PrepareSummary(ctx, md, smeta)
+		if err != nil {
+			h.logger.Warn().Err(err).Str("session", sessionID).Msg("summarization failed, falling back to raw")
+			return rawWrite(harvestFallback), nil
+		}
+		// A provider can return text PostgreSQL refuses (an embedded NUL). Clean
+		// it here, as the raw writer does, so one unstorable summary cannot roll
+		// back the other owners' writes.
+		summary = sanitizeText(summary)
+		return ownerWrite{res: harvestSummary, doc: doc, apply: func(ctx context.Context, tx *sql.Tx) (func(), []uuid.UUID, error) {
+			after, err := p.PersistPreparedInTx(ctx, tx, summary, smeta)
+			return after, nil, err
+		}}, nil
+	}
+
+	// A summarizer without a prepare step persists on its own transaction.
+	if sumErr := h.summarizer.SummarizeAndPersist(ctx, md, smeta); sumErr != nil {
+		h.logger.Warn().Err(sumErr).Str("session", sessionID).Msg("summarization failed, falling back to raw")
+		return rawWrite(harvestFallback), nil
+	}
+	if doc != nil {
+		h.removeExports(ctx, sessionID, []*claudeSessionDoc{doc})
+	}
+	return ownerWrite{res: harvestSummary}, nil
 }
 
-// distinctCanonicalClaudeCodeCwds collects every distinct cwd carried by the
-// transcript's records, canonicalized so lexically different spellings of the
-// same directory (trailing `/.`, symlink aliases) count as one. Order of first
-// appearance is preserved for deterministic logging.
-func distinctCanonicalClaudeCodeCwds(msgs []claudeCodeMessage) []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for _, msg := range msgs {
-		if msg.Cwd == "" {
-			continue
-		}
-		canonical := canonicalFilesystemPath(msg.Cwd)
-		if _, dup := seen[canonical]; dup {
-			continue
-		}
-		seen[canonical] = struct{}{}
-		out = append(out, canonical)
-	}
-	return out
-}
-
+// sameFilesystemPath reports whether two absolute paths are one directory.
+// When both exist, filesystem identity (os.SameFile) is the ground truth and
+// decides in both directions: canonical-string equality is not enough, since
+// on a normalization-sensitive filesystem (ext4) two distinct directories can
+// differ only in Unicode normalization (#762). When identity cannot be
+// established because either path is missing, only a byte-identical resolved
+// spelling counts; anything else fails closed (not the same).
 func sameFilesystemPath(a, b string) bool {
-	ca := canonicalFilesystemPath(a)
-	cb := canonicalFilesystemPath(b)
-	if !filepath.IsAbs(ca) || !filepath.IsAbs(cb) {
+	ra := resolveFilesystemPath(a)
+	rb := resolveFilesystemPath(b)
+	if !filepath.IsAbs(ra) || !filepath.IsAbs(rb) {
 		return false
+	}
+	infoA, errA := os.Stat(ra)
+	infoB, errB := os.Stat(rb)
+	if errA == nil && errB == nil {
+		return os.SameFile(infoA, infoB)
 	}
 	if runtime.GOOS == "windows" {
-		if strings.EqualFold(ca, cb) {
-			return true
-		}
-	} else if ca == cb {
-		return true
+		return strings.EqualFold(ra, rb)
 	}
-	// The canonical spellings of one physical directory can still differ in
-	// case on case-insensitive filesystems (default macOS APFS) because
-	// EvalSymlinks does not canonicalize case. When both paths exist,
-	// filesystem identity is the ground truth: os.SameFile is never true for
-	// two distinct directories, so this cannot weaken fail-closed attribution.
-	// When either path does not exist (workspace dirs are often absent), the
-	// string comparison above is all there is and the paths are not equal.
-	infoA, errA := os.Stat(ca)
-	infoB, errB := os.Stat(cb)
-	if errA != nil || errB != nil {
-		return false
-	}
-	return os.SameFile(infoA, infoB)
+	return ra == rb
 }
 
-func canonicalFilesystemPath(p string) string {
+// resolveFilesystemPath cleans a path and resolves its symlinks, keeping the
+// spelling the filesystem returns (no Unicode normalization).
+func resolveFilesystemPath(p string) string {
 	p = filepath.Clean(p)
 	if !filepath.IsAbs(p) {
-		return norm.NFC.String(p)
+		return p
 	}
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
 		p = resolved
 	}
+	return filepath.Clean(p)
+}
+
+func canonicalFilesystemPath(p string) string {
 	// NFC-normalize the final result — deliberately AFTER EvalSymlinks, whose
 	// output may carry the filesystem's own (often NFD on macOS) spelling.
-	// Canonically equivalent Unicode spellings of the same path must compare
-	// equal; this also makes sameFilesystemPath, distinctCanonicalClaudeCodeCwds
-	// and the discovery grouping keys Unicode-aware, since all of them compare
-	// canonical forms.
-	return norm.NFC.String(filepath.Clean(p))
+	// Canonically equivalent Unicode spellings of the same path then compare
+	// equal as keys; identity questions go through sameFilesystemPath.
+	return norm.NFC.String(resolveFilesystemPath(p))
 }
 
 func (h *ClaudeCodeHarvester) writeRawFallback(
 	ctx context.Context,
+	plan claudeOwnerPlan,
 	sessionID, md, contentHash, title, sourcePath string,
-	messageCount int,
 	ticketTags []string,
 	enqueuer ChunkEnqueuer,
 ) error {
-	metaBytes, _ := json.Marshal(sanitizeMetadata(map[string]any{
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	chunkIDs, err := h.writeRawFallbackTx(ctx, tx, plan, sessionID, md, contentHash, title, sourcePath, ticketTags)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("commit: %w", err)
+	}
+	h.enqueueChunks(sessionID, chunkIDs, enqueuer)
+	return nil
+}
+
+func (h *ClaudeCodeHarvester) enqueueChunks(sessionID string, chunkIDs []uuid.UUID, enqueuer ChunkEnqueuer) {
+	if enqueuer != nil {
+		for _, id := range chunkIDs {
+			enqueuer.Enqueue(id)
+		}
+	}
+	h.logger.Info().Str("session", sessionID).Bool("fallback", true).Int("chunks", len(chunkIDs)).Msg("raw fallback persisted")
+}
+
+// writeRawFallbackTx upserts the owner's document and replaces its chunks
+// inside tx, which the caller commits or rolls back.
+func (h *ClaudeCodeHarvester) writeRawFallbackTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	plan claudeOwnerPlan,
+	sessionID, md, contentHash, title, sourcePath string,
+	ticketTags []string,
+) ([]uuid.UUID, error) {
+	workspace := plan.workspace
+	metadata := map[string]any{
 		"source":        "claude",
 		"session_id":    sessionID,
-		"message_count": messageCount,
+		"message_count": len(plan.msgs),
 		"fallback":      true,
-	}))
+	}
+	if plan.provenance != nil {
+		metadata["segmentation"] = plan.provenance
+	}
+	metaBytes, _ := json.Marshal(sanitizeMetadata(metadata))
 	meta := pqtype.NullRawMessage{RawMessage: metaBytes, Valid: true}
 
 	md = sanitizeText(md)
 	chunks := chunk.Split(md, chunk.DefaultConfig())
 	params := sanitizeDocParams(sqlc.UpsertDocumentBySourcePathParams{
-		WorkspaceHash: h.workspace,
+		WorkspaceHash: workspace,
 		ContentHash:   contentHash,
 		Title:         title,
 		Content:       md,
@@ -421,24 +774,17 @@ func (h *ClaudeCodeHarvester) writeRawFallback(
 		Metadata:      meta,
 	})
 
-	tx, err := h.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
-	}
-
 	tq := sqlc.New(tx)
 	docRow, err := tq.UpsertDocumentBySourcePath(ctx, params)
 	if err != nil {
-		_ = tx.Rollback()
-		return fmt.Errorf("upsert document: %w", err)
+		return nil, fmt.Errorf("upsert document: %w", err)
 	}
 
 	if err := tq.DeleteChunksByDocumentID(ctx, sqlc.DeleteChunksByDocumentIDParams{
 		DocumentID:    docRow.ID,
-		WorkspaceHash: h.workspace,
+		WorkspaceHash: workspace,
 	}); err != nil {
-		_ = tx.Rollback()
-		return fmt.Errorf("delete old chunks: %w", err)
+		return nil, fmt.Errorf("delete old chunks: %w", err)
 	}
 
 	var chunkIDs []uuid.UUID
@@ -446,7 +792,7 @@ func (h *ClaudeCodeHarvester) writeRawFallback(
 		chunkHash := sha256.Sum256([]byte(c.Content))
 		chunkID, err := tq.UpsertChunk(ctx, sqlc.UpsertChunkParams{
 			DocumentID:        docRow.ID,
-			WorkspaceHash:     h.workspace,
+			WorkspaceHash:     workspace,
 			ContentHash:       hex.EncodeToString(chunkHash[:]),
 			Content:           c.Content,
 			ChunkIndex:        int32(i),
@@ -457,25 +803,11 @@ func (h *ClaudeCodeHarvester) writeRawFallback(
 			EmbeddingStrategy: "raw_code",
 		})
 		if err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("chunk upsert %d: %w", i, err)
+			return nil, fmt.Errorf("chunk upsert %d: %w", i, err)
 		}
 		chunkIDs = append(chunkIDs, chunkID)
 	}
-
-	if err := tx.Commit(); err != nil {
-		_ = tx.Rollback()
-		return fmt.Errorf("commit: %w", err)
-	}
-
-	if enqueuer != nil {
-		for _, id := range chunkIDs {
-			enqueuer.Enqueue(id)
-		}
-	}
-
-	h.logger.Info().Str("session", sessionID).Bool("fallback", true).Int("chunks", len(chunkIDs)).Msg("raw fallback persisted")
-	return nil
+	return chunkIDs, nil
 }
 
 // claudeCodeMessage represents a single line from a Claude Code JSONL transcript.
@@ -498,6 +830,12 @@ type claudeCodeMessage struct {
 	GitBranch   string `json:"gitBranch"`
 	Cwd         string `json:"cwd"`
 	IsSidechain bool   `json:"isSidechain"`
+
+	// line is the 1-based transcript line the record was parsed from.
+	line int
+	// gapBefore marks the first kept record of a segment that does not follow
+	// the previous kept record directly.
+	gapBefore bool
 }
 
 // contentBlock is one element of an assistant message's content array.
@@ -589,7 +927,9 @@ func parseJSONLFile(path string) ([]claudeCodeMessage, error) {
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024) // 10MB max line
 
+	lineNo := 0
 	for scanner.Scan() {
+		lineNo++
 		line := scanner.Bytes()
 		if len(line) == 0 {
 			continue
@@ -601,6 +941,7 @@ func parseJSONLFile(path string) ([]claudeCodeMessage, error) {
 		if msg.Type == "" {
 			continue
 		}
+		msg.line = lineNo
 		msgs = append(msgs, msg)
 	}
 
@@ -645,6 +986,9 @@ func renderClaudeCodeMarkdown(sessionID string, msgs []claudeCodeMessage) string
 
 	for _, msg := range msgs {
 		ts := msg.Timestamp
+		if msg.gapBefore {
+			b.WriteString("\n> [segment break: records from other working directories omitted]\n")
+		}
 		switch msg.Type {
 		case "user":
 			fmt.Fprintf(&b, "\n## human (%s)\n\n", ts)

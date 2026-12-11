@@ -1,6 +1,7 @@
 package summarize
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -43,7 +44,7 @@ func TestPersist_WritesToDisk_WhenEnabled(t *testing.T) {
 		t.Fatalf("Save: %v", err)
 	}
 
-	expectedPath := filepath.Join(outputDir, "test-disk-workspace", "2026-05-30--opencode-my-test-session.md")
+	expectedPath := BuildDiskPath(outputDir, "test-disk-workspace", "test-ws-disk-001", "opencode", "My Test Session", meta.CreatedAt)
 	content, err := os.ReadFile(expectedPath)
 	if err != nil {
 		t.Fatalf("file not created at %s: %v", expectedPath, err)
@@ -140,8 +141,8 @@ func TestPersist_Idempotent_SamePathOverwrite(t *testing.T) {
 		t.Fatalf("second Save: %v", err)
 	}
 
-	expectedPath := filepath.Join(outputDir, "idempotent-workspace", "2026-05-30--opencode-idempotent-session.md")
-	entries, err := filepath.Glob(filepath.Join(outputDir, "idempotent-workspace", "*.md"))
+	expectedPath := BuildDiskPath(outputDir, "idempotent-workspace", "test-ws-disk-004", "opencode", "Idempotent Session", meta.CreatedAt)
+	entries, err := filepath.Glob(filepath.Join(filepath.Dir(expectedPath), "*.md"))
 	if err != nil {
 		t.Fatalf("glob: %v", err)
 	}
@@ -190,7 +191,8 @@ func TestPersist_CollisionDifferentContent(t *testing.T) {
 		t.Fatalf("Save B: %v", err)
 	}
 
-	entries, err := filepath.Glob(filepath.Join(outputDir, "collision-workspace", "*.md"))
+	basePath := BuildDiskPath(outputDir, "collision-workspace", "test-ws-disk-005", "opencode", "Collision Title", sharedDate)
+	entries, err := filepath.Glob(filepath.Join(filepath.Dir(basePath), "*.md"))
 	if err != nil {
 		t.Fatalf("glob: %v", err)
 	}
@@ -198,13 +200,12 @@ func TestPersist_CollisionDifferentContent(t *testing.T) {
 		t.Fatalf("expected 2 files (original + collision suffix), found %d: %v", len(entries), entries)
 	}
 
-	basePath := filepath.Join(outputDir, "collision-workspace", "2026-05-30--opencode-collision-title.md")
 	hasBase := false
 	hasSuffix := false
 	for _, e := range entries {
 		if e == basePath {
 			hasBase = true
-		} else if strings.Contains(filepath.Base(e), "2026-05-30--opencode-collision-title_") {
+		} else if strings.HasPrefix(filepath.Base(e), strings.TrimSuffix(filepath.Base(basePath), ".md")+"_") {
 			hasSuffix = true
 		}
 	}
@@ -213,5 +214,186 @@ func TestPersist_CollisionDifferentContent(t *testing.T) {
 	}
 	if !hasSuffix {
 		t.Errorf("expected collision-suffixed file; files: %v", entries)
+	}
+}
+
+// TestPersist_ThreeSameNamedOwnersOfOneSessionKeepTheirOwnExports covers one
+// session owned by three workspaces that share a name: each export lands in its
+// own folder, a later backfill pass leaves all of them intact, and a legacy
+// name-only folder from an earlier version is not touched.
+func TestPersist_ThreeSameNamedOwnersOfOneSessionKeepTheirOwnExports(t *testing.T) {
+	pgDB := setupPersistTestPG(t)
+	outputDir := t.TempDir()
+	ctx := context.Background()
+	q := sqlc.New(pgDB)
+	p := NewPersister(pgDB, nil, true, outputDir, zerolog.Nop())
+
+	legacyDir := filepath.Join(outputDir, "twin-workspace")
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyFile := filepath.Join(legacyDir, "2026-05-30--claude-claude-code-session-ses-shared.md")
+	if err := os.WriteFile(legacyFile, []byte("legacy export"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	owners := []string{"aaaaaaaaaaaa-twin-1", "bbbbbbbbbbbb-twin-2", "cccccccccccc-twin-3"}
+	for _, h := range owners {
+		seedWorkspaceForDisk(t, q, h, "twin-workspace")
+		meta := SessionMetadata{
+			Source:        SourceClaude,
+			SessionID:     "ses-shared",
+			Title:         "Claude Code Session ses-shared",
+			CreatedAt:     time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC),
+			WorkspaceHash: h,
+		}
+		if err := p.Save(ctx, "# summary for "+h, meta); err != nil {
+			t.Fatalf("Save %s: %v", h, err)
+		}
+	}
+	check := func() {
+		t.Helper()
+		files := map[string]bool{}
+		for _, h := range owners {
+			meta := SessionMetadata{Source: SourceClaude, SessionID: "ses-shared", Title: "Claude Code Session ses-shared",
+				CreatedAt: time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC), WorkspaceHash: h}
+			path := BuildDiskPath(outputDir, "twin-workspace", h, "claude", meta.Title, meta.CreatedAt)
+			got, err := os.ReadFile(path)
+			if err != nil || string(got) != "# summary for "+h {
+				t.Fatalf("%s: export = %q, err %v; want its own summary", h, got, err)
+			}
+			files[path] = true
+		}
+		if len(files) != 3 {
+			t.Fatalf("exports share a path: %v", files)
+		}
+		if b, err := os.ReadFile(legacyFile); err != nil || string(b) != "legacy export" {
+			t.Fatalf("legacy export was touched: %q %v", b, err)
+		}
+	}
+	check()
+	for _, h := range owners {
+		p.EnsureSummaryOnDisk(ctx, "# summary for "+h, SessionMetadata{Source: SourceClaude, SessionID: "ses-shared",
+			Title: "Claude Code Session ses-shared", CreatedAt: time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC), WorkspaceHash: h})
+	}
+	check()
+}
+
+// removalFixture stores one export for a workspace and returns its path and
+// the stored content.
+func removalFixture(t *testing.T, out string) (string, []byte) {
+	t.Helper()
+	content := []byte("# stored summary")
+	path := BuildDiskPath(out, "drain-ws", "dddddddddddd-drain", "claude", "Claude Code Session ses-drain", time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path, content
+}
+
+func removalMeta() SessionMetadata {
+	return SessionMetadata{Source: SourceClaude, SessionID: "ses-drain", Title: "Claude Code Session ses-drain", WorkspaceHash: "dddddddddddd-drain"}
+}
+
+// TestRemoveSummaryFromDisk covers the best-effort removal with real files: a
+// successful removal, one that fails (read-only folder), a file that is already
+// gone, and disk export disabled. Failures warn with the full path, the owning
+// workspace hash and the reason, and never panic or return an error.
+func TestRemoveSummaryFromDisk(t *testing.T) {
+	pgDB := setupPersistTestPG(t)
+	ctx := context.Background()
+	seedWorkspaceForDisk(t, sqlc.New(pgDB), "dddddddddddd-drain", "drain-ws")
+
+	t.Run("removes the export", func(t *testing.T) {
+		out := t.TempDir()
+		var logs bytes.Buffer
+		p := NewPersister(pgDB, nil, true, out, zerolog.New(&logs))
+		path, content := removalFixture(t, out)
+		p.RemoveSummaryFromDisk(ctx, string(content), removalMeta())
+		if _, err := os.Stat(path); err == nil {
+			t.Fatal("export still on disk")
+		}
+		if logs.Len() != 0 {
+			t.Fatalf("unexpected log output: %s", logs.String())
+		}
+		p.RemoveSummaryFromDisk(ctx, string(content), removalMeta())
+		if logs.Len() != 0 {
+			t.Fatalf("a file that is already gone must not warn: %s", logs.String())
+		}
+	})
+
+	t.Run("a failed removal warns with the path, owner and reason", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can remove files from a read-only folder")
+		}
+		out := t.TempDir()
+		var logs bytes.Buffer
+		p := NewPersister(pgDB, nil, true, out, zerolog.New(&logs))
+		path, content := removalFixture(t, out)
+		dir := filepath.Dir(path)
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		p.RemoveSummaryFromDisk(ctx, string(content), removalMeta())
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal("export vanished although the folder was read-only")
+		}
+		for _, want := range []string{`"level":"warn"`, path, `dddddddddddd-drain`, "remove export", "permission denied"} {
+			if !strings.Contains(logs.String(), want) {
+				t.Fatalf("warning lacks %q: %s", want, logs.String())
+			}
+		}
+	})
+
+	t.Run("disk export disabled keeps the file and warns", func(t *testing.T) {
+		out := t.TempDir()
+		var logs bytes.Buffer
+		p := NewPersister(pgDB, nil, false, out, zerolog.New(&logs))
+		path, content := removalFixture(t, out)
+		p.RemoveSummaryFromDisk(ctx, string(content), removalMeta())
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal("export removed although disk export is disabled")
+		}
+		for _, want := range []string{`"level":"warn"`, path, "disk export is disabled"} {
+			if !strings.Contains(logs.String(), want) {
+				t.Fatalf("warning lacks %q: %s", want, logs.String())
+			}
+		}
+	})
+}
+
+// TestSaveReplacesSummaryInPlaceAndDropsOldChunks: a changed summary keeps the
+// document id and leaves none of the previous version's chunks searchable.
+func TestSaveReplacesSummaryInPlaceAndDropsOldChunks(t *testing.T) {
+	pgDB := setupPersistTestPG(t)
+	ctx := context.Background()
+	q := sqlc.New(pgDB)
+	seedWorkspaceForDisk(t, q, "eeeeeeeeeeee-inplace", "inplace-ws")
+	p := NewPersister(pgDB, nil, false, "", zerolog.Nop())
+	meta := SessionMetadata{Source: SourceClaude, SessionID: "ses-inplace", Title: "Claude Code Session ses-inplace",
+		CreatedAt: time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC), WorkspaceHash: "eeeeeeeeeeee-inplace"}
+	if err := p.Save(ctx, "# first\n\noldphrase", meta); err != nil {
+		t.Fatal(err)
+	}
+	var id1 string
+	if err := pgDB.QueryRow(`SELECT id FROM documents WHERE workspace_hash = $1 AND source_path LIKE 'summary://%'`, meta.WorkspaceHash).Scan(&id1); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Save(ctx, "# second\n\nnewphrase", meta); err != nil {
+		t.Fatal(err)
+	}
+	var id2 string
+	var oldChunks, newChunks int
+	if err := pgDB.QueryRow(`SELECT id FROM documents WHERE workspace_hash = $1 AND source_path LIKE 'summary://%'`, meta.WorkspaceHash).Scan(&id2); err != nil {
+		t.Fatal(err)
+	}
+	_ = pgDB.QueryRow(`SELECT count(*) FROM chunk_views WHERE document_id = $1 AND content LIKE '%oldphrase%'`, id2).Scan(&oldChunks)
+	_ = pgDB.QueryRow(`SELECT count(*) FROM chunk_views WHERE document_id = $1 AND content LIKE '%newphrase%'`, id2).Scan(&newChunks)
+	if id1 != id2 || oldChunks != 0 || newChunks == 0 {
+		t.Fatalf("id kept = %v, old chunks = %d, new chunks = %d; want kept, 0, >0", id1 == id2, oldChunks, newChunks)
 	}
 }

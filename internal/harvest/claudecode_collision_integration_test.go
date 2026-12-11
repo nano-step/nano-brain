@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -128,11 +129,10 @@ func TestClaudeDiscoveryCollisionAttribution(t *testing.T) {
 	}
 }
 
-// TestClaudeDiscoveryMultiCwdFailClosed proves that a transcript whose records
-// span two distinct working directories (a mid-session `/cd`) is skipped for
-// EVERY workspace — not attributed by its first cwd — while a transcript whose
-// records all share one cwd still ingests into the matching workspace.
-func TestClaudeDiscoveryMultiCwdFailClosed(t *testing.T) {
+// TestClaudeDiscoveryMultiCwdSegments proves that a transcript whose records
+// span two workspaces (a mid-session `/cd`) is split: each workspace receives
+// only the segment that attributes to it, never the other's.
+func TestClaudeDiscoveryMultiCwdSegments(t *testing.T) {
 	pool := testutil.SetupTestDB(t)
 	db := stdlib.OpenDBFromPool(pool)
 	t.Cleanup(func() { _ = db.Close() })
@@ -233,13 +233,19 @@ func TestClaudeDiscoveryMultiCwdFailClosed(t *testing.T) {
 
 	// ses_multicwd starts in workspace A and mid-session `/cd`s into workspace
 	// B — the second cwd rides on an assistant record to prove cwd capture is
-	// not limited to user lines. It must be ingested NOWHERE.
-	writeRecords("ses_multicwd", []map[string]any{
-		userRecord(wsAPath, "working in A", "2026-01-01T10:00:00Z"),
-		assistantRecord(wsAPath, "ack in A", "2026-01-01T10:00:01Z"),
-		userRecord(wsBPath, "now in B after cd", "2026-01-01T10:01:00Z"),
-		assistantRecord(wsBPath, "ack in B", "2026-01-01T10:01:01Z"),
-	})
+	// not limited to user lines. A gets only the A segment, B only the B one.
+	var multi []map[string]any
+	for i := 0; i < 3; i++ {
+		multi = append(multi,
+			userRecord(wsAPath, fmt.Sprintf("working in A %d", i), "2026-01-01T10:00:00Z"),
+			assistantRecord(wsAPath, fmt.Sprintf("ack in A %d", i), "2026-01-01T10:00:01Z"))
+	}
+	for i := 0; i < 3; i++ {
+		multi = append(multi,
+			userRecord(wsBPath, fmt.Sprintf("now in B after cd %d", i), "2026-01-01T10:01:00Z"),
+			assistantRecord(wsBPath, fmt.Sprintf("ack in B %d", i), "2026-01-01T10:01:01Z"))
+	}
+	writeRecords("ses_multicwd", multi)
 	// ses_single stays in workspace A for every record.
 	writeRecords("ses_single", []map[string]any{
 		userRecord(wsAPath, "hello from A", "2026-01-01T11:00:00Z"),
@@ -251,21 +257,21 @@ func TestClaudeDiscoveryMultiCwdFailClosed(t *testing.T) {
 	h.setSummarizer(sum)
 
 	harvested, _, errCount := h.HarvestAll(ctx, nil)
-	if harvested != 1 || errCount != 0 {
-		t.Fatalf("multi-cwd harvest = harvested %d errors %d, want 1/0 (only the single-cwd transcript)", harvested, errCount)
+	if harvested != 3 || errCount != 0 {
+		t.Fatalf("multi-cwd harvest = harvested %d errors %d, want 3/0 (single in A, multi in A and B)", harvested, errCount)
 	}
-	if got := sum.calls.Load(); got != 1 {
-		t.Fatalf("summarizer calls = %d, want 1 (multi-cwd transcript must never reach the summarizer)", got)
+	if got := sum.calls.Load(); got != 3 {
+		t.Fatalf("summarizer calls = %d, want 3", got)
 	}
-
-	assertDocumentAbsent(wsAHash, "ses_multicwd")
-	assertDocumentAbsent(wsBHash, "ses_multicwd")
-
-	if _, err := q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
-		SourcePath:    "summary://claude/ses_single",
-		WorkspaceHash: wsAHash,
-	}); err != nil {
-		t.Fatalf("single-cwd transcript missing from matching workspace A: %v", err)
+	for _, tc := range []struct {
+		ws, session string
+	}{{wsAHash, "ses_multicwd"}, {wsBHash, "ses_multicwd"}, {wsAHash, "ses_single"}} {
+		if _, err := q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
+			SourcePath:    "summary://claude/" + tc.session,
+			WorkspaceHash: tc.ws,
+		}); err != nil {
+			t.Fatalf("%s missing from %s: %v", tc.session, tc.ws, err)
+		}
 	}
 	assertDocumentAbsent(wsBHash, "ses_single")
 }

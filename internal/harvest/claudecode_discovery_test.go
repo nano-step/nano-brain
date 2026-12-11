@@ -265,12 +265,18 @@ func TestEncodeClaudeProjectsDirLongPathNFCNFDEquivalence(t *testing.T) {
 }
 
 func TestSameFilesystemPathUnicodeNormalization(t *testing.T) {
-	// Pure-string comparison on a non-existent path: canonicalization must
-	// normalize Unicode even when EvalSymlinks has nothing to resolve.
+	// Without filesystem identity to consult (neither path exists) two
+	// spellings that differ only in Unicode normalization are not provably one
+	// directory, so they must not match: on a normalization-sensitive
+	// filesystem they can be two distinct directories (#762). Identical
+	// spellings still match.
 	nfc := "/x/caf\u00e9"
 	nfd := "/x/cafe\u0301"
-	if !sameFilesystemPath(nfc, nfd) {
-		t.Errorf("sameFilesystemPath(%q, %q) = false, want true for canonically equivalent spellings", nfc, nfd)
+	if sameFilesystemPath(nfc, nfd) {
+		t.Errorf("sameFilesystemPath(%q, %q) = true, want false (identity unavailable, fail closed)", nfc, nfd)
+	}
+	if !sameFilesystemPath(nfc, nfc) {
+		t.Errorf("sameFilesystemPath(%q, %q) = false, want true for identical spellings", nfc, nfc)
 	}
 }
 
@@ -302,19 +308,26 @@ func TestSameFilesystemPathCaseVariantSpellingsOnDisk(t *testing.T) {
 }
 
 func TestSameFilesystemPathUnicodeNormalizationOnDisk(t *testing.T) {
-	// Filesystem-backed variant covering the EvalSymlinks interaction: the
-	// directory is created with its NFC spelling, then compared against the
-	// NFD spelling. On APFS both spellings resolve to the same inode; on
-	// Linux the NFD spelling does not exist and stays lexical — either way
-	// the canonical forms must agree after normalization.
+	// Filesystem-backed variant: the directory is created with its NFC
+	// spelling, then compared against the NFD spelling. Identity decides. On
+	// APFS both spellings resolve to the same inode, so they match; on Linux
+	// the NFD spelling is a different, missing path, so they must not match.
 	root := t.TempDir()
 	nfcDir := filepath.Join(root, "caf\u00e9")
 	if err := os.MkdirAll(nfcDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	nfdDir := filepath.Join(root, "cafe\u0301")
-	if !sameFilesystemPath(nfcDir, nfdDir) {
-		t.Errorf("sameFilesystemPath(%q, %q) = false, want true for NFC-created dir vs NFD spelling", nfcDir, nfdDir)
+	want := false
+	if info, err := os.Stat(nfdDir); err == nil {
+		nfcInfo, statErr := os.Stat(nfcDir)
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		want = os.SameFile(info, nfcInfo)
+	}
+	if got := sameFilesystemPath(nfcDir, nfdDir); got != want {
+		t.Errorf("sameFilesystemPath(%q, %q) = %v, want %v (decided by filesystem identity)", nfcDir, nfdDir, got, want)
 	}
 }
 
@@ -331,16 +344,5 @@ func TestSameFilesystemPathRejectsRelativeAgainstDaemonCwd(t *testing.T) {
 	}
 	if sameFilesystemPath(".", ".") {
 		t.Fatal("two relative paths must not match each other")
-	}
-}
-
-func TestDistinctCanonicalClaudeCodeCwdsDoesNotCollapseRelativeToDaemonCwd(t *testing.T) {
-	daemonCwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	msgs := []claudeCodeMessage{{Cwd: daemonCwd}, {Cwd: "."}}
-	if got := distinctCanonicalClaudeCodeCwds(msgs); len(got) != 2 {
-		t.Fatalf("distinctCanonicalClaudeCodeCwds() len = %d, want 2 (got %v)", len(got), got)
 	}
 }

@@ -2,6 +2,7 @@ package summarize
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 
 	"github.com/nano-brain/nano-brain/internal/harvest"
@@ -55,15 +56,19 @@ func (s *HarvestSummarizer) EnsureSummaryOnDisk(ctx context.Context, summaryMark
 	s.persister.EnsureSummaryOnDisk(ctx, summaryMarkdown, sessionMeta)
 }
 
-func (s *HarvestSummarizer) SummarizeAndPersist(ctx context.Context, content string, meta harvest.SummaryMeta) error {
-	s.logger.Info().
-		Str("session_id", meta.SessionID).
-		Str("source", meta.Source).
-		Str("title", meta.Title).
-		Int("content_len", len(content)).
-		Msg("summarize: starting summarization")
+// RemoveSummaryFromDisk deletes the exported copies of a stored document the
+// harvester has replaced or removed. Best effort: failures are logged with the
+// leftover path. Reached through a structural type assertion, hence the same
+// nil guard as EnsureSummaryOnDisk.
+func (s *HarvestSummarizer) RemoveSummaryFromDisk(ctx context.Context, summaryMarkdown string, meta harvest.SummaryMeta) {
+	if s == nil || s.persister == nil {
+		return
+	}
+	s.persister.RemoveSummaryFromDisk(ctx, summaryMarkdown, s.sessionMeta(meta))
+}
 
-	sessionMeta := SessionMetadata{
+func (s *HarvestSummarizer) sessionMeta(meta harvest.SummaryMeta) SessionMetadata {
+	return SessionMetadata{
 		Source:        Source(meta.Source),
 		SessionID:     meta.SessionID,
 		Title:         meta.Title,
@@ -77,12 +82,37 @@ func (s *HarvestSummarizer) SummarizeAndPersist(ctx context.Context, content str
 		Tags:          meta.Tags,
 		WorkspaceHash: meta.WorkspaceHash,
 	}
-	summary, err := s.pipeline.Summarize(ctx, content, sessionMeta)
+}
+
+// PrepareSummary runs the summarization pipeline without touching the store,
+// so a caller can produce every summary of a reconciliation first and commit
+// them together.
+func (s *HarvestSummarizer) PrepareSummary(ctx context.Context, content string, meta harvest.SummaryMeta) (string, error) {
+	s.logger.Info().
+		Str("session_id", meta.SessionID).
+		Str("source", meta.Source).
+		Str("title", meta.Title).
+		Int("content_len", len(content)).
+		Msg("summarize: starting summarization")
+	summary, err := s.pipeline.Summarize(ctx, content, s.sessionMeta(meta))
 	if err != nil {
 		s.logger.Error().Err(err).Str("session_id", meta.SessionID).Msg("summarize: pipeline failed")
-		return fmt.Errorf("summarize: %w", err)
+		return "", fmt.Errorf("summarize: %w", err)
 	}
+	s.logger.Info().Str("session_id", meta.SessionID).Int("summary_len", len(summary)).Msg("summarize: pipeline done")
+	return summary, nil
+}
 
-	s.logger.Info().Str("session_id", meta.SessionID).Int("summary_len", len(summary)).Msg("summarize: pipeline done, persisting")
-	return s.persister.Save(ctx, summary, sessionMeta)
+// PersistPreparedInTx stores a summary produced by PrepareSummary inside tx
+// and returns the side effects to run after the caller's commit.
+func (s *HarvestSummarizer) PersistPreparedInTx(ctx context.Context, tx *sql.Tx, summary string, meta harvest.SummaryMeta) (func(), error) {
+	return s.persister.SaveInTx(ctx, tx, summary, s.sessionMeta(meta))
+}
+
+func (s *HarvestSummarizer) SummarizeAndPersist(ctx context.Context, content string, meta harvest.SummaryMeta) error {
+	summary, err := s.PrepareSummary(ctx, content, meta)
+	if err != nil {
+		return err
+	}
+	return s.persister.Save(ctx, summary, s.sessionMeta(meta))
 }

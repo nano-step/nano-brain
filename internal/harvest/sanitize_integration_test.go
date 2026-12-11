@@ -405,7 +405,8 @@ func TestRawFallbackWriters_SanitizeAtTheBoundary(t *testing.T) {
 			}},
 			{"claude", func(db *sql.DB, wsHash string) error {
 				h := NewClaudeCodeHarvester(db, zerolog.Nop(), t.TempDir(), wsHash)
-				return h.writeRawFallback(context.Background(), "ses"+d, md, mdHash, "title"+d, sourcePath, 1, nil, nil)
+				plan := claudeOwnerPlan{workspace: wsHash, msgs: make([]claudeCodeMessage, 1)}
+				return h.writeRawFallback(context.Background(), plan, "ses"+d, md, mdHash, "title"+d, sourcePath, nil, nil)
 			}},
 			{"opencode sqlite", func(db *sql.DB, wsHash string) error {
 				h := NewOpenCodeSQLiteHarvesterFromDB(nil, db)
