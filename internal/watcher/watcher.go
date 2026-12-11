@@ -2093,9 +2093,13 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res
 			}
 			// A symlink that leaves the collection root or resolves to an excluded
 			// file is not admitted (#655), so the sweep below also removes graph
-			// rows a previous run extracted from it.
+			// rows a previous run extracted from it. A link's own size says nothing
+			// about its target, so the size limit is checked on the target too.
 			if d.Type()&fs.ModeSymlink != 0 {
 				if skip, _ := w.skipResolved(col, path); skip {
+					return nil
+				}
+				if target, statErr := os.Stat(path); statErr == nil && target.Size() > w.maxFileSize {
 					return nil
 				}
 			}

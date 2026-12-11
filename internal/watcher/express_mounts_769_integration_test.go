@@ -686,3 +686,16 @@ func TestExpressMountOversizedFileKeepsUpgradePassForStaleRoutes(t *testing.T) {
 		t.Error("the stale route of the file that grew past the size limit survived")
 	}
 }
+
+func TestExpressMountUpgradeSkipsSymlinkToOversizedFile(t *testing.T) {
+	f := newMountFixture(t, map[string]string{
+		"api/package.json": mountOnlyFiles["api/package.json"],
+		"api/big.js":       "import express from 'express';\nconst app = express();\napp.get('/big', getBig);\n// " + strings.Repeat("x", 1<<20) + "\n",
+	}, zerolog.Nop())
+	if err := os.Symlink(filepath.Join(f.root, "api/big.js"), filepath.Join(f.root, "api/link.js")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if res := f.w.reextractEdges(context.Background(), f.ws); res.Count != 0 {
+		t.Errorf("re-extracted %d files, want 0: an oversized file was read through a small symlink", res.Count)
+	}
+}
