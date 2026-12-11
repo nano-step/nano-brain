@@ -3,6 +3,7 @@
 package harvest_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -53,113 +54,217 @@ func atomicTranscript(t *testing.T, dir, name string, parts ...[2]string) {
 	}
 }
 
-// TestSummarizedReconciliationIsAtomic runs the production summary persistence
-// path (HarvestSummarizer over a real Persister): when the second owner's write
-// fails, the previous state is fully intact, and the next cycle converges.
-func TestSummarizedReconciliationIsAtomic(t *testing.T) {
+// atomicEnv is a parent workspace with a nested child to register later, one
+// transcript split across both and one entirely in the child, summarized by the
+// production HarvestSummarizer over a real Persister that exports to disk.
+type atomicEnv struct {
+	t      *testing.T
+	ctx    context.Context
+	db     *sql.DB
+	q      *sqlc.Queries
+	h      *harvest.ClaudeCodeDiscoveryHarvester
+	hashes map[string]string
+	paths  map[string]string
+	out    string
+	logs   *bytes.Buffer
+}
+
+func newAtomicEnv(t *testing.T) *atomicEnv {
+	t.Helper()
 	ctx := context.Background()
 	db := stdlib.OpenDBFromPool(testutil.SetupTestDB(t))
 	t.Cleanup(func() { _ = db.Close() })
-	q := sqlc.New(db)
-
 	root := t.TempDir()
-	parent := filepath.Join(root, "parent")
-	child := filepath.Join(parent, "child")
-	for _, p := range []string{child} {
-		if err := os.MkdirAll(p, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	e := &atomicEnv{t: t, ctx: ctx, db: db, q: sqlc.New(db), hashes: map[string]string{}, paths: map[string]string{
+		"parent": filepath.Join(root, "parent"), "child": filepath.Join(root, "parent", "child")},
+		out: filepath.Join(root, "exports"), logs: &bytes.Buffer{}}
+	if err := os.MkdirAll(e.paths["child"], 0o755); err != nil {
+		t.Fatal(err)
 	}
-	hashes := map[string]string{}
-	register := func(name, path string) {
-		hash, err := storage.WorkspaceHash(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		hashes[name] = hash
-		if _, err := q.UpsertWorkspace(ctx, sqlc.UpsertWorkspaceParams{Hash: hash, Path: path, Name: "atomic-" + name}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	register("parent", parent)
+	e.register("parent")
 
 	baseDir := filepath.Join(root, "projects")
-	leaf := filepath.Join(baseDir, harvest.EncodeClaudeProjectsDir(parent))
+	leaf := filepath.Join(baseDir, harvest.EncodeClaudeProjectsDir(e.paths["parent"]))
 	if err := os.MkdirAll(leaf, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	atomicTranscript(t, leaf, "ses_atomic", [2]string{parent, "parentPart"}, [2]string{child, "childPart"})
-	atomicTranscript(t, leaf, "ses_allchild", [2]string{child, "onlyChild"})
+	atomicTranscript(t, leaf, "ses_atomic", [2]string{e.paths["parent"], "parentPart"}, [2]string{e.paths["child"], "childPart"})
+	atomicTranscript(t, leaf, "ses_allchild", [2]string{e.paths["child"], "onlyChild"})
 
-	persister := summarize.NewPersister(db, nil, false, "", zerolog.Nop())
+	persister := summarize.NewPersister(db, nil, true, e.out, zerolog.New(e.logs))
 	summarizer := summarize.NewHarvestSummarizer(summarize.NewPipeline(echoLLM{}, nil, 1, zerolog.Nop()), persister, zerolog.Nop())
-	h := harvest.NewClaudeCodeDiscoveryHarvester(db, zerolog.Nop(), func() []string { return []string{baseDir} })
-	h.SetSummarizerForTest(summarizer)
+	e.h = harvest.NewClaudeCodeDiscoveryHarvester(db, zerolog.Nop(), func() []string { return []string{baseDir} })
+	e.h.SetSummarizerForTest(summarizer)
+	return e
+}
 
-	stored := func(name, session string) *sqlc.DocumentView {
-		t.Helper()
-		row, err := q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{SourcePath: "summary://claude/" + session, WorkspaceHash: hashes[name]})
-		if err == sql.ErrNoRows {
-			return nil
-		}
+func (e *atomicEnv) register(name string) {
+	e.t.Helper()
+	hash, err := storage.WorkspaceHash(e.paths[name])
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.hashes[name] = hash
+	if _, err := e.q.UpsertWorkspace(e.ctx, sqlc.UpsertWorkspaceParams{Hash: hash, Path: e.paths[name], Name: "atomic-" + name}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *atomicEnv) harvestErrors() int {
+	e.t.Helper()
+	_, _, errCount := e.h.HarvestAll(e.ctx, nil)
+	return errCount
+}
+
+func (e *atomicEnv) stored(name, session string) *sqlc.DocumentView {
+	e.t.Helper()
+	row, err := e.q.GetDocumentBySourcePath(e.ctx, sqlc.GetDocumentBySourcePathParams{SourcePath: "summary://claude/" + session, WorkspaceHash: e.hashes[name]})
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return &row
+}
+
+// exports lists the export files of a workspace and their content.
+func (e *atomicEnv) exports(name string) map[string]string {
+	e.t.Helper()
+	files, err := filepath.Glob(filepath.Join(e.out, summarize.WorkspaceFolderName("atomic-"+name, e.hashes[name]), "*.md"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
 		if err != nil {
-			t.Fatal(err)
+			e.t.Fatal(err)
 		}
-		return &row
+		got[f] = string(b)
 	}
-	if _, _, errCount := h.HarvestAll(ctx, nil); errCount != 0 {
-		t.Fatalf("cycle 1 errors = %d", errCount)
-	}
-	splitBefore, allBefore := stored("parent", "ses_atomic"), stored("parent", "ses_allchild")
-	if splitBefore == nil || !strings.Contains(splitBefore.Content, "childPart") || allBefore == nil {
-		t.Fatal("precondition: the parent holds both summaries, child records included")
-	}
+	return got
+}
 
-	register("child", child)
-	fail := []string{
+func (e *atomicEnv) failChildWrites() (restore func()) {
+	e.t.Helper()
+	for _, s := range []string{
 		`CREATE FUNCTION inject_doc_failure() RETURNS trigger AS $$ BEGIN
-			IF NEW.workspace_hash = '` + hashes["child"] + `' THEN RAISE EXCEPTION 'injected document write failure'; END IF;
+			IF NEW.workspace_hash = '` + e.hashes["child"] + `' THEN RAISE EXCEPTION 'injected document write failure'; END IF;
 			RETURN NEW; END $$ LANGUAGE plpgsql`,
 		`CREATE TRIGGER inject_doc_failure BEFORE INSERT OR UPDATE ON documents FOR EACH ROW EXECUTE FUNCTION inject_doc_failure()`,
-	}
-	for _, s := range fail {
-		if _, err := db.ExecContext(ctx, s); err != nil {
-			t.Fatal(err)
+	} {
+		if _, err := e.db.ExecContext(e.ctx, s); err != nil {
+			e.t.Fatal(err)
 		}
 	}
-	if _, _, errCount := h.HarvestAll(ctx, nil); errCount == 0 {
+	return func() {
+		for _, s := range []string{`DROP TRIGGER inject_doc_failure ON documents`, `DROP FUNCTION inject_doc_failure()`} {
+			if _, err := e.db.ExecContext(e.ctx, s); err != nil {
+				e.t.Fatal(err)
+			}
+		}
+	}
+}
+
+// TestSummarizedReconciliationIsAtomic runs the production summary persistence
+// path: when the second owner's write fails, the previous state (documents and
+// exports) is fully intact, and the next cycle converges and removes the
+// parent's obsolete exports after the commit.
+func TestSummarizedReconciliationIsAtomic(t *testing.T) {
+	e := newAtomicEnv(t)
+	if n := e.harvestErrors(); n != 0 {
+		t.Fatalf("cycle 1 errors = %d", n)
+	}
+	splitBefore, allBefore := e.stored("parent", "ses_atomic"), e.stored("parent", "ses_allchild")
+	exportsBefore := e.exports("parent")
+	if splitBefore == nil || !strings.Contains(splitBefore.Content, "childPart") || allBefore == nil || len(exportsBefore) != 2 {
+		t.Fatalf("precondition: the parent holds both summaries (child records included) and exports both, exports = %d", len(exportsBefore))
+	}
+
+	e.register("child")
+	restore := e.failChildWrites()
+	if n := e.harvestErrors(); n == 0 {
 		t.Fatal("cycle 2 must report the injected failure of the child's write")
 	}
 	for session, before := range map[string]*sqlc.DocumentView{"ses_atomic": splitBefore, "ses_allchild": allBefore} {
-		after := stored("parent", session)
+		after := e.stored("parent", session)
 		if after == nil || after.ID != before.ID || after.ContentHash != before.ContentHash || after.Content != before.Content {
 			t.Fatalf("%s: the parent's previous summary must be untouched when the child's write fails", session)
 		}
-		if stored("child", session) != nil {
+		if e.stored("child", session) != nil {
 			t.Fatalf("%s: nothing may be stored for the child when its write failed", session)
 		}
 	}
-	var queued int
-	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pending_export_removals`).Scan(&queued); err != nil || queued != 0 {
-		t.Fatalf("queued removals = %d (err %v), want 0 after a rollback", queued, err)
+	if got := e.exports("parent"); fmt.Sprint(got) != fmt.Sprint(exportsBefore) {
+		t.Fatalf("the parent's exports must not change before a commit, got %v", got)
 	}
 
-	for _, s := range []string{`DROP TRIGGER inject_doc_failure ON documents`, `DROP FUNCTION inject_doc_failure()`} {
-		if _, err := db.ExecContext(ctx, s); err != nil {
-			t.Fatal(err)
-		}
+	restore()
+	if n := e.harvestErrors(); n != 0 {
+		t.Fatalf("cycle 3 errors = %d", n)
 	}
-	if _, _, errCount := h.HarvestAll(ctx, nil); errCount != 0 {
-		t.Fatalf("cycle 3 errors = %d", errCount)
-	}
-	if d := stored("child", "ses_atomic"); d == nil || !strings.Contains(d.Content, "childPart") || strings.Contains(d.Content, "parentPart") {
+	if d := e.stored("child", "ses_atomic"); d == nil || !strings.Contains(d.Content, "childPart") || strings.Contains(d.Content, "parentPart") {
 		t.Fatal("child must hold its own records only after the retry")
 	}
-	if d := stored("parent", "ses_atomic"); d == nil || !strings.Contains(d.Content, "parentPart") || strings.Contains(d.Content, "childPart") {
+	if d := e.stored("parent", "ses_atomic"); d == nil || !strings.Contains(d.Content, "parentPart") || strings.Contains(d.Content, "childPart") {
 		t.Fatal("parent must hold its own records only after the retry")
 	}
-	if stored("parent", "ses_allchild") != nil || stored("child", "ses_allchild") == nil {
+	if e.stored("parent", "ses_allchild") != nil || e.stored("child", "ses_allchild") == nil {
 		t.Fatal("a transcript entirely in the child moves from the parent to the child")
+	}
+	// Exports follow the database: nothing of the child's records stays in the
+	// parent's folder, and the child has its own.
+	for path, content := range e.exports("parent") {
+		if strings.Contains(content, "childPart") || strings.Contains(content, "onlyChild") {
+			t.Fatalf("obsolete export left in the parent's folder: %s", path)
+		}
+	}
+	if n := len(e.exports("parent")); n != 1 {
+		t.Fatalf("parent exports = %d, want 1 (ses_atomic revised, ses_allchild removed)", n)
+	}
+	if n := len(e.exports("child")); n != 2 {
+		t.Fatalf("child exports = %d, want 2", n)
+	}
+	if strings.Contains(e.logs.String(), "left on disk") {
+		t.Fatalf("no export removal should have failed: %s", e.logs.String())
+	}
+}
+
+// TestObsoleteExportThatCannotBeRemovedWarnsAndHarvestSucceeds: removal is best
+// effort. With the parent's export folder read-only the harvest still succeeds,
+// the database is correct, and a warning names the leftover file, its owner and
+// the reason.
+func TestObsoleteExportThatCannotBeRemovedWarnsAndHarvestSucceeds(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can remove files from a read-only folder")
+	}
+	e := newAtomicEnv(t)
+	if n := e.harvestErrors(); n != 0 {
+		t.Fatalf("cycle 1 errors = %d", n)
+	}
+	var leftovers []string
+	for path := range e.exports("parent") {
+		leftovers = append(leftovers, path)
+	}
+	dir := filepath.Dir(leftovers[0])
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	e.register("child")
+	if n := e.harvestErrors(); n != 0 {
+		t.Fatalf("harvest errors = %d, want 0: a failed export removal must not fail the harvest", n)
+	}
+	if e.stored("parent", "ses_allchild") != nil || e.stored("child", "ses_allchild") == nil {
+		t.Fatal("the database must be correct although an export could not be removed")
+	}
+	logs := e.logs.String()
+	for _, want := range []string{`"level":"warn"`, "obsolete summary export left on disk", e.hashes["parent"], dir, "permission denied"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("warning lacks %q: %s", want, logs)
+		}
 	}
 }
 

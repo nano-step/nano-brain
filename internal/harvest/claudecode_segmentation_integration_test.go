@@ -416,10 +416,10 @@ func TestClaudeDiscoveryGrowthAcrossBoundaryAndBack(t *testing.T) {
 }
 
 // removingSummarizer stores a summary document like countingSummarizer and
-// counts how often the harvester drains the queue of export removals.
+// records which stored documents the harvester asked to have removed from disk.
 type removingSummarizer struct {
 	countingSummarizer
-	drains int
+	removed []string
 }
 
 // SummarizeAndPersist keeps the tags the harvester passes, like the real
@@ -438,12 +438,14 @@ func (r *removingSummarizer) SummarizeAndPersist(ctx context.Context, content st
 	return err
 }
 
-func (r *removingSummarizer) DrainExportRemovals(context.Context) { r.drains++ }
+func (r *removingSummarizer) RemoveSummaryFromDisk(_ context.Context, content string, meta SummaryMeta) {
+	r.removed = append(r.removed, meta.WorkspaceHash+"|"+content)
+}
 
-// TestClaudeDiscoveryReplacedSummaryDocsLoseTheirDiskExports: when a nested
-// workspace takes records from its parent, the parent's stored summary is
-// replaced or removed and its export is queued for removal.
-func TestClaudeDiscoveryReplacedSummaryDocsLoseTheirDiskExports(t *testing.T) {
+// TestClaudeDiscoveryReplacedDocsAskForTheirExportsToBeRemoved: when a nested
+// workspace takes records from its parent, the parent's replaced or removed
+// document is handed to the summarizer for export removal, after the commit.
+func TestClaudeDiscoveryReplacedDocsAskForTheirExportsToBeRemoved(t *testing.T) {
 	f := newSegFixture(t)
 	innerSub := filepath.Join(f.paths["inner"], "src")
 	f.unregister("inner")
@@ -454,20 +456,19 @@ func TestClaudeDiscoveryReplacedSummaryDocsLoseTheirDiskExports(t *testing.T) {
 	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
 		t.Fatalf("cycle 1 = %d/%d, want 1/0", harvested, errCount)
 	}
+	if len(sum.removed) != 0 {
+		t.Fatalf("nothing is replaced in cycle 1, removed = %q", sum.removed)
+	}
 	f.register("inner")
 	if _, errCount := f.harvest(); errCount != 0 {
 		t.Fatalf("cycle 2 errors = %d", errCount)
 	}
 	f.assertNoDoc("alpha", "ses_exp")
-	var queued int
-	if err := f.db.QueryRow(`SELECT count(*) FROM pending_export_removals WHERE workspace_hash = $1 AND source = 'claude' AND title = 'Claude Code Session ses_exp'`, f.hashes["alpha"]).Scan(&queued); err != nil {
-		t.Fatal(err)
-	}
-	if queued != 1 || sum.drains == 0 {
-		t.Fatalf("queued removals = %d, drains = %d; want the parent's export queued once and a drain attempted", queued, sum.drains)
-	}
 	if f.doc("inner", "ses_exp") == nil {
 		t.Fatal("child must receive the transcript")
+	}
+	if want := f.hashes["alpha"] + "|# summary\nstored"; len(sum.removed) != 1 || sum.removed[0] != want {
+		t.Fatalf("export removals = %q, want [%q]", sum.removed, want)
 	}
 }
 
@@ -496,15 +497,6 @@ func (f *segFixture) failDocWritesFor(name string) (restore func()) {
 	}
 }
 
-func (f *segFixture) pendingRemovals() int {
-	f.t.Helper()
-	var n int
-	if err := f.db.QueryRowContext(f.ctx, `SELECT count(*) FROM pending_export_removals`).Scan(&n); err != nil {
-		f.t.Fatal(err)
-	}
-	return n
-}
-
 // TestClaudeDiscoveryFailedWriteLeavesPreviousStateIntact: when one owner's new
 // document cannot be written, no other owner's document is replaced or removed,
 // and the next cycle converges.
@@ -531,9 +523,6 @@ func TestClaudeDiscoveryFailedWriteLeavesPreviousStateIntact(t *testing.T) {
 			t.Fatalf("%s: the parent's previous document must be untouched while the child's write fails", session)
 		}
 		f.assertNoDoc("inner", session)
-	}
-	if n := f.pendingRemovals(); n != 0 {
-		t.Fatalf("pending export removals = %d, want 0 after a rolled-back reconciliation", n)
 	}
 
 	restore()
@@ -635,37 +624,5 @@ func TestClaudeDiscoveryRevisedDocumentKeepsItsID(t *testing.T) {
 	after := f.doc("alpha", "ses_id")
 	if after.ID != before.ID || after.ContentHash == before.ContentHash {
 		t.Fatalf("id kept = %v, content revised = %v; want both true", after.ID == before.ID, after.ContentHash != before.ContentHash)
-	}
-	if n := f.pendingRemovals(); n != 1 {
-		t.Fatalf("queued removals = %d, want the replaced raw document's export queued once", n)
-	}
-}
-
-// TestClaudeDiscoveryInterruptedRevisionStillQueuesTheOldExport: a summary that
-// replaced a parent's document commits on its own; if the child's write then
-// fails, the old export must already be queued for removal.
-func TestClaudeDiscoveryInterruptedRevisionStillQueuesTheOldExport(t *testing.T) {
-	f := newSegFixture(t)
-	alpha, innerSub := f.paths["alpha"], filepath.Join(f.paths["inner"], "src")
-	f.unregister("inner")
-	sum := &removingSummarizer{countingSummarizer: countingSummarizer{db: f.q}}
-	f.h.setSummarizer(sum)
-
-	f.write("ses_int", segTurns(alpha, "intParent", 3), segTurns(innerSub, "intChild", 3))
-	if _, errCount := f.harvest(); errCount != 0 {
-		t.Fatalf("cycle 1 errors = %d", errCount)
-	}
-	f.register("inner")
-	restore := f.failDocWritesFor("inner")
-	defer restore()
-	if _, errCount := f.harvest(); errCount == 0 {
-		t.Fatal("cycle 2 must report the injected write failure")
-	}
-	var queued int
-	if err := f.db.QueryRowContext(f.ctx, `SELECT count(*) FROM pending_export_removals WHERE workspace_hash = $1 AND title = 'Claude Code Session ses_int'`, f.hashes["alpha"]).Scan(&queued); err != nil {
-		t.Fatal(err)
-	}
-	if queued != 1 {
-		t.Fatalf("queued removals for the parent = %d, want 1 although retirement never ran", queued)
 	}
 }

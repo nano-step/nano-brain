@@ -184,13 +184,16 @@ func TestRemoveSummaryExports_OnlyIdenticalFilesInTheOwnFolder(t *testing.T) {
 		}
 	}
 
-	n, err := RemoveSummaryExports(out, "same-name", hashA, "claude", "Claude Code Session s1", sha256Hex(content))
-	if err != nil || n != 1 {
-		t.Fatalf("removed %d, err %v; want exactly the own identical export", n, err)
+	n, left := RemoveSummaryExports(out, "same-name", hashA, "claude", "Claude Code Session s1", sha256Hex(content), true)
+	if n != 1 || len(left) != 0 {
+		t.Fatalf("removed %d, leftovers %v; want exactly the own identical export and no leftovers", n, left)
 	}
 	for path, wantExists := range map[string]bool{mine: false, legacy: true, theirs: true, edited: true} {
 		if _, err := os.Stat(path); (err == nil) != wantExists {
 			t.Fatalf("%s exists=%v, want %v (legacy folders, other owners and edited files stay)", path, err == nil, wantExists)
 		}
+	}
+	if n, left := RemoveSummaryExports(out, "same-name", hashA, "claude", "Claude Code Session s1", sha256Hex(content), true); n != 0 || len(left) != 0 {
+		t.Fatalf("second run: removed %d, leftovers %v; a file that is already gone is not an error", n, left)
 	}
 }

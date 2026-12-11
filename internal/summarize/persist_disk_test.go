@@ -1,6 +1,7 @@
 package summarize
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -278,111 +279,89 @@ func TestPersist_ThreeSameNamedOwnersOfOneSessionKeepTheirOwnExports(t *testing.
 	check()
 }
 
-// queueRemoval records a pending export removal the way the harvester does.
-func queueRemoval(t *testing.T, p *Persister, hash, name, title string, content []byte) {
+// removalFixture stores one export for a workspace and returns its path and
+// the stored content.
+func removalFixture(t *testing.T, out string) (string, []byte) {
 	t.Helper()
-	if _, err := p.db.Exec(`INSERT INTO pending_export_removals (workspace_hash, workspace_name, source, title, content_sha256) VALUES ($1, $2, 'claude', $3, $4)`,
-		hash, name, title, sha256Hex(content)); err != nil {
+	content := []byte("# stored summary")
+	path := BuildDiskPath(out, "drain-ws", "dddddddddddd-drain", "claude", "Claude Code Session ses-drain", time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func pendingRemovals(t *testing.T, p *Persister) int {
-	t.Helper()
-	var n int
-	if err := p.db.QueryRow(`SELECT count(*) FROM pending_export_removals`).Scan(&n); err != nil {
+	if err := os.WriteFile(path, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return n
+	return path, content
 }
 
-// TestDrainPendingExportRemovals covers the durable cleanup with real files:
-// a removal that succeeds, one deferred while disk export is disabled, and one
-// that fails and is retried.
-func TestDrainPendingExportRemovals(t *testing.T) {
+func removalMeta() SessionMetadata {
+	return SessionMetadata{Source: SourceClaude, SessionID: "ses-drain", Title: "Claude Code Session ses-drain", WorkspaceHash: "dddddddddddd-drain"}
+}
+
+// TestRemoveSummaryFromDisk covers the best-effort removal with real files: a
+// successful removal, one that fails (read-only folder), a file that is already
+// gone, and disk export disabled. Failures warn with the full path, the owning
+// workspace hash and the reason, and never panic or return an error.
+func TestRemoveSummaryFromDisk(t *testing.T) {
 	pgDB := setupPersistTestPG(t)
 	ctx := context.Background()
-	const hash = "dddddddddddd-drain"
-	title := "Claude Code Session ses-drain"
-	content := []byte("# stored summary")
-	date := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
+	seedWorkspaceForDisk(t, sqlc.New(pgDB), "dddddddddddd-drain", "drain-ws")
 
-	export := func(out string) string {
-		path := BuildDiskPath(out, "drain-ws", hash, "claude", title, date)
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, content, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
-
-	t.Run("removes the export and forgets the entry", func(t *testing.T) {
+	t.Run("removes the export", func(t *testing.T) {
 		out := t.TempDir()
-		p := NewPersister(pgDB, nil, true, out, zerolog.Nop())
-		path := export(out)
-		queueRemoval(t, p, hash, "drain-ws", title, content)
-		p.DrainPendingExportRemovals(ctx)
+		var logs bytes.Buffer
+		p := NewPersister(pgDB, nil, true, out, zerolog.New(&logs))
+		path, content := removalFixture(t, out)
+		p.RemoveSummaryFromDisk(ctx, string(content), removalMeta())
 		if _, err := os.Stat(path); err == nil {
 			t.Fatal("export still on disk")
 		}
-		if n := pendingRemovals(t, p); n != 0 {
-			t.Fatalf("%d entries still queued", n)
+		if logs.Len() != 0 {
+			t.Fatalf("unexpected log output: %s", logs.String())
+		}
+		p.RemoveSummaryFromDisk(ctx, string(content), removalMeta())
+		if logs.Len() != 0 {
+			t.Fatalf("a file that is already gone must not warn: %s", logs.String())
 		}
 	})
 
-	t.Run("disk export disabled keeps the entry for later", func(t *testing.T) {
-		out := t.TempDir()
-		off := NewPersister(pgDB, nil, false, out, zerolog.Nop())
-		path := export(out)
-		queueRemoval(t, off, hash, "drain-ws", title, content)
-		off.DrainPendingExportRemovals(ctx)
-		if _, err := os.Stat(path); err != nil {
-			t.Fatal("export removed although disk export is disabled")
-		}
-		if n := pendingRemovals(t, off); n != 1 {
-			t.Fatalf("queued = %d, want 1", n)
-		}
-		on := NewPersister(pgDB, nil, true, out, zerolog.Nop())
-		on.DrainPendingExportRemovals(ctx)
-		if _, err := os.Stat(path); err == nil {
-			t.Fatal("export still on disk after disk export was enabled")
-		}
-		if n := pendingRemovals(t, on); n != 0 {
-			t.Fatalf("%d entries still queued", n)
-		}
-	})
-
-	t.Run("a failed removal is retried", func(t *testing.T) {
+	t.Run("a failed removal warns with the path, owner and reason", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root can remove files from a read-only folder")
 		}
 		out := t.TempDir()
-		p := NewPersister(pgDB, nil, true, out, zerolog.Nop())
-		path := export(out)
-		queueRemoval(t, p, hash, "drain-ws", title, content)
+		var logs bytes.Buffer
+		p := NewPersister(pgDB, nil, true, out, zerolog.New(&logs))
+		path, content := removalFixture(t, out)
 		dir := filepath.Dir(path)
 		if err := os.Chmod(dir, 0o500); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-		p.DrainPendingExportRemovals(ctx)
+		p.RemoveSummaryFromDisk(ctx, string(content), removalMeta())
 		if _, err := os.Stat(path); err != nil {
 			t.Fatal("export vanished although the folder was read-only")
 		}
-		if n := pendingRemovals(t, p); n != 1 {
-			t.Fatalf("queued = %d, want 1 (failed removal must stay queued)", n)
+		for _, want := range []string{`"level":"warn"`, path, `dddddddddddd-drain`, "remove export", "permission denied"} {
+			if !strings.Contains(logs.String(), want) {
+				t.Fatalf("warning lacks %q: %s", want, logs.String())
+			}
 		}
-		if err := os.Chmod(dir, 0o700); err != nil {
-			t.Fatal(err)
+	})
+
+	t.Run("disk export disabled keeps the file and warns", func(t *testing.T) {
+		out := t.TempDir()
+		var logs bytes.Buffer
+		p := NewPersister(pgDB, nil, false, out, zerolog.New(&logs))
+		path, content := removalFixture(t, out)
+		p.RemoveSummaryFromDisk(ctx, string(content), removalMeta())
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal("export removed although disk export is disabled")
 		}
-		p.DrainPendingExportRemovals(ctx)
-		if _, err := os.Stat(path); err == nil {
-			t.Fatal("export still on disk after retry")
-		}
-		if n := pendingRemovals(t, p); n != 0 {
-			t.Fatalf("%d entries still queued after retry", n)
+		for _, want := range []string{`"level":"warn"`, path, "disk export is disabled"} {
+			if !strings.Contains(logs.String(), want) {
+				t.Fatalf("warning lacks %q: %s", want, logs.String())
+			}
 		}
 	})
 }

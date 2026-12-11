@@ -150,7 +150,6 @@ func claudePathHashBase36(units []uint16) string {
 // HarvestAll scans the session directory and ingests all JSONL sessions.
 // Returns counts of harvested, skipped, and errored sessions.
 func (h *ClaudeCodeHarvester) HarvestAll(ctx context.Context, enqueuer ChunkEnqueuer) (harvested, skipped, errCount int) {
-	h.drainExportRemovals(ctx)
 	if _, err := os.Stat(h.sessionDir); os.IsNotExist(err) {
 		h.logger.Debug().Str("dir", h.sessionDir).Msg("session directory does not exist, skipping")
 		return 0, 0, 0
@@ -243,7 +242,7 @@ func (h *ClaudeCodeHarvester) harvestSession(ctx context.Context, sessionFile st
 	// owner, what to write, without touching the store. Committing then runs every
 	// database change of the reconciliation in ONE transaction: the owners'
 	// documents and chunks (replaced in place, the upsert keeps the document id),
-	// the queued export removals, and the deletion of owners that no longer own
+	// the deletion of owners that no longer own
 	// any record. A failure anywhere rolls all of it back, so the previous state
 	// is exactly as it was and the next cycle retries. Disk side effects run only
 	// after the commit.
@@ -328,15 +327,13 @@ func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionI
 
 	var afters []func()
 	var chunkIDs []uuid.UUID
+	var stale []*claudeSessionDoc // documents whose export the commit leaves behind
 	for _, w := range writes {
 		if w.apply == nil {
 			continue
 		}
-		// A document about to be replaced leaves its export behind: queue it.
 		if w.doc != nil {
-			if err := h.queueExportRemoval(ctx, tx, sessionID, w.doc); err != nil {
-				return err
-			}
+			stale = append(stale, w.doc)
 		}
 		after, ids, err := w.apply(ctx, tx)
 		if err != nil {
@@ -348,9 +345,7 @@ func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionI
 		chunkIDs = append(chunkIDs, ids...)
 	}
 	for _, doc := range obsolete {
-		if err := h.queueExportRemoval(ctx, tx, sessionID, doc); err != nil {
-			return err
-		}
+		stale = append(stale, doc)
 		if _, err := sqlc.New(tx).DeleteDocumentByIDAndWorkspace(ctx, sqlc.DeleteDocumentByIDAndWorkspaceParams{ID: doc.id, WorkspaceHash: doc.workspace}); err != nil {
 			return fmt.Errorf("remove obsolete session document: %w", err)
 		}
@@ -359,11 +354,13 @@ func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionI
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit reconcile tx: %w", err)
 	}
+	// Disk side effects only after the commit. The old exports go first, so a
+	// replacement written at the same path is not mistaken for a collision.
+	h.removeExports(ctx, sessionID, stale)
 	for _, after := range afters {
 		after()
 	}
 	h.enqueueChunks(sessionID, chunkIDs, enqueuer)
-	h.drainExportRemovals(ctx)
 	return nil
 }
 
@@ -423,29 +420,27 @@ func (d *claudeSessionDoc) upToDate(plan claudeOwnerPlan) bool {
 	return d.signature == plan.signature
 }
 
-type execer interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
+// exportRemover is the optional summarizer capability that deletes the disk
+// exports of a stored document. Removal is best effort: the summarizer logs a
+// warning naming each file it could not remove (durable cleanup is #783).
+type exportRemover interface {
+	RemoveSummaryFromDisk(ctx context.Context, content string, meta SummaryMeta)
 }
 
-// queueExportRemoval records the disk export of a stored document that is
-// about to be replaced or deleted, whatever kind of document it is: the export
-// backfill covers raw documents as well as summaries. The entry is keyed by the
-// stored content, so an edited export is never removed.
-func (h *ClaudeCodeHarvester) queueExportRemoval(ctx context.Context, exec execer, sessionID string, doc *claudeSessionDoc) error {
-	sum := sha256.Sum256([]byte(doc.content))
-	if _, err := exec.ExecContext(ctx, `INSERT INTO pending_export_removals (workspace_hash, workspace_name, source, title, content_sha256)
-		SELECT $1, COALESCE((SELECT name FROM workspaces WHERE hash = $1), ''), 'claude', $2, $3
-		ON CONFLICT DO NOTHING`, doc.workspace, "Claude Code Session "+sessionID, hex.EncodeToString(sum[:])); err != nil {
-		return fmt.Errorf("queue export removal: %w", err)
+// removeExports tries to delete the exports of documents that a committed
+// reconciliation replaced or removed. It never fails the harvest.
+func (h *ClaudeCodeHarvester) removeExports(ctx context.Context, sessionID string, docs []*claudeSessionDoc) {
+	rm, ok := h.summarizer.(exportRemover)
+	if !ok {
+		return
 	}
-	return nil
-}
-
-// drainExportRemovals asks the summarizer to carry out the queued export
-// removals. Failures stay queued.
-func (h *ClaudeCodeHarvester) drainExportRemovals(ctx context.Context) {
-	if d, ok := h.summarizer.(interface{ DrainExportRemovals(context.Context) }); ok {
-		d.DrainExportRemovals(ctx)
+	for _, doc := range docs {
+		rm.RemoveSummaryFromDisk(ctx, doc.content, sanitizeSummaryMeta(SummaryMeta{
+			Source:        "claude",
+			SessionID:     sessionID,
+			Title:         "Claude Code Session " + sessionID,
+			WorkspaceHash: doc.workspace,
+		}))
 	}
 }
 
@@ -655,16 +650,13 @@ func (h *ClaudeCodeHarvester) prepareOwnerPlan(ctx context.Context, sessionID, s
 		}}, nil
 	}
 
-	// A summarizer without a prepare step persists on its own transaction, so
-	// the old export is queued first (it cannot join the reconciliation).
-	if doc != nil {
-		if err := h.queueExportRemoval(ctx, h.db, sessionID, doc); err != nil {
-			return ownerWrite{res: harvestSkipped}, err
-		}
-	}
+	// A summarizer without a prepare step persists on its own transaction.
 	if sumErr := h.summarizer.SummarizeAndPersist(ctx, md, smeta); sumErr != nil {
 		h.logger.Warn().Err(sumErr).Str("session", sessionID).Msg("summarization failed, falling back to raw")
 		return rawWrite(harvestFallback), nil
+	}
+	if doc != nil {
+		h.removeExports(ctx, sessionID, []*claudeSessionDoc{doc})
 	}
 	return ownerWrite{res: harvestSummary}, nil
 }

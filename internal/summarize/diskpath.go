@@ -75,41 +75,61 @@ func BuildDiskPath(outputDir, workspaceName, workspaceHash, source, title string
 	return filepath.Join(outputDir, ws, filename)
 }
 
-// RemoveSummaryExports deletes the exported copies of one stored summary. A
+// ExportLeftover is an export file that could not be removed, and why.
+type ExportLeftover struct {
+	Path   string
+	Reason string
+}
+
+// RemoveSummaryExports deletes the exported copies of one stored document. A
 // file is removed only when it sits in this workspace's own export folder,
 // carries this source and title in its name, and its SHA-256 equals
-// contentSHA256 (the stored summary). Folders written by earlier versions (the
+// contentSHA256 (the stored content). Folders written by earlier versions (the
 // name slug alone) are never read, written or deleted: they may be shared by
 // same-named workspaces, so no file in them is provably this workspace's. A
-// file the user edited, or another workspace's export, is left alone. It
-// returns the number of files removed.
-func RemoveSummaryExports(outputDir, workspaceName, workspaceHash, source, title, contentSHA256 string) (int, error) {
-	folder := WorkspaceFolderName(workspaceName, workspaceHash)
+// file the user edited, or another workspace's export, is left alone, and a
+// file that is already gone is not an error.
+//
+// With remove false nothing is deleted and every matching file is reported as
+// left over. Everything that cannot be removed (unreadable folder or file,
+// permission denied, removal error) is returned with the full path and the
+// reason instead of failing the caller.
+func RemoveSummaryExports(outputDir, workspaceName, workspaceHash, source, title, contentSHA256 string, remove bool) (removed int, leftovers []ExportLeftover) {
+	folder := filepath.Join(outputDir, WorkspaceFolderName(workspaceName, workspaceHash))
 	needle := "--" + Slugify(source) + "-" + Slugify(title)
-	entries, err := os.ReadDir(filepath.Join(outputDir, folder))
+	entries, err := os.ReadDir(folder)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, nil
 		}
-		return 0, fmt.Errorf("read export folder: %w", err)
+		return 0, []ExportLeftover{{Path: folder, Reason: "read export folder: " + err.Error()}}
 	}
-	removed := 0
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") || !strings.Contains(e.Name(), needle) {
 			continue
 		}
-		path := filepath.Join(outputDir, folder, e.Name())
+		path := filepath.Join(folder, e.Name())
 		existing, err := os.ReadFile(path)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				leftovers = append(leftovers, ExportLeftover{Path: path, Reason: "read export: " + err.Error()})
+			}
 			continue
 		}
 		if sum := sha256.Sum256(existing); hex.EncodeToString(sum[:]) != contentSHA256 {
 			continue
 		}
+		if !remove {
+			leftovers = append(leftovers, ExportLeftover{Path: path, Reason: "disk export is disabled"})
+			continue
+		}
 		if err := os.Remove(path); err != nil {
-			return removed, fmt.Errorf("remove export: %w", err)
+			if !os.IsNotExist(err) {
+				leftovers = append(leftovers, ExportLeftover{Path: path, Reason: "remove export: " + err.Error()})
+			}
+			continue
 		}
 		removed++
 	}
-	return removed, nil
+	return removed, leftovers
 }

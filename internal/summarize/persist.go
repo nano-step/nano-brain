@@ -267,42 +267,32 @@ func (p *Persister) EnsureSummaryOnDisk(ctx context.Context, summaryMarkdown str
 	p.persistToDisk(ctx, summaryMarkdown, meta, uuid.Nil, sqlc.New(p.db))
 }
 
-// DrainPendingExportRemovals removes the exports queued in
-// pending_export_removals and forgets each entry once its export is gone (or
-// was never there). With disk export disabled nothing is touched and every
-// entry stays queued for a later cycle. A failed removal stays queued too.
-func (p *Persister) DrainPendingExportRemovals(ctx context.Context) {
-	if !p.writeToDisk || p.outputDir == "" {
+// RemoveSummaryFromDisk deletes the exports of a stored document the harvester
+// has replaced or removed, after the database change committed. It is best
+// effort and never fails the harvest: every file that could not be removed
+// (unreadable, permission denied, disk export disabled, removal error) is
+// logged as a warning with its full path, the owning workspace hash and the
+// reason. Durable cleanup is tracked in #783.
+func (p *Persister) RemoveSummaryFromDisk(ctx context.Context, summaryMarkdown string, meta SessionMetadata) {
+	if p.outputDir == "" {
 		return
 	}
-	rows, err := p.db.QueryContext(ctx, `SELECT id, workspace_hash, workspace_name, source, title, content_sha256 FROM pending_export_removals ORDER BY id`)
-	if err != nil {
-		p.logger.Warn().Err(err).Msg("list pending export removals failed")
-		return
+	var wsName string
+	if ws, err := sqlc.New(p.db).GetWorkspaceByHash(ctx, meta.WorkspaceHash); err == nil {
+		wsName = ws.Name
 	}
-	type entry struct {
-		id                                       int64
-		hash, name, source, title, contentSHA256 string
+	title := meta.Title
+	if title == "" {
+		title = "Untitled Session"
 	}
-	var entries []entry
-	for rows.Next() {
-		var e entry
-		if err := rows.Scan(&e.id, &e.hash, &e.name, &e.source, &e.title, &e.contentSHA256); err != nil {
-			p.logger.Warn().Err(err).Msg("scan pending export removal failed")
-			_ = rows.Close()
-			return
-		}
-		entries = append(entries, e)
-	}
-	_ = rows.Close()
-	for _, e := range entries {
-		if _, err := RemoveSummaryExports(p.outputDir, e.name, e.hash, e.source, e.title, e.contentSHA256); err != nil {
-			p.logger.Warn().Err(err).Int64("id", e.id).Msg("disk export removal failed; will retry")
-			continue
-		}
-		if _, err := p.db.ExecContext(ctx, `DELETE FROM pending_export_removals WHERE id = $1`, e.id); err != nil {
-			p.logger.Warn().Err(err).Int64("id", e.id).Msg("forget export removal failed")
-		}
+	sum := sha256.Sum256([]byte(summaryMarkdown))
+	_, leftovers := RemoveSummaryExports(p.outputDir, wsName, meta.WorkspaceHash, string(meta.Source), title, hex.EncodeToString(sum[:]), p.writeToDisk)
+	for _, l := range leftovers {
+		p.logger.Warn().
+			Str("path", l.Path).
+			Str("workspace_hash", meta.WorkspaceHash).
+			Str("reason", l.Reason).
+			Msg("obsolete summary export left on disk")
 	}
 }
 

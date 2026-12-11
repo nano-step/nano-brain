@@ -56,14 +56,15 @@ func (s *HarvestSummarizer) EnsureSummaryOnDisk(ctx context.Context, summaryMark
 	s.persister.EnsureSummaryOnDisk(ctx, summaryMarkdown, sessionMeta)
 }
 
-// DrainExportRemovals carries out the disk-export removals the harvester
-// queued for replaced or deleted summaries. Reached through a structural type
-// assertion, hence the same nil guard as EnsureSummaryOnDisk.
-func (s *HarvestSummarizer) DrainExportRemovals(ctx context.Context) {
+// RemoveSummaryFromDisk deletes the exported copies of a stored document the
+// harvester has replaced or removed. Best effort: failures are logged with the
+// leftover path. Reached through a structural type assertion, hence the same
+// nil guard as EnsureSummaryOnDisk.
+func (s *HarvestSummarizer) RemoveSummaryFromDisk(ctx context.Context, summaryMarkdown string, meta harvest.SummaryMeta) {
 	if s == nil || s.persister == nil {
 		return
 	}
-	s.persister.DrainPendingExportRemovals(ctx)
+	s.persister.RemoveSummaryFromDisk(ctx, summaryMarkdown, s.sessionMeta(meta))
 }
 
 func (s *HarvestSummarizer) sessionMeta(meta harvest.SummaryMeta) SessionMetadata {
