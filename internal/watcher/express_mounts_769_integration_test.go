@@ -935,3 +935,15 @@ func TestExpressMountResetDuringBackfillNeverRecordsVersion(t *testing.T) {
 		t.Error("a run that was reset must never record the extraction version")
 	}
 }
+
+func TestExpressMountNeverIndexedBinaryFileDoesNotBlockUpgrade(t *testing.T) {
+	files := map[string]string{"api/blob.js": "\x00\x01\xff not text"}
+	for k, v := range mountOnlyFiles {
+		files[k] = v
+	}
+	f := newMountFixture(t, files, zerolog.Nop())
+	f.w.processAll(context.Background())
+	if !f.w.expressVersionCurrent(context.Background(), f.ws) {
+		t.Error("a binary file that never had graph rows cannot be stale, so it must not keep the backfill incomplete")
+	}
+}

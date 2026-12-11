@@ -1355,6 +1355,26 @@ func (w *Watcher) cleanupPathPrefix(ctx context.Context, col watchedCollection, 
 	return graphClean
 }
 
+// hasGraphRowsForFile reports whether graph rows exist for a single file in
+// either stored source_file form. A failed lookup reports true, so a file that
+// may hold stale rows is never called clean.
+func (w *Watcher) hasGraphRowsForFile(ctx context.Context, col watchedCollection, filePath string) bool {
+	relFile := collRelFile(col.dirPath, filePath)
+	var exists bool
+	err := w.db.QueryRowContext(ctx,
+		`SELECT EXISTS (
+			SELECT 1 FROM graph_edges ge
+			JOIN graph_nodes sf ON sf.id = ge.source_file_id
+			WHERE ge.workspace_id = resolve_workspace_short_id($1)
+			  AND sf.node_key = ANY($2::text[]))`,
+		col.workspaceHash, []string{relFile, filePath}).Scan(&exists)
+	if err != nil {
+		w.logger.Warn().Err(err).Str("file", filePath).Msg("hasGraphRowsForFile: lookup failed")
+		return true
+	}
+	return exists
+}
+
 // deleteGraphRowsForFile removes graph_edges + function_flowcharts for a single
 // file across both stored source_file formats — workspace-relative (as written
 // by extractAndUpsertEdges) and absolute. Best-effort: logs and continues on
@@ -2170,7 +2190,9 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res
 			// admitted (the sweep below leaves them) and counts as not re-extracted,
 			// so the version is not recorded while stale rows may remain.
 			if isBinaryContent(content) {
-				fail(path, fmt.Errorf("%s has non-UTF8 content", path))
+				if w.hasGraphRowsForFile(ctx, col, path) {
+					fail(path, fmt.Errorf("%s has non-UTF8 content", path))
+				}
 				return nil
 			}
 			if err := w.extractAndUpsertEdges(ctx, col, path, content, true); err != nil {
