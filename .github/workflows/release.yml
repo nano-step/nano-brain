@@ -52,7 +52,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
 
       # The tag name reaches shell scripts only through `env:`, never through
       # `${{ }}` inside `run:`, and must look like a release tag before
