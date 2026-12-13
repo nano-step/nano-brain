@@ -9,7 +9,7 @@ checksums before committing. Checked the new helper call sites.
 ## Files Changed
 
 - `internal/watcher/watcher.go`: retry scheduling and repair results.
-- `internal/watcher/watcher_test.go`: adapt the scan result assertion.
+- `internal/watcher/watcher_test.go`: check for nil retry state after reset.
 - `internal/watcher/symbol_span_retry_789_test.go`: retry regressions.
 
 ## Findings Summary
