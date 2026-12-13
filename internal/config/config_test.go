@@ -515,6 +515,21 @@ func TestSummarizationConfig_OutputDirHonored(t *testing.T) {
 	}
 }
 
+func TestSummarizationConfig_RelativeOutputDirIsAbsolute(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte("summarization:\n  output_dir: summaries\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.Abs("summaries")
+	if err != nil || cfg.Summarization.OutputDir != want {
+		t.Fatalf("output dir %q, want %q: %v", cfg.Summarization.OutputDir, want, err)
+	}
+}
+
 func TestSummarizationConfig_WriteToDiskDefaultsTrue(t *testing.T) {
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yml")

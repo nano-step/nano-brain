@@ -488,13 +488,16 @@ func Load(configPath string) (*Config, error) {
 		return nil, err
 	}
 
-	// Tilde-expand summary output dir (issue #258).
+	// Resolve the export root once so queued paths remain valid across restarts.
 	if cfg.Summarization.OutputDir != "" {
 		expanded, err := expandTildeForConfig(cfg.Summarization.OutputDir)
 		if err != nil {
 			return nil, fmt.Errorf("expand output_dir: %w", err)
 		}
-		cfg.Summarization.OutputDir = expanded
+		cfg.Summarization.OutputDir, err = filepath.Abs(expanded)
+		if err != nil {
+			return nil, fmt.Errorf("resolve output_dir: %w", err)
+		}
 	}
 
 	// Validate configuration

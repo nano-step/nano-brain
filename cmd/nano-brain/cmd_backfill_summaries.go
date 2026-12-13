@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -140,40 +142,19 @@ func runBackfillSummariesCmd(args []string, configPath string) {
 			continue
 		}
 
-		if err := summarize.EnsureDir(targetPath); err != nil {
-			fmt.Fprintf(os.Stderr, "ensureDir %s: %v\n", targetPath, err)
+		result, err := writeBackfillSummary(ctx, db, doc, targetPath, sessionID)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "backfill %s: %v\n", targetPath, err)
 			failed++
 			continue
 		}
-
-		existingContent, readErr := os.ReadFile(targetPath)
-		if readErr == nil {
-			if string(existingContent) == doc.Content {
-				skipped++
-				continue
-			}
-			finalPath, collErr := summarize.ResolveCollision(targetPath, []byte(doc.Content), sessionID)
-			if collErr != nil {
-				fmt.Fprintf(os.Stderr, "resolveCollision %s: %v\n", targetPath, collErr)
-				failed++
-				continue
-			}
-			if err := summarize.WriteFileAtomic(finalPath, []byte(doc.Content)); err != nil {
-				fmt.Fprintf(os.Stderr, "write %s: %v\n", finalPath, err)
-				failed++
-				continue
-			}
-			overwritten++
-		} else if os.IsNotExist(readErr) {
-			if err := summarize.WriteFileAtomic(targetPath, []byte(doc.Content)); err != nil {
-				fmt.Fprintf(os.Stderr, "write %s: %v\n", targetPath, err)
-				failed++
-				continue
-			}
+		switch result {
+		case "written":
 			written++
-		} else {
-			fmt.Fprintf(os.Stderr, "read %s: %v\n", targetPath, readErr)
-			failed++
+		case "overwritten":
+			overwritten++
+		default:
+			skipped++
 		}
 	}
 
@@ -183,6 +164,47 @@ func runBackfillSummariesCmd(args []string, configPath string) {
 		fmt.Printf("Found %d summaries. Written %d files (%d skipped — identical content, %d overwritten as new path, %d failed).\n",
 			len(docs), written, skipped, overwritten, failed)
 	}
+}
+
+func writeBackfillSummary(ctx context.Context, db *sql.DB, doc sqlc.ListSummaryDocumentsForBackfillRow, targetPath, sessionID string) (string, error) {
+	result := "skipped"
+	err := summarize.WithExportWriteLock(ctx, db, doc.WorkspaceHash, func(tx *sql.Tx) error {
+		current, err := sqlc.New(tx).GetDocumentByID(ctx, sqlc.GetDocumentByIDParams{ID: doc.ID, WorkspaceHash: doc.WorkspaceHash})
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read current summary: %w", err)
+		}
+		if current.ContentHash != doc.ContentHash || current.Title != doc.Title || current.SourcePath != doc.SourcePath {
+			return nil
+		}
+		if err := summarize.EnsureDir(targetPath); err != nil {
+			return fmt.Errorf("ensure directory: %w", err)
+		}
+		existing, err := os.ReadFile(targetPath)
+		if err == nil && string(existing) == doc.Content {
+			return nil
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("read export: %w", err)
+		}
+		path := targetPath
+		if err == nil {
+			path, err = summarize.ResolveCollision(targetPath, []byte(doc.Content), sessionID)
+			if err != nil {
+				return fmt.Errorf("resolve collision: %w", err)
+			}
+			result = "overwritten"
+		} else {
+			result = "written"
+		}
+		if err := summarize.WriteFileAtomic(path, []byte(doc.Content)); err != nil {
+			return fmt.Errorf("write export: %w", err)
+		}
+		return nil
+	})
+	return result, err
 }
 
 func resolveBackfillWorkspaceFilter(ctx context.Context, q *sqlc.Queries, workspace string) string {

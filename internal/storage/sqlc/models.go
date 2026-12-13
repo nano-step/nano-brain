@@ -216,6 +216,18 @@ type PagerankScore struct {
 	ComputedAt    time.Time
 }
 
+type PendingExportRemoval struct {
+	Path           string
+	WorkspaceHash  string
+	SessionID      string
+	FilenameMarker string
+	ContentSha256  []string
+	Attempts       int32
+	NextAttemptAt  time.Time
+	Stuck          bool
+	LastError      string
+}
+
 type TelemetryLog struct {
 	ID            uuid.UUID
 	WorkspaceHash string

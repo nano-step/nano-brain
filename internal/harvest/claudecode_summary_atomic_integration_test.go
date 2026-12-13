@@ -231,6 +231,122 @@ func TestSummarizedReconciliationIsAtomic(t *testing.T) {
 	}
 }
 
+func TestUnreadableExportFolderDoesNotBlockReconciliation(t *testing.T) {
+	e := newAtomicEnv(t)
+	cleanup := summarize.NewExportCleanup(e.db, e.out, zerolog.Nop())
+	e.h.WithExportCleanup(cleanup)
+	if n := e.harvestErrors(); n != 0 {
+		t.Fatalf("initial harvest errors: %d", n)
+	}
+	var oldPaths []string
+	for path := range e.exports("parent") {
+		oldPaths = append(oldPaths, path)
+	}
+	if len(oldPaths) != 2 {
+		t.Fatalf("expected 2 old exports, got %d", len(oldPaths))
+	}
+	folder := filepath.Dir(oldPaths[0])
+	if err := os.Chmod(folder, 0000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(folder, 0700) })
+	e.register("child")
+	if n := e.harvestErrors(); n != 0 {
+		t.Fatalf("reconciliation errors: %d", n)
+	}
+	if e.stored("parent", "ses_allchild") != nil || e.stored("child", "ses_allchild") == nil {
+		t.Fatal("ownership reconciliation did not commit")
+	}
+	if err := cleanup.Drain(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := e.db.QueryRowContext(e.ctx, `SELECT count(*) FROM pending_export_removals WHERE filename_marker <> '' AND attempts=1`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("unresolved entries=%d err=%v", count, err)
+	}
+	if err := os.Chmod(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.ExecContext(e.ctx, `UPDATE pending_export_removals SET next_attempt_at=now()`); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup.Drain(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range oldPaths {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("old export remains: %s (%v)", path, err)
+		}
+	}
+}
+
+func TestExportCleanupQueueRollsBackWithReconciliation(t *testing.T) {
+	e := newAtomicEnv(t)
+	e.h.WithExportCleanup(summarize.NewExportCleanup(e.db, e.out, zerolog.Nop()))
+	if n := e.harvestErrors(); n != 0 {
+		t.Fatalf("initial harvest errors: %d", n)
+	}
+	before := e.stored("parent", "ses_allchild")
+	e.register("child")
+	for _, statement := range []string{
+		`CREATE FUNCTION fail_cleanup_queue() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'injected queue failure'; END $$ LANGUAGE plpgsql`,
+		`CREATE TRIGGER fail_cleanup_queue BEFORE INSERT ON pending_export_removals FOR EACH ROW EXECUTE FUNCTION fail_cleanup_queue()`,
+	} {
+		if _, err := e.db.ExecContext(e.ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := e.harvestErrors(); n == 0 {
+		t.Fatal("expected the injected reconciliation failure")
+	}
+	after := e.stored("parent", "ses_allchild")
+	if after == nil || after.ID != before.ID || after.Content != before.Content || e.stored("child", "ses_allchild") != nil {
+		t.Fatal("queue insertion failure did not roll back document reconciliation")
+	}
+	var count int
+	if err := e.db.QueryRowContext(e.ctx, `SELECT count(*) FROM pending_export_removals`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("pending count=%d err=%v", count, err)
+	}
+	if len(e.exports("parent")) != 2 {
+		t.Fatal("failed reconciliation changed the old exports")
+	}
+}
+
+func TestRenamedWorkspaceObsoleteExportIsQueuedAndRemoved(t *testing.T) {
+	e := newAtomicEnv(t)
+	cleanup := summarize.NewExportCleanup(e.db, e.out, zerolog.Nop())
+	e.h.WithExportCleanup(cleanup)
+	if n := e.harvestErrors(); n != 0 {
+		t.Fatalf("initial harvest errors: %d", n)
+	}
+	var oldPaths []string
+	for path := range e.exports("parent") {
+		oldPaths = append(oldPaths, path)
+	}
+	if len(oldPaths) != 2 {
+		t.Fatalf("old exports=%d", len(oldPaths))
+	}
+	if _, err := e.q.UpsertWorkspace(e.ctx, sqlc.UpsertWorkspaceParams{Hash: e.hashes["parent"], Name: "renamed-parent", Path: e.paths["parent"]}); err != nil {
+		t.Fatal(err)
+	}
+	e.register("child")
+	if n := e.harvestErrors(); n != 0 {
+		t.Fatalf("reconciliation errors: %d", n)
+	}
+	var count int
+	if err := e.db.QueryRowContext(e.ctx, `SELECT count(*) FROM pending_export_removals`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("queued=%d err=%v", count, err)
+	}
+	if err := cleanup.Drain(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range oldPaths {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("old export remains: %s (%v)", path, err)
+		}
+	}
+}
+
 // TestObsoleteExportThatCannotBeRemovedWarnsAndHarvestSucceeds: removal is best
 // effort. With the parent's export folder read-only the harvest still succeeds,
 // the database is correct, and a warning names the leftover file, its owner and

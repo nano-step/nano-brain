@@ -79,6 +79,11 @@ func ResetWorkspace(q ResetWorkspaceQuerier, db resetWorkspaceTxBeginner, fw Wor
 				logger.Error().Err(err).Str("workspace", req.Workspace).Msg("begin transaction failed")
 				return echo.NewHTTPError(http.StatusInternalServerError, "failed to begin transaction")
 			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM pending_export_removals WHERE workspace_hash = $1`, req.Workspace); err != nil {
+				_ = tx.Rollback()
+				logger.Error().Err(err).Str("workspace", req.Workspace).Msg("delete pending export removals failed")
+				return echo.NewHTTPError(http.StatusInternalServerError, "failed to clear pending export removals")
+			}
 			// Inside a tx a failed statement aborts it, so every failure rolls
 			// back and surfaces the real error (issue #714).
 			if err := wipeWorkspace(ctx, sqlc.New(tx), req.Workspace, logger); err != nil {

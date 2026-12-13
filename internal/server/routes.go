@@ -20,6 +20,7 @@ func registerRoutes(s *Server) {
 	}
 	h := handlers.NewHealth(s.pool, s.logger, s.version, s.startTime, queueInfo, s.getHealthCfg, counter, s.embedCfg, s.migrationVersion)
 	h.SetHarvestStatus(s.harvestStatus)
+	h.SetExportCleanupDB(s.db)
 	s.healthHandler = h
 
 	s.echo.GET("/health", h.Health)
