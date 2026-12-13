@@ -1378,7 +1378,7 @@ func TestSuccessfulResetClearsSkippedStartupBackfill(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if w.startupBackfillPending[collectionKey{workspaceHash: "a", dirPath: dir}] {
+	if w.startupBackfillPending[collectionKey{workspaceHash: "a", dirPath: dir}] != nil {
 		t.Fatal("successful reset retained stale backfill state")
 	}
 }

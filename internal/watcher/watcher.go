@@ -84,6 +84,35 @@ type fileState struct {
 	Hash    string
 }
 
+type startupBackfillRetry struct {
+	failures int
+	last     time.Time
+}
+
+type collectionScanResult struct {
+	graphCurrent      bool
+	admittingScanFull bool
+}
+
+const (
+	startupBackfillRetryBase = time.Minute
+	startupBackfillRetryMax  = time.Hour
+)
+
+func startupBackfillRetryDelay(failures int) time.Duration {
+	delay := startupBackfillRetryBase
+	for i := 1; i < failures && delay < startupBackfillRetryMax; i++ {
+		if delay > startupBackfillRetryMax/2 {
+			return startupBackfillRetryMax
+		}
+		delay *= 2
+	}
+	if delay > startupBackfillRetryMax {
+		return startupBackfillRetryMax
+	}
+	return delay
+}
+
 // sameMtime compares two mtimes at microsecond precision. The persisted
 // fingerprint (Postgres TIMESTAMPTZ) that warms the cache only has microsecond
 // resolution, while os.Stat returns nanoseconds — a raw .Equal() would always
@@ -146,7 +175,7 @@ type Watcher struct {
 	// but this set does (issue #584).
 	startupAdmitted        map[collectionKey]map[string]bool
 	startupCollectAll      bool
-	startupBackfillPending map[collectionKey]bool
+	startupBackfillPending map[collectionKey]*startupBackfillRetry
 	// hotRegisterCh signals Run() that a workspace was registered at runtime so
 	// the dirty map should be processed without waiting for fsnotify events.
 	// Buffered=1 so WatchWithFilter never blocks. See issue #308.
@@ -710,6 +739,8 @@ func (w *Watcher) Run(ctx context.Context) error {
 
 	pollTicker := time.NewTicker(time.Duration(w.pollInterval) * time.Second)
 	defer pollTicker.Stop()
+	backfillRetryTicker := time.NewTicker(startupBackfillRetryBase)
+	defer backfillRetryTicker.Stop()
 
 	w.logger.Info().
 		Int("debounce_ms", w.debounceMs).
@@ -752,10 +783,12 @@ func (w *Watcher) Run(ctx context.Context) error {
 			w.processDirty(ctx)
 
 		case <-pollTicker.C:
-			if !w.hasNewEvents.Swap(false) {
-				continue
+			if w.hasNewEvents.Swap(false) {
+				w.processAll(ctx)
 			}
-			w.processAll(ctx)
+
+		case <-backfillRetryTicker.C:
+			w.processDueStartupBackfills(ctx, time.Now())
 
 		case <-w.hotRegisterCh:
 			w.processDirty(ctx)
@@ -839,6 +872,46 @@ func (w *Watcher) processDirty(ctx context.Context) {
 	}
 }
 
+func (w *Watcher) ensureStartupBackfillPendingLocked(key collectionKey) *startupBackfillRetry {
+	if w.startupBackfillPending == nil {
+		w.startupBackfillPending = make(map[collectionKey]*startupBackfillRetry)
+	}
+	state := w.startupBackfillPending[key]
+	if state == nil {
+		state = &startupBackfillRetry{}
+		w.startupBackfillPending[key] = state
+	}
+	return state
+}
+
+func (w *Watcher) failStartupBackfillLocked(key collectionKey) {
+	state := w.ensureStartupBackfillPendingLocked(key)
+	state.failures++
+	state.last = time.Now()
+}
+
+func startupBackfillDue(state *startupBackfillRetry, now time.Time) bool {
+	return state != nil && (state.failures == 0 || now.Sub(state.last) >= startupBackfillRetryDelay(state.failures))
+}
+
+func (w *Watcher) processDueStartupBackfills(ctx context.Context, now time.Time) {
+	w.mu.Lock()
+	due := false
+	for key, state := range w.startupBackfillPending {
+		if _, registered := w.collections[key]; registered && startupBackfillDue(state, now) {
+			if w.dirty == nil {
+				w.dirty = make(map[collectionKey]bool)
+			}
+			w.dirty[key] = true
+			due = true
+		}
+	}
+	w.mu.Unlock()
+	if due {
+		w.processDirty(ctx)
+	}
+}
+
 // processWorkspace runs one tick's work for a workspace under its lease: the
 // scans of the collections keys name, a contextual re-extraction, the
 // extraction version (when record is set and every scan was complete) and
@@ -854,10 +927,7 @@ func (w *Watcher) processWorkspace(ctx context.Context, workspaceHash string, ke
 			w.dirty[key] = true
 			if w.startupCollectAll && w.symbolRegistry != nil {
 				if _, registered := w.collections[key]; registered {
-					if w.startupBackfillPending == nil {
-						w.startupBackfillPending = make(map[collectionKey]bool)
-					}
-					w.startupBackfillPending[key] = true
+					w.ensureStartupBackfillPendingLocked(key)
 				}
 			}
 		}
@@ -873,7 +943,8 @@ func (w *Watcher) processWorkspace(ctx context.Context, workspaceHash string, ke
 	for _, k := range keys {
 		w.mu.Lock()
 		col, ok := w.collections[k]
-		retryBackfill := w.startupBackfillPending[k]
+		startupPass := w.startupCollectAll
+		retryBackfill := startupBackfillDue(w.startupBackfillPending[k], time.Now())
 		if ok && retryBackfill {
 			if w.startupAdmitted == nil {
 				w.startupAdmitted = make(map[collectionKey]map[string]bool)
@@ -884,21 +955,35 @@ func (w *Watcher) processWorkspace(ctx context.Context, workspaceHash string, ke
 		if !ok {
 			continue
 		}
-		scanned := w.scanCollectionNoMounts(ctx, col)
-		if !scanned {
+		scan := w.scanCollectionNoMounts(ctx, col)
+		if !scan.graphCurrent {
 			complete = false
 		}
-		if retryBackfill {
+		attemptBackfill := retryBackfill || (startupPass && !scan.admittingScanFull && w.symbolRegistry != nil)
+		backfillComplete := false
+		if attemptBackfill {
 			if ctx.Err() == nil {
-				w.backfillCollectionSymbolSpansLeased(ctx, col)
+				backfillComplete = w.backfillCollectionSymbolSpansLeased(ctx, col)
 			}
+		}
+		if retryBackfill {
 			w.mu.Lock()
 			delete(w.startupAdmitted, k)
 			if !w.startupCollectAll && len(w.startupAdmitted) == 0 {
 				w.startupAdmitted = nil
 			}
-			if scanned && ctx.Err() == nil {
+			if _, registered := w.collections[k]; !registered {
 				delete(w.startupBackfillPending, k)
+			} else if scan.admittingScanFull && ctx.Err() == nil && backfillComplete {
+				delete(w.startupBackfillPending, k)
+			} else {
+				w.failStartupBackfillLocked(k)
+			}
+			w.mu.Unlock()
+		} else if startupPass && !scan.admittingScanFull && w.symbolRegistry != nil {
+			w.mu.Lock()
+			if _, registered := w.collections[k]; registered {
+				w.failStartupBackfillLocked(k)
 			}
 			w.mu.Unlock()
 		}
@@ -1076,7 +1161,7 @@ func (w *Watcher) scanCollection(ctx context.Context, col watchedCollection) {
 // It reports whether the scan provably extracted graph edges for every file it
 // admitted: the walk finished, ctx stayed live and processFile found each
 // file's edges current (#775).
-func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollection) bool {
+func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollection) collectionScanResult {
 	w.warmFileCacheFromDB(ctx, col)
 	col = col.withRealRoot()
 
@@ -1150,7 +1235,10 @@ func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollect
 	}
 
 	w.resolveRubyCrossFileCalls(ctx, col)
-	return edgesCurrent && sweepSafe && ctx.Err() == nil
+	return collectionScanResult{
+		graphCurrent:      edgesCurrent && sweepSafe && ctx.Err() == nil,
+		admittingScanFull: sweepSafe && ctx.Err() == nil,
+	}
 }
 
 // sweepMissingDocuments deletes documents (plus their chunks, synthetic symbol
@@ -2210,25 +2298,28 @@ func (w *Watcher) backfillCollectionSymbolSpans(ctx context.Context, col watched
 		w.mu.Lock()
 		if _, registered := w.collections[col.key()]; registered {
 			w.dirty[col.key()] = true
-			if w.startupBackfillPending == nil {
-				w.startupBackfillPending = make(map[collectionKey]bool)
-			}
-			w.startupBackfillPending[col.key()] = true
+			w.ensureStartupBackfillPendingLocked(col.key())
 		}
 		w.mu.Unlock()
 		return
 	}
 	defer release()
 	w.mu.Lock()
-	pending := w.startupBackfillPending[col.key()]
+	pending := w.startupBackfillPending[col.key()] != nil
 	w.mu.Unlock()
 	if pending {
 		return
 	}
-	w.backfillCollectionSymbolSpansLeased(ctx, col)
+	if !w.backfillCollectionSymbolSpansLeased(ctx, col) {
+		w.mu.Lock()
+		if _, registered := w.collections[col.key()]; registered {
+			w.failStartupBackfillLocked(col.key())
+		}
+		w.mu.Unlock()
+	}
 }
 
-func (w *Watcher) backfillCollectionSymbolSpansLeased(ctx context.Context, col watchedCollection) {
+func (w *Watcher) backfillCollectionSymbolSpansLeased(ctx context.Context, col watchedCollection) bool {
 	col = col.withRealRoot()
 	rows, err := w.queries.ListFilesWithStaleSymbolSpans(ctx, sqlc.ListFilesWithStaleSymbolSpansParams{
 		WorkspaceHash: col.workspaceHash,
@@ -2236,18 +2327,26 @@ func (w *Watcher) backfillCollectionSymbolSpansLeased(ctx context.Context, col w
 	})
 	if err != nil {
 		w.logger.Warn().Err(err).Str("collection", col.name).Msg("stale symbol span query failed")
-		return
+		return false
 	}
 	var repaired, removed int64
+	repairComplete := true
 	for _, row := range rows {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		path := row.FilePath
 		keep := func(msg string) {
 			w.logger.Debug().Str("file", path).Msg("stale symbol docs kept: " + msg)
 		}
-		remove := func() { removed += w.deleteStaleSymbolSpanDocs(ctx, col, path) }
+		remove := func() {
+			n, err := w.deleteStaleSymbolSpanDocs(ctx, col, path)
+			if err != nil {
+				repairComplete = false
+				return
+			}
+			removed += n
+		}
 		// The initial scan deleted the file doc of every ignored file,
 		// so a missing parent means the file is not admitted — drop its
 		// stale symbols without reading it.
@@ -2279,6 +2378,7 @@ func (w *Watcher) backfillCollectionSymbolSpansLeased(ctx context.Context, col w
 		info, statErr := os.Stat(path)
 		switch {
 		case statErr != nil:
+			repairComplete = false
 			w.logger.Debug().Err(statErr).Str("file", path).Msg("stale symbol docs kept: stat failed")
 			continue
 		case !info.Mode().IsRegular():
@@ -2298,6 +2398,7 @@ func (w *Watcher) backfillCollectionSymbolSpansLeased(ctx context.Context, col w
 		}
 		content, err := os.ReadFile(path)
 		if err != nil {
+			repairComplete = false
 			w.logger.Debug().Err(err).Str("file", path).Msg("stale symbol docs kept: read failed")
 			continue
 		}
@@ -2305,11 +2406,12 @@ func (w *Watcher) backfillCollectionSymbolSpansLeased(ctx context.Context, col w
 			keep("binary content")
 			continue
 		}
-		n, complete := w.extractAndUpsertSymbols(ctx, col, path, content)
+		n, extractionComplete := w.extractAndUpsertSymbols(ctx, col, path, content)
 		if n > 0 {
 			repaired++
 		}
-		if !complete {
+		if !extractionComplete {
+			repairComplete = false
 			w.logger.Warn().Str("file", path).Msg("stale symbol docs kept: re-extraction incomplete")
 			continue
 		}
@@ -2322,12 +2424,13 @@ func (w *Watcher) backfillCollectionSymbolSpansLeased(ctx context.Context, col w
 			Int64("repaired", repaired).Int64("removed", removed).
 			Msg("backfilled stale symbol line spans")
 	}
+	return repairComplete && ctx.Err() == nil
 }
 
 // deleteStaleSymbolSpanDocs removes the pre-#539 symbol docs still lacking a
 // span for filePath. Symbols just re-emitted carry end_line and survive, so
 // whatever this deletes was an orphan for a symbol no longer emitted.
-func (w *Watcher) deleteStaleSymbolSpanDocs(ctx context.Context, col watchedCollection, filePath string) int64 {
+func (w *Watcher) deleteStaleSymbolSpanDocs(ctx context.Context, col watchedCollection, filePath string) (int64, error) {
 	n, err := w.queries.DeleteStaleSymbolSpanDocs(ctx, sqlc.DeleteStaleSymbolSpanDocsParams{
 		WorkspaceHash: col.workspaceHash,
 		Collection:    col.name,
@@ -2335,9 +2438,9 @@ func (w *Watcher) deleteStaleSymbolSpanDocs(ctx context.Context, col watchedColl
 	})
 	if err != nil {
 		w.logger.Warn().Err(err).Str("file", filePath).Msg("stale symbol doc delete failed")
-		return 0
+		return 0, err
 	}
-	return n
+	return n, nil
 }
 
 // ReextractEdgesForWorkspace re-runs graph edge extraction for every file in
