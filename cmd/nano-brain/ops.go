@@ -593,7 +593,7 @@ Commands:
   cleanup-stale-raw  Delete superseded raw session docs      [--dry-run]
   cleanup-orphan-workspaces  Delete docs/chunks with no matching workspace [--dry-run]
   prune-missing      Delete documents of files missing on disk --workspace <hash> [--dry-run]
-  help               Show this help
+  help [command]     Show help (also: <command> -h, --help)
 
 Global flags:
   --config <path>    Config file path (default: ~/.nano-brain/config.yml)

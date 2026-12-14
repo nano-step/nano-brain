@@ -66,6 +66,18 @@ func main() {
 	flag.Usage = func() { printUsage(os.Stderr) }
 	flag.Parse()
 
+	// Help is answered before config loading, logging or any handler.
+	if name, ok := resolveHelp(flag.Args()); ok {
+		topic, known := helpTopics[name]
+		if !known {
+			fmt.Fprintf(os.Stderr, "Unknown help topic: %s\n\n", name)
+			printUsage(os.Stderr)
+			os.Exit(1)
+		}
+		topic.print()
+		return
+	}
+
 	resetClientConfigWarnState()
 	configPath := cliConfigPath
 	initCLILog(configPath)
@@ -180,9 +192,6 @@ func main() {
 			return
 		case "version":
 			runVersionCmd(args[1:])
-			return
-		case "help":
-			printUsage(os.Stdout)
 			return
 		default:
 			fmt.Fprintf(os.Stderr, "Unknown command: %s\n\n", args[0])
