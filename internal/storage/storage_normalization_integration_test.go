@@ -5,12 +5,16 @@ package storage
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
@@ -35,14 +39,15 @@ func schemaTotalBytes(t *testing.T, ctx context.Context, pool *pgxpool.Pool, sch
 	return total
 }
 
-func TestMigration00030_MigratesLegacyV29DataAndShrinksStorage(t *testing.T) {
+func setupMigration00030(t *testing.T) (*pgxpool.Pool, *sql.DB, string) {
+	t.Helper()
 	ctx := context.Background()
 	poolCfg, err := pgxpool.ParseConfig(testutil.TestDSN())
 	if err != nil {
 		t.Fatalf("parse dsn: %v", err)
 	}
 
-	schema := fmt.Sprintf("test_m30_%x", sha256.Sum256([]byte(t.Name())))[:18]
+	schema := "test_m30_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	poolCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
 		_, err := conn.Exec(ctx, fmt.Sprintf("SET search_path TO %s, public", schema))
 		return err
@@ -51,15 +56,15 @@ func TestMigration00030_MigratesLegacyV29DataAndShrinksStorage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
-		pool.Close()
-	})
-
-	_, _ = pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+	t.Cleanup(pool.Close)
 	if _, err := pool.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatalf("create schema: %v", err)
 	}
+	t.Cleanup(func() {
+		if _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Errorf("drop schema: %v", err)
+		}
+	})
 
 	goose.SetBaseFS(migrations.FS)
 	if err := goose.SetDialect("postgres"); err != nil {
@@ -74,6 +79,196 @@ func TestMigration00030_MigratesLegacyV29DataAndShrinksStorage(t *testing.T) {
 	if err := goose.UpToContext(ctx, db, ".", 29); err != nil {
 		t.Fatalf("migrate up to v29: %v", err)
 	}
+	return pool, db, schema
+}
+
+func TestMigration00030_BackfillAllowsReadersButBlocksWriters(t *testing.T) {
+	ctx := context.Background()
+	pool, _, _ := setupMigration00030(t)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO workspaces (hash, name, path) VALUES ('ws', 'app', '/data/workspaces/app');
+		INSERT INTO documents (workspace_hash, content_hash, content) VALUES ('ws', 'h', 'legacy');
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	migration, err := migrations.FS.ReadFile("00030_storage_normalization.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stop at the end of the bulk insert block. PostgreSQL retains all locks
+	// acquired so far, so the second connection needs no timing or polling.
+	backfill, _, ok := strings.Cut(string(migration), "CREATE UNIQUE INDEX")
+	if !ok {
+		t.Fatal("missing secondary index boundary")
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, backfill); err != nil {
+		t.Fatalf("backfill: %v", err)
+	}
+
+	for _, table := range []string{"workspaces", "documents", "chunks", "embeddings", "chunk_entities", "graph_edges"} {
+		t.Run(table, func(t *testing.T) {
+			probe, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer probe.Rollback(ctx)
+			if _, err := probe.Exec(ctx, "SET LOCAL lock_timeout = '250ms'"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := probe.Exec(ctx, "SELECT * FROM "+table+" LIMIT 1"); err != nil {
+				t.Fatalf("reader blocked during backfill: %v", err)
+			}
+			// Request the table lock required for INSERT, UPDATE and DELETE.
+			_, err = probe.Exec(ctx, "LOCK TABLE "+table+" IN ROW EXCLUSIVE MODE NOWAIT")
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+				t.Fatalf("expected writer lock conflict, got %v", err)
+			}
+		})
+	}
+}
+
+func TestMigration00030_CutoverLetsReaderFinish(t *testing.T) {
+	t.Run("documents then chunks", func(t *testing.T) {
+		testCutoverReader(t, "documents", "chunks")
+	})
+	t.Run("chunks then documents", func(t *testing.T) {
+		testCutoverReader(t, "chunks", "documents")
+	})
+}
+
+func TestMigration00030_CutoverQueuesNewReaders(t *testing.T) {
+	testCutoverReader(t, "workspaces", "")
+}
+
+func testCutoverReader(t *testing.T, held, next string) {
+	t.Helper()
+	pool, db, _ := setupMigration00030(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	reader, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Rollback(context.Background())
+	if _, err := reader.Exec(ctx, "SELECT * FROM "+held+" LIMIT 1"); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		done <- goose.UpToContext(ctx, db, ".", 30)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	waitForLock := func(mode string, result <-chan error) {
+		t.Helper()
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case err := <-result:
+				t.Fatalf("expected pending %s on %s before release, operation ended: %v", mode, held, err)
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for %s on %s", mode, held)
+			case <-ticker.C:
+			}
+			var waiting bool
+			if err := pool.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1 FROM pg_locks
+					WHERE relation = $1::text::regclass AND mode = $2 AND NOT granted
+					  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+				)
+			`, held, mode).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+			if waiting {
+				return
+			}
+		}
+	}
+	waitForLock("AccessExclusiveLock", done)
+
+	var late chan error
+	if next != "" {
+		// In reverse order the migration must release its partial upgrades.
+		if _, err := reader.Exec(ctx, "SET LOCAL lock_timeout = '500ms'"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reader.Exec(ctx, "SELECT * FROM "+next+" LIMIT 1"); err != nil {
+			t.Fatalf("reader blocked on %s during cutover: %v", next, err)
+		}
+	} else {
+		// Another SELECT is compatible with the held reader; only the queued
+		// exclusive request prevents it from overtaking the migration.
+		late = make(chan error, 1)
+		go func() {
+			defer close(late)
+			_, err := pool.Exec(ctx, "SELECT * FROM workspaces LIMIT 1")
+			late <- err
+		}()
+		defer func() {
+			cancel()
+			<-late
+		}()
+		waitForLock("AccessShareLock", late)
+	}
+	if err := reader.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("cutover after reader committed: %v", err)
+	}
+	if late != nil {
+		if err := <-late; err != nil {
+			t.Fatalf("queued reader after cutover: %v", err)
+		}
+	}
+}
+
+func TestMigration00030_SupersedesOnlySurvivingDocuments(t *testing.T) {
+	ctx := context.Background()
+	pool, db, _ := setupMigration00030(t)
+	// Model a legacy orphan filtered out by the workspace join. Keep the
+	// supersedes FK intact so the link to the orphan is valid before migration.
+	if _, err := pool.Exec(ctx, `
+		ALTER TABLE documents DROP CONSTRAINT fk_documents_workspace;
+		INSERT INTO workspaces (hash, name, path) VALUES ('ws', 'app', '/data/workspaces/app');
+		INSERT INTO documents (workspace_hash, content_hash) VALUES ('ws', 'original'), ('missing', 'orphan');
+		INSERT INTO documents (workspace_hash, content_hash, supersedes_id)
+		SELECT 'ws', 'replaces-' || content_hash, id FROM documents;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := goose.UpToContext(ctx, db, ".", 30); err != nil {
+		t.Fatalf("migrate v29 -> v30: %v", err)
+	}
+	var links string
+	if err := pool.QueryRow(ctx, `
+		SELECT string_agg(d.content_hash || ':' || coalesce(prev.content_hash, 'null'), ',' ORDER BY d.content_hash)
+		FROM documents d LEFT JOIN documents prev ON prev.id = d.supersedes_id
+	`).Scan(&links); err != nil {
+		t.Fatal(err)
+	}
+	if want := "original:null,replaces-original:original,replaces-orphan:null"; links != want {
+		t.Fatalf("supersedes links = %q, want %q", links, want)
+	}
+}
+
+func TestMigration00030_MigratesLegacyV29DataAndShrinksStorage(t *testing.T) {
+	ctx := context.Background()
+	pool, db, schema := setupMigration00030(t)
 
 	worktrees := []string{
 		strings.Repeat("a", 64),

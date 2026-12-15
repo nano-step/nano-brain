@@ -7,24 +7,30 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nano-brain/nano-brain/internal/config"
 	"github.com/rs/zerolog"
 )
 
-func parsePoolConfig(url string) (*pgxpool.Config, error) {
+func parsePoolConfig(url string, logger zerolog.Logger) (*pgxpool.Config, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse database URL: %w", err)
 	}
 	cfg.MaxConns = 10
 	cfg.HealthCheckPeriod = 30 * time.Second
+	cfg.ConnConfig.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) {
+		if n.Severity == "NOTICE" && strings.HasPrefix(n.Message, "00030: ") {
+			logger.Info().Msg(n.Message)
+		}
+	}
 	return cfg, nil
 }
 
 // NewPool creates and validates a PostgreSQL connection pool.
 func NewPool(ctx context.Context, cfg config.DatabaseConfig, logger zerolog.Logger) (*pgxpool.Pool, error) {
-	poolCfg, err := parsePoolConfig(cfg.URL)
+	poolCfg, err := parsePoolConfig(cfg.URL, logger)
 	if err != nil {
 		return nil, err
 	}

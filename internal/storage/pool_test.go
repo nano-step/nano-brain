@@ -1,17 +1,19 @@
 package storage
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/rs/zerolog"
 )
 
 func TestNewPoolConfigParsing(t *testing.T) {
 	t.Parallel()
 
-	poolCfg, err := parsePoolConfig("postgres://user:pass@localhost:5432/mydb")
+	poolCfg, err := parsePoolConfig("postgres://user:pass@localhost:5432/mydb", zerolog.Nop())
 	if err != nil {
 		t.Fatalf("parsePoolConfig returned error: %v", err)
 	}
@@ -24,10 +26,30 @@ func TestNewPoolConfigParsing(t *testing.T) {
 	}
 }
 
+func TestPoolMigrationNotices(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	cfg, err := parsePoolConfig("postgres://localhost/nanobrain_test", zerolog.New(&buf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	notice := cfg.ConnConfig.OnNotice
+	if notice == nil {
+		t.Fatal("missing notice handler")
+	}
+	notice(nil, &pgconn.Notice{Severity: "NOTICE", Message: "00030: interning content", Detail: "private"})
+	notice(nil, &pgconn.Notice{Severity: "NOTICE", Message: "unrelated 00030: private"})
+	notice(nil, &pgconn.Notice{Severity: "WARNING", Message: "00030: private"})
+	if got := buf.String(); got != `{"level":"info","message":"00030: interning content"}`+"\n" {
+		t.Fatalf("unexpected notice log: %q", got)
+	}
+}
+
 func TestNewPoolConfigParsingInvalidDSN(t *testing.T) {
 	t.Parallel()
 
-	_, err := parsePoolConfig("not-a-valid-dsn://??&&")
+	_, err := parsePoolConfig("not-a-valid-dsn://??&&", zerolog.Nop())
 	if err == nil {
 		t.Error("expected error for invalid DSN, got nil")
 	}
