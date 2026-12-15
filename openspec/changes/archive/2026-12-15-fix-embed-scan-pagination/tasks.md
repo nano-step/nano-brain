@@ -28,6 +28,6 @@
 
 - [x] 3.1 `internal/embed/AGENTS.md`: the rescan pages with a `(created_at, id)` cursor until the channel is full; the failed scan runs first, one page.
 - [x] 3.2 Gates: gofmt, vet, build, `-race -count=3 ./internal/embed/`, `-race -short ./...`, `-race -tags=integration ./...` (including `internal/codesummarize` migration_00031), `git diff --check`, sqlc diff clean.
-- [ ] 3.3 Migration up/down/up passes on an isolated schema (covered by 2.6).
-- [ ] 3.4 E2E on `nanobrain_test`/`:3199`: a backlog of at least 3,000 pending chunks, v2026.12.1503 vs new; scan log counts and time to drain in `e2e-summary.md`.
-- [ ] 3.5 `openspec archive fix-embed-scan-pagination -y` and `openspec validate --strict` after E2E passes.
+- [x] 3.3 Migration up/down/up passes on an isolated schema (covered by 2.6).
+- [x] 3.4 E2E on `nanobrain_test`/`:3199`: a backlog of at least 3,000 pending chunks, v2026.12.1503 vs new; scan log counts and time to drain in `e2e-summary.md`.
+- [x] 3.5 `openspec archive fix-embed-scan-pagination -y` and `openspec validate --strict` after E2E passes.
