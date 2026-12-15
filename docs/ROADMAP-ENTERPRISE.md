@@ -1,6 +1,6 @@
 # Enterprise roadmap: nano-brain + nano-brain-observe
 
-> Status: proposal, 2026-11-28. Nothing here is built unless marked ✅. This file replaces the auth parts of [ROADMAP.md](ROADMAP.md) (Pillar 4, Phase 7, Phase 10 "Authentication & authorization").
+> Status: proposal, 2026-11-28 (E2 read-path list added 2026-12-15). Nothing here is built unless marked ✅. This file replaces the auth parts of [ROADMAP.md](ROADMAP.md) (Pillar 4, Phase 7, Phase 10 "Authentication & authorization").
 
 ## Summary
 - **Goal:** one nano-brain deployment serves a whole company. Every engineer's agent signs in as a person, sees only the workspaces that person has been granted, and every write, delete and admin action is audited.
@@ -52,6 +52,20 @@
 - MCP `tools/list` hides tools the caller cannot call. `memory_workspaces_list` returns only granted workspaces.
 - Move the misgrouped read routes out of the `write` group.
 - **Done when:** integration tests show a viewer cannot write, and a user without a grant gets 404 rather than 403, so the workspace's existence does not leak.
+
+#### Read paths that cross workspaces (checked 2026-12-15)
+Authorization is resolved once, at the start of a request, into the set of workspaces the caller may read. Every query, count, pre-check, suggestion and error message works only inside that set. A check that runs after routing is too late, because a pre-check or a count can already have read a workspace the caller can't see. These paths don't go through a single `workspace` argument today, so each needs its own handling and its own test:
+
+| Path | Today | Needed |
+|---|---|---|
+| `memory_query` / `memory_search` with `workspace: "all"` | Searches every workspace (`internal/mcp/streamable.go`) | Expand `all` to the granted set only |
+| `memory_flow` / `POST /flow` `stitch_workspaces` | Takes any list of workspace hashes (`internal/server/handlers/flow.go`) | Keep only granted hashes; drop the rest silently so an ungranted hash can't be probed |
+| `GET /events` (SSE) | An empty `workspace` subscribes to events from every workspace (`internal/eventbus/bus.go`) | Require a granted workspace, or filter the stream to the granted set |
+| `/api/status`, `/stats`, `memory_status` | Counts and queue numbers across all workspaces | Admin only, or aggregate over the granted set |
+| Shared storage since 00030 | `content_blobs` is deduplicated by sha256 across workspaces, and `embedding_vectors` hangs off the blob | No read path may resolve a blob except through a chunk in a granted workspace |
+| Caches and open connections | The query-embedding cache keys on query text only, which is safe | Never cache allow decisions or results across principals. Revoking a grant takes effect on the next request and closes the user's open SSE streams and MCP sessions for that workspace |
+
+- **Done when:** for every row above, an integration test shows that a user without a grant gets no results, no counts, no events and no stitched edges from that workspace.
 
 ### E3 — SSO via OAuth 2.1 (MCP authorization spec)
 - nano-brain is an OAuth **resource server**, not an authorization server. Sign-in goes to the company IdP (Okta, Entra ID, Google Workspace, Keycloak, Auth0) over OIDC.
