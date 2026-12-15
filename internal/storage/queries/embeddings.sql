@@ -95,14 +95,15 @@ ORDER BY created_at ASC
 LIMIT $1;
 
 -- name: GetPendingChunksAllWorkspaces :many
-SELECT c.id FROM chunks c
+SELECT c.id, c.created_at FROM chunks c
 WHERE c.embed_status = 'pending'
+  AND (c.created_at, c.id) > (sqlc.arg(after_created_at)::timestamptz, sqlc.arg(after_id)::uuid)
   AND EXISTS (
     SELECT 1 FROM workspaces w
     WHERE w.hash = c.workspace_hash
   )
-ORDER BY c.created_at ASC
-LIMIT $1;
+ORDER BY c.created_at, c.id
+LIMIT sqlc.arg(lim);
 
 -- name: GetFailedChunksAllWorkspaces :many
 SELECT c.id FROM chunks c

@@ -215,29 +215,41 @@ func (q *Queries) GetPendingChunks(ctx context.Context, arg GetPendingChunksPara
 }
 
 const getPendingChunksAllWorkspaces = `-- name: GetPendingChunksAllWorkspaces :many
-SELECT c.id FROM chunks c
+SELECT c.id, c.created_at FROM chunks c
 WHERE c.embed_status = 'pending'
+  AND (c.created_at, c.id) > ($1::timestamptz, $2::uuid)
   AND EXISTS (
     SELECT 1 FROM workspaces w
     WHERE w.hash = c.workspace_hash
   )
-ORDER BY c.created_at ASC
-LIMIT $1
+ORDER BY c.created_at, c.id
+LIMIT $3
 `
 
-func (q *Queries) GetPendingChunksAllWorkspaces(ctx context.Context, limit int32) ([]uuid.UUID, error) {
-	rows, err := q.db.QueryContext(ctx, getPendingChunksAllWorkspaces, limit)
+type GetPendingChunksAllWorkspacesParams struct {
+	AfterCreatedAt time.Time
+	AfterID        uuid.UUID
+	Lim            int32
+}
+
+type GetPendingChunksAllWorkspacesRow struct {
+	ID        uuid.UUID
+	CreatedAt time.Time
+}
+
+func (q *Queries) GetPendingChunksAllWorkspaces(ctx context.Context, arg GetPendingChunksAllWorkspacesParams) ([]GetPendingChunksAllWorkspacesRow, error) {
+	rows, err := q.db.QueryContext(ctx, getPendingChunksAllWorkspaces, arg.AfterCreatedAt, arg.AfterID, arg.Lim)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []uuid.UUID
+	var items []GetPendingChunksAllWorkspacesRow
 	for rows.Next() {
-		var id uuid.UUID
-		if err := rows.Scan(&id); err != nil {
+		var i GetPendingChunksAllWorkspacesRow
+		if err := rows.Scan(&i.ID, &i.CreatedAt); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, i)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err

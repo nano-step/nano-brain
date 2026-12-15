@@ -4,23 +4,23 @@
 TBD - created by archiving change embed-status-index-and-inflight-dedup. Update Purpose after archive.
 ## Requirements
 ### Requirement: Partial composite index on chunks.embed_status
-The `chunks` table SHALL have a partial composite index `idx_chunks_embed_status` covering `(embed_status, created_at)` filtered by `WHERE embed_status IN ('pending', 'embed_failed')`. The index SHALL be created via `CREATE INDEX CONCURRENTLY` so the migration does not lock the table.
+The `chunks` table SHALL have a partial composite index `idx_chunks_embed_status_cursor` covering `(embed_status, created_at, id)`, filtered by `WHERE embed_status IN ('pending', 'embed_failed')`. It replaces `idx_chunks_embed_status (embed_status, created_at)`. Migration `00035` SHALL create the new index and drop the old one with `CREATE INDEX CONCURRENTLY` / `DROP INDEX CONCURRENTLY`, so neither step takes a lock that blocks reads or writes on `chunks`.
 
 #### Scenario: Embed worker pending scan uses index
-- **GIVEN** the `chunks` table contains 100,000 rows with mixed `embed_status` values (95% `'embedded'`, 4% `'pending'`, 1% `'embed_failed'`)
-- **WHEN** the embed queue worker executes `GetPendingChunksAllWorkspaces` (which filters `WHERE c.embed_status = 'pending'` and orders by `created_at`)
-- **THEN** `EXPLAIN ANALYZE` of the query SHALL show `Index Scan using idx_chunks_embed_status` (not `Seq Scan on chunks`)
-- **AND** the query result SHALL be ordered by `created_at ASC` without a separate `Sort` node in the plan
+- **GIVEN** the `chunks` table contains pending chunks, including a `created_at` tie group larger than one page
+- **WHEN** the embed queue worker executes `GetPendingChunksAllWorkspaces` with a cursor inside that tie group (`WHERE c.embed_status = 'pending' AND (c.created_at, c.id) > ($1, $2)`, ordered by `created_at, id`)
+- **THEN** `EXPLAIN` of the query SHALL show `Index Scan using idx_chunks_embed_status_cursor` (verified with `enable_seqscan = off` on small test tables)
+- **AND** the plan SHALL have no `Sort` or `Incremental Sort` node
 
 #### Scenario: Migration is reversible without lock
-- **WHEN** `goose -dir migrations postgres "$DSN" up` runs against a database where the index does not yet exist
-- **THEN** the migration SHALL complete without holding an `ACCESS EXCLUSIVE` lock on `chunks` (verified by absence of blocking on a concurrent `SELECT 1 FROM chunks LIMIT 1`)
-- **WHEN** `goose -dir migrations postgres "$DSN" down` runs immediately after
-- **THEN** the index SHALL be dropped cleanly with `DROP INDEX CONCURRENTLY IF EXISTS`
+- **WHEN** migration `00035` runs up against a database that has `idx_chunks_embed_status`
+- **THEN** `idx_chunks_embed_status_cursor` SHALL exist and `idx_chunks_embed_status` SHALL NOT exist
+- **WHEN** migration `00035` runs down immediately after
+- **THEN** `idx_chunks_embed_status` SHALL be recreated and `idx_chunks_embed_status_cursor` SHALL be dropped
 
 #### Scenario: Migration is idempotent
-- **WHEN** the migration is applied a second time on a database that already has the index
-- **THEN** the `CREATE INDEX CONCURRENTLY IF NOT EXISTS` SHALL be a no-op (no error)
+- **WHEN** the up statements are applied to a database that already has `idx_chunks_embed_status_cursor` and no `idx_chunks_embed_status`
+- **THEN** `CREATE INDEX CONCURRENTLY IF NOT EXISTS` and `DROP INDEX CONCURRENTLY IF EXISTS` SHALL be no-ops (no error)
 
 ### Requirement: In-flight dedup set in embed queue
 The `embed.Queue` struct SHALL maintain an in-memory set of chunk IDs that are either currently in the channel buffer or being processed by a worker. `Enqueue` SHALL skip chunks already present in the set. `processChunk` SHALL remove the chunk from the set on every exit path (success, soft failure, hard failure, panic) via `defer`.
@@ -50,10 +50,10 @@ The `embed.Queue` struct SHALL maintain an in-memory set of chunk IDs that are e
 - **THEN** the channel send SHALL hit the default branch (capacity exceeded)
 - **AND** `id` SHALL NOT remain in the in-flight set (so a future Enqueue can retry once channel drains)
 
-#### Scenario: scanByStatus skips chunks already in flight
+#### Scenario: Rescan skips chunks already in flight
 - **GIVEN** a Queue running with workers blocked on a slow embedder
 - **AND** 100 chunks were enqueued from a prior tick, all currently in the channel or being processed
-- **WHEN** `scanByStatus(ctx, "pending")` runs and fetches the same 100 chunk IDs from the database
+- **WHEN** the pending rescan runs and fetches the same 100 chunk IDs from the database
 - **THEN** the channel SHALL receive 0 additional sends for those IDs
 - **AND** the in-flight set size SHALL remain 100
 
@@ -93,7 +93,7 @@ The `handleRetry` method SHALL return `bool` indicating whether the chunk was su
 - **WHEN** `processChunk(ctx, chunkID)` runs and triggers handleRetry
 - **THEN** `handleRetry` SHALL log a warning and return `false`
 - **AND** processChunk's conditional defer SHALL delete `chunkID` from the in-flight set
-- **AND** the next `scanByStatus` cycle SHALL be able to re-enqueue this chunk from the database
+- **AND** the next rescan SHALL be able to re-enqueue this chunk from the database
 
 #### Scenario: Max retries reached marks failed and removes from in-flight
 - **GIVEN** a Queue where retry count for `chunkID` has reached `maxRetries`
@@ -101,4 +101,47 @@ The `handleRetry` method SHALL return `bool` indicating whether the chunk was su
 - **THEN** `MarkChunkEmbedFailed` SHALL be invoked
 - **AND** `handleRetry` SHALL return `false`
 - **AND** processChunk's conditional defer SHALL delete `chunkID` from the in-flight set
+
+### Requirement: Rescan pages through pending chunks with a keyset cursor
+Each embed-queue rescan (at startup and on every rescan tick) SHALL page through `pending` chunks with a `(created_at, id)` keyset cursor. It SHALL keep enqueuing until a page returns fewer than `scanBatchSize` rows, the channel is full, the context is cancelled, or the query fails. A rescan SHALL NOT stop only because every row in a page was already in flight. The cursor SHALL start at `(time.Time{}, uuid.Nil)` on every rescan and SHALL only advance to the `(created_at, id)` of the last row returned by the query. The failed-chunk scan SHALL run before the pending scan and SHALL keep its existing single-page behaviour.
+
+#### Scenario: One rescan drains more than one batch
+- **GIVEN** 2,500 pending chunks in live workspaces, many sharing the same `created_at`, and an empty channel with capacity 10,000
+- **WHEN** one rescan runs
+- **THEN** all 2,500 chunk IDs SHALL be enqueued exactly once
+- **AND** each pending query after the first SHALL use the `(created_at, id)` of the previous page's last row as its cursor
+
+#### Scenario: Exact multiple of the batch size terminates cleanly
+- **GIVEN** exactly 2,000 pending chunks and `scanBatchSize` 1,000
+- **WHEN** one rescan runs
+- **THEN** 2,000 IDs SHALL be enqueued
+- **AND** the third pending query SHALL return 0 rows and the scan SHALL stop
+
+#### Scenario: Ties on created_at are neither skipped nor duplicated
+- **GIVEN** 2,500 pending chunks inserted in one transaction so they share an identical `created_at`
+- **WHEN** `GetPendingChunksAllWorkspaces` is paged with limit 1,000 using the cursor
+- **THEN** exactly 2,500 distinct IDs SHALL be returned in `(created_at, id)` order with no duplicates
+
+#### Scenario: Scan stops at channel capacity
+- **GIVEN** more pending chunks than free channel slots
+- **WHEN** one rescan runs
+- **THEN** the scan SHALL stop once the channel is full
+- **AND** it SHALL issue a bounded number of queries without spinning
+
+#### Scenario: All rows already in flight
+- **GIVEN** every pending chunk is already in the in-flight set
+- **WHEN** one rescan runs
+- **THEN** the channel SHALL receive no new sends
+- **AND** the scan SHALL terminate after `ceil(pending rows / scanBatchSize)` pending queries
+
+#### Scenario: Cancelled context stops the scan
+- **WHEN** the context is cancelled while a rescan is paging
+- **THEN** no further pending query SHALL be issued
+
+#### Scenario: Failed scan runs first and stays bounded
+- **GIVEN** 2,500 `embed_failed` chunks, 20,000 pending chunks and an empty channel
+- **WHEN** one rescan runs
+- **THEN** every failed chunk from the first failed page (up to 1,000) SHALL be enqueued before any pending chunk
+- **AND** `GetFailedChunksAllWorkspaces` SHALL be called once
+- **AND** the pending scan SHALL then fill the remaining channel capacity
 

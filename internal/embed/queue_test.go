@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -52,8 +53,12 @@ func (m *mockEmbedder) callCount() int {
 type mockQuerier struct {
 	mu                              sync.Mutex
 	getChunkByIDFn                  func(ctx context.Context, id uuid.UUID) (sqlc.GetChunkByIDRow, error)
-	getPendingChunksAllWorkspacesFn func(ctx context.Context, limit int32) ([]uuid.UUID, error)
+	getPendingChunksAllWorkspacesFn func(ctx context.Context, arg sqlc.GetPendingChunksAllWorkspacesParams) ([]sqlc.GetPendingChunksAllWorkspacesRow, error)
 	getFailedChunksAllWorkspacesFn  func(ctx context.Context, limit int32) ([]uuid.UUID, error)
+	pendingStore                    []scanTestRow
+	failedStore                     []uuid.UUID
+	pendingParams                   []sqlc.GetPendingChunksAllWorkspacesParams
+	failedCalls                     int
 	insertEmbeddingFn               func(ctx context.Context, arg sqlc.InsertEmbeddingParams) (sqlc.Embedding, error)
 	markChunkEmbeddedFn             func(ctx context.Context, arg sqlc.MarkChunkEmbeddedParams) error
 	markChunkEmbedFailedFn          func(ctx context.Context, arg sqlc.MarkChunkEmbedFailedParams) error
@@ -73,18 +78,94 @@ func (m *mockQuerier) GetChunkByID(ctx context.Context, id uuid.UUID) (sqlc.GetC
 	}, nil
 }
 
-func (m *mockQuerier) GetPendingChunksAllWorkspaces(ctx context.Context, limit int32) ([]uuid.UUID, error) {
+func (m *mockQuerier) GetPendingChunksAllWorkspaces(ctx context.Context, arg sqlc.GetPendingChunksAllWorkspacesParams) ([]sqlc.GetPendingChunksAllWorkspacesRow, error) {
+	m.mu.Lock()
+	m.pendingParams = append(m.pendingParams, arg)
+	m.mu.Unlock()
 	if m.getPendingChunksAllWorkspacesFn != nil {
-		return m.getPendingChunksAllWorkspacesFn(ctx, limit)
+		return m.getPendingChunksAllWorkspacesFn(ctx, arg)
 	}
-	return nil, nil
+	var out []sqlc.GetPendingChunksAllWorkspacesRow
+	for _, r := range m.pendingStore {
+		if !scanRowAfterCursor(r, arg.AfterCreatedAt, arg.AfterID) {
+			continue
+		}
+		out = append(out, sqlc.GetPendingChunksAllWorkspacesRow{ID: r.id, CreatedAt: r.createdAt})
+		if int32(len(out)) >= arg.Lim {
+			break
+		}
+	}
+	return out, nil
 }
 
 func (m *mockQuerier) GetFailedChunksAllWorkspaces(ctx context.Context, limit int32) ([]uuid.UUID, error) {
+	m.mu.Lock()
+	m.failedCalls++
+	m.mu.Unlock()
 	if m.getFailedChunksAllWorkspacesFn != nil {
 		return m.getFailedChunksAllWorkspacesFn(ctx, limit)
 	}
-	return nil, nil
+	n := int(limit)
+	if n > len(m.failedStore) {
+		n = len(m.failedStore)
+	}
+	return m.failedStore[:n], nil
+}
+
+func (m *mockQuerier) recordedPendingParams() []sqlc.GetPendingChunksAllWorkspacesParams {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]sqlc.GetPendingChunksAllWorkspacesParams(nil), m.pendingParams...)
+}
+
+func (m *mockQuerier) recordedFailedCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.failedCalls
+}
+
+type scanTestRow struct {
+	id        uuid.UUID
+	createdAt time.Time
+}
+
+func sortedScanRows(n int, sharedTS int) []scanTestRow {
+	rows := make([]scanTestRow, 0, n)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < n; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		if i < sharedTS {
+			ts = base
+		}
+		rows = append(rows, scanTestRow{id: uuid.New(), createdAt: ts})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].createdAt.Equal(rows[j].createdAt) {
+			return rows[i].id.String() < rows[j].id.String()
+		}
+		return rows[i].createdAt.Before(rows[j].createdAt)
+	})
+	return rows
+}
+
+func scanRowAfterCursor(r scanTestRow, afterTS time.Time, afterID uuid.UUID) bool {
+	if r.createdAt.After(afterTS) {
+		return true
+	}
+	if r.createdAt.Equal(afterTS) && r.id.String() > afterID.String() {
+		return true
+	}
+	return false
+}
+
+var scanRowBaseTime = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func pendRows(ids ...uuid.UUID) []sqlc.GetPendingChunksAllWorkspacesRow {
+	rows := make([]sqlc.GetPendingChunksAllWorkspacesRow, len(ids))
+	for i, id := range ids {
+		rows[i] = sqlc.GetPendingChunksAllWorkspacesRow{ID: id, CreatedAt: scanRowBaseTime}
+	}
+	return rows
 }
 
 func (m *mockQuerier) InsertEmbedding(ctx context.Context, arg sqlc.InsertEmbeddingParams) (sqlc.Embedding, error) {
@@ -232,8 +313,8 @@ func TestQueue_BackoffMax(t *testing.T) {
 func TestQueue_ScanPendingSingleBatch(t *testing.T) {
 	pending := []uuid.UUID{uuid.New(), uuid.New()}
 	mq := &mockQuerier{
-		getPendingChunksAllWorkspacesFn: func(ctx context.Context, limit int32) ([]uuid.UUID, error) {
-			return pending, nil
+		getPendingChunksAllWorkspacesFn: func(_ context.Context, _ sqlc.GetPendingChunksAllWorkspacesParams) ([]sqlc.GetPendingChunksAllWorkspacesRow, error) {
+			return pendRows(pending...), nil
 		},
 	}
 
@@ -248,16 +329,16 @@ func TestQueue_ScanPendingSingleBatch(t *testing.T) {
 func TestQueue_ScanPendingMultiBatch(t *testing.T) {
 	callCount := 0
 	mq := &mockQuerier{
-		getPendingChunksAllWorkspacesFn: func(ctx context.Context, limit int32) ([]uuid.UUID, error) {
+		getPendingChunksAllWorkspacesFn: func(_ context.Context, _ sqlc.GetPendingChunksAllWorkspacesParams) ([]sqlc.GetPendingChunksAllWorkspacesRow, error) {
 			callCount++
 			if callCount == 1 {
 				ids := make([]uuid.UUID, scanBatchSize)
 				for i := range ids {
 					ids[i] = uuid.New()
 				}
-				return ids, nil
+				return pendRows(ids...), nil
 			}
-			return []uuid.UUID{uuid.New(), uuid.New()}, nil
+			return pendRows(uuid.New(), uuid.New()), nil
 		},
 	}
 
@@ -274,12 +355,12 @@ func TestQueue_ScanPendingMultiBatch(t *testing.T) {
 
 func TestQueue_ScanPendingStopsWhenQueueFull(t *testing.T) {
 	mq := &mockQuerier{
-		getPendingChunksAllWorkspacesFn: func(ctx context.Context, limit int32) ([]uuid.UUID, error) {
+		getPendingChunksAllWorkspacesFn: func(_ context.Context, _ sqlc.GetPendingChunksAllWorkspacesParams) ([]sqlc.GetPendingChunksAllWorkspacesRow, error) {
 			ids := make([]uuid.UUID, scanBatchSize)
 			for i := range ids {
 				ids[i] = uuid.New()
 			}
-			return ids, nil
+			return pendRows(ids...), nil
 		},
 	}
 
@@ -665,7 +746,7 @@ func TestQueue_PendingDecrementsOnMarkEmbeddedError(t *testing.T) {
 
 func TestScanPending_WorkspaceScoped(t *testing.T) {
 	mq := &mockQuerier{
-		getPendingChunksAllWorkspacesFn: func(ctx context.Context, limit int32) ([]uuid.UUID, error) {
+		getPendingChunksAllWorkspacesFn: func(_ context.Context, _ sqlc.GetPendingChunksAllWorkspacesParams) ([]sqlc.GetPendingChunksAllWorkspacesRow, error) {
 			return nil, nil
 		},
 	}
@@ -682,8 +763,8 @@ func TestScanPending_RegisteredOnly(t *testing.T) {
 	id1 := uuid.New()
 	id2 := uuid.New()
 	mq := &mockQuerier{
-		getPendingChunksAllWorkspacesFn: func(ctx context.Context, limit int32) ([]uuid.UUID, error) {
-			return []uuid.UUID{id1, id2}, nil
+		getPendingChunksAllWorkspacesFn: func(_ context.Context, _ sqlc.GetPendingChunksAllWorkspacesParams) ([]sqlc.GetPendingChunksAllWorkspacesRow, error) {
+			return pendRows(id1, id2), nil
 		},
 	}
 
@@ -1114,15 +1195,15 @@ func TestQueue_HandleRetry_DeletesInflightOnMaxRetries(t *testing.T) {
 	}
 }
 
-// TestScanByStatus_SkippedInflightCount verifies that scanByStatus correctly
+// TestScanByStatus_SkippedInflightCount verifies that scanPendingChunks correctly
 // counts chunks skipped because they are already in-flight, without
 // double-enqueuing them. This covers the fix in #345 / #341.
 func TestScanByStatus_SkippedInflightCount(t *testing.T) {
 	ids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
 
 	mq := &mockQuerier{
-		getPendingChunksAllWorkspacesFn: func(ctx context.Context, limit int32) ([]uuid.UUID, error) {
-			return ids, nil
+		getPendingChunksAllWorkspacesFn: func(_ context.Context, _ sqlc.GetPendingChunksAllWorkspacesParams) ([]sqlc.GetPendingChunksAllWorkspacesRow, error) {
+			return pendRows(ids...), nil
 		},
 	}
 
@@ -1132,7 +1213,7 @@ func TestScanByStatus_SkippedInflightCount(t *testing.T) {
 	// enqueued it before scanPending fires).
 	eq.inflight.Store(ids[0], struct{}{})
 
-	enqueued, skipped := eq.scanByStatus(context.Background(), false)
+	enqueued, skipped := eq.scanPendingChunks(context.Background())
 
 	if enqueued != 2 {
 		t.Errorf("enqueued = %d, want 2", enqueued)
@@ -1152,8 +1233,8 @@ func TestScanPending_SkippedInflightAggregated(t *testing.T) {
 	failedID := uuid.New()
 
 	mq := &mockQuerier{
-		getPendingChunksAllWorkspacesFn: func(ctx context.Context, limit int32) ([]uuid.UUID, error) {
-			return []uuid.UUID{pendingID}, nil
+		getPendingChunksAllWorkspacesFn: func(_ context.Context, _ sqlc.GetPendingChunksAllWorkspacesParams) ([]sqlc.GetPendingChunksAllWorkspacesRow, error) {
+			return pendRows(pendingID), nil
 		},
 		getFailedChunksAllWorkspacesFn: func(ctx context.Context, limit int32) ([]uuid.UUID, error) {
 			return []uuid.UUID{failedID}, nil
@@ -1543,5 +1624,166 @@ func TestQueue_ChunkSurvivesBriefProviderOutage(t *testing.T) {
 	mq.mu.Unlock()
 	if eq.pending.Load() != 0 {
 		t.Errorf("pending = %d, want 0", eq.pending.Load())
+	}
+}
+
+func drainChannelIDs(eq *Queue) []uuid.UUID {
+	n := len(eq.ch)
+	ids := make([]uuid.UUID, 0, n)
+	for i := 0; i < n; i++ {
+		ids = append(ids, <-eq.ch)
+	}
+	return ids
+}
+
+func TestScanPending_DrainsMoreThanOneBatch(t *testing.T) {
+	rows := sortedScanRows(2500, 1500)
+	mq := &mockQuerier{pendingStore: rows}
+	eq := newTestQueue(&mockEmbedder{}, mq)
+
+	eq.scanPending(context.Background())
+
+	ids := drainChannelIDs(eq)
+	if len(ids) != 2500 {
+		t.Errorf("enqueued = %d, want 2500", len(ids))
+	}
+	seen := make(map[uuid.UUID]bool, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			t.Errorf("chunk %s enqueued twice", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != 2500 {
+		t.Errorf("distinct enqueued = %d, want 2500", len(seen))
+	}
+
+	params := mq.recordedPendingParams()
+	if len(params) != 3 {
+		t.Fatalf("pending queries = %d, want 3", len(params))
+	}
+	if !params[0].AfterCreatedAt.IsZero() || params[0].AfterID != uuid.Nil {
+		t.Errorf("first cursor = (%v, %s), want (zero time, uuid.Nil)", params[0].AfterCreatedAt, params[0].AfterID)
+	}
+	for i, wantRow := range []scanTestRow{rows[999], rows[1999]} {
+		got := params[i+1]
+		if !got.AfterCreatedAt.Equal(wantRow.createdAt) || got.AfterID != wantRow.id {
+			t.Errorf("cursor for query %d = (%v, %s), want previous page last row (%v, %s)",
+				i+2, got.AfterCreatedAt, got.AfterID, wantRow.createdAt, wantRow.id)
+		}
+	}
+}
+
+func TestScanPending_ExactMultipleTerminates(t *testing.T) {
+	rows := sortedScanRows(2000, 800)
+	mq := &mockQuerier{pendingStore: rows}
+	eq := newTestQueue(&mockEmbedder{}, mq)
+
+	eq.scanPending(context.Background())
+
+	ids := drainChannelIDs(eq)
+	if len(ids) != 2000 {
+		t.Errorf("enqueued = %d, want 2000", len(ids))
+	}
+	params := mq.recordedPendingParams()
+	if len(params) != 3 {
+		t.Fatalf("pending queries = %d, want 3 (1000 + 1000 + 0 rows)", len(params))
+	}
+	last := rows[1999]
+	if !params[2].AfterCreatedAt.Equal(last.createdAt) || params[2].AfterID != last.id {
+		t.Errorf("third query cursor = (%v, %s), want (%v, %s)", params[2].AfterCreatedAt, params[2].AfterID, last.createdAt, last.id)
+	}
+}
+
+func TestScanPending_StopsAtChannelCapacity(t *testing.T) {
+	rows := sortedScanRows(2000, 0)
+	mq := &mockQuerier{pendingStore: rows}
+	eq := newTestQueue(&mockEmbedder{}, mq)
+
+	prefill := channelCapacity - 500
+	for i := 0; i < prefill; i++ {
+		eq.ch <- uuid.New()
+	}
+
+	eq.scanPending(context.Background())
+
+	if len(eq.ch) != channelCapacity {
+		t.Errorf("channel len = %d, want %d (full)", len(eq.ch), channelCapacity)
+	}
+	params := mq.recordedPendingParams()
+	if len(params) != 1 {
+		t.Errorf("pending queries = %d, want 1 (bounded, no spinning)", len(params))
+	}
+}
+
+func TestScanPending_AllInFlightTerminates(t *testing.T) {
+	rows := sortedScanRows(2500, 1500)
+	mq := &mockQuerier{pendingStore: rows}
+	eq := newTestQueue(&mockEmbedder{}, mq)
+	for _, r := range rows {
+		eq.inflight.Store(r.id, struct{}{})
+	}
+
+	eq.scanPending(context.Background())
+
+	if len(eq.ch) != 0 {
+		t.Errorf("channel len = %d, want 0 new sends (all rows in flight)", len(eq.ch))
+	}
+	params := mq.recordedPendingParams()
+	if len(params) != 3 {
+		t.Errorf("pending queries = %d, want ceil(2500/1000) = 3", len(params))
+	}
+}
+
+func TestScanPending_CancelledContextStops(t *testing.T) {
+	rows := sortedScanRows(2500, 1500)
+	ctx, cancel := context.WithCancel(context.Background())
+	mq := &mockQuerier{}
+	mq.getPendingChunksAllWorkspacesFn = func(_ context.Context, arg sqlc.GetPendingChunksAllWorkspacesParams) ([]sqlc.GetPendingChunksAllWorkspacesRow, error) {
+		var out []sqlc.GetPendingChunksAllWorkspacesRow
+		for _, r := range rows {
+			if !scanRowAfterCursor(r, arg.AfterCreatedAt, arg.AfterID) {
+				continue
+			}
+			out = append(out, sqlc.GetPendingChunksAllWorkspacesRow{ID: r.id, CreatedAt: r.createdAt})
+			if int32(len(out)) >= arg.Lim {
+				break
+			}
+		}
+		cancel()
+		return out, nil
+	}
+	eq := newTestQueue(&mockEmbedder{}, mq)
+
+	eq.scanPending(ctx)
+
+	params := mq.recordedPendingParams()
+	if len(params) != 1 {
+		t.Errorf("pending queries = %d, want 1 (no further query after cancel)", len(params))
+	}
+}
+
+func TestScanPending_FailedFirstAndBounded(t *testing.T) {
+	failedIDs := make([]uuid.UUID, 2500)
+	for i := range failedIDs {
+		failedIDs[i] = uuid.New()
+	}
+	pendingRows := sortedScanRows(20000, 100)
+	mq := &mockQuerier{failedStore: failedIDs, pendingStore: pendingRows}
+	eq := newTestQueue(&mockEmbedder{}, mq)
+
+	eq.scanPending(context.Background())
+
+	if got := mq.recordedFailedCalls(); got != 1 {
+		t.Errorf("GetFailedChunksAllWorkspaces calls = %d, want 1", got)
+	}
+	if len(eq.ch) != channelCapacity {
+		t.Errorf("channel len = %d, want %d (pending fills remaining capacity)", len(eq.ch), channelCapacity)
+	}
+	ids := drainChannelIDs(eq)
+	for i := 0; i < scanBatchSize; i++ {
+		if ids[i] != failedIDs[i] {
+			t.Fatalf("channel position %d = %s, want failed id %s: failed page must be enqueued before any pending id", i, ids[i], failedIDs[i])
+		}
 	}
 }

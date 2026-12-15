@@ -4,7 +4,7 @@
 
 ## Architecture
 
-Chunks enqueued by ID → buffered channel (cap 10,000) → N goroutine workers → `Embedder.Embed` → `InsertEmbedding` into pgvector column. Documents are written first; embedding is background-only. On startup `Run` scans for pending/failed chunks; a periodic rescan (5 min) recovers stragglers.
+Chunks enqueued by ID → buffered channel (cap 10,000) → N goroutine workers → `Embedder.Embed` → `InsertEmbedding` into pgvector column. Documents are written first; embedding is background-only. On startup `Run` scans for pending/failed chunks; a periodic rescan (5 min) recovers stragglers. The rescan pages through all pending chunks with a `(created_at, id)` keyset cursor until the channel is full; the failed scan runs first and is bounded to one page.
 
 ## Files
 
