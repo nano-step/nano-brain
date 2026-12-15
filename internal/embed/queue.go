@@ -44,7 +44,7 @@ const (
 
 type QueueQuerier interface {
 	GetChunkByID(ctx context.Context, id uuid.UUID) (sqlc.GetChunkByIDRow, error)
-	GetPendingChunksAllWorkspaces(ctx context.Context, limit int32) ([]uuid.UUID, error)
+	GetPendingChunksAllWorkspaces(ctx context.Context, arg sqlc.GetPendingChunksAllWorkspacesParams) ([]sqlc.GetPendingChunksAllWorkspacesRow, error)
 	GetFailedChunksAllWorkspaces(ctx context.Context, limit int32) ([]uuid.UUID, error)
 	InsertEmbedding(ctx context.Context, arg sqlc.InsertEmbeddingParams) (sqlc.Embedding, error)
 	MarkChunkEmbedded(ctx context.Context, arg sqlc.MarkChunkEmbeddedParams) error
@@ -216,8 +216,8 @@ func (q *Queue) Run(ctx context.Context) error {
 }
 
 func (q *Queue) scanPending(ctx context.Context) {
-	total, skipped := q.scanByStatus(ctx, false)
-	recovered, skippedFailed := q.scanByStatus(ctx, true)
+	recovered, skippedFailed := q.scanFailedChunks(ctx)
+	total, skipped := q.scanPendingChunks(ctx)
 	q.logger.Info().
 		Int("pending", total).
 		Int("recovered", recovered).
@@ -225,46 +225,63 @@ func (q *Queue) scanPending(ctx context.Context) {
 		Msg("scan complete")
 }
 
-func (q *Queue) scanByStatus(ctx context.Context, failed bool) (enqueued int, skipped int) {
+func (q *Queue) scanPendingChunks(ctx context.Context) (enqueued int, skipped int) {
+	afterCreatedAt := time.Time{}
+	afterID := uuid.Nil
 	for {
-		var ids []uuid.UUID
-		var err error
-		if failed {
-			ids, err = q.queries.GetFailedChunksAllWorkspaces(ctx, scanBatchSize)
-		} else {
-			ids, err = q.queries.GetPendingChunksAllWorkspaces(ctx, scanBatchSize)
-		}
-		if err != nil {
-			q.logger.Error().Err(err).Bool("failed", failed).Msg("failed to scan chunks")
+		if ctx.Err() != nil {
 			return enqueued, skipped
 		}
-		batchSkipped := 0
-		for _, id := range ids {
-			if failed {
-				q.clearRetries(id)
-			}
-			if !q.Enqueue(id) {
+		rows, err := q.queries.GetPendingChunksAllWorkspaces(ctx, sqlc.GetPendingChunksAllWorkspacesParams{
+			AfterCreatedAt: afterCreatedAt,
+			AfterID:        afterID,
+			Lim:            scanBatchSize,
+		})
+		if err != nil {
+			q.logger.Error().Err(err).Bool("failed", false).Msg("failed to scan chunks")
+			return enqueued, skipped
+		}
+		for _, row := range rows {
+			if !q.Enqueue(row.ID) {
 				if q.pending.Load() >= rejectionThreshold || len(q.ch) >= channelCapacity {
-					q.logger.Info().Int("total", enqueued).Bool("failed", failed).Msg("scan stopped (queue full)")
+					q.logger.Info().Int("total", enqueued).Bool("failed", false).Msg("scan stopped (queue full)")
 					return enqueued, skipped
 				}
-				batchSkipped++
 				skipped++
 				continue
 			}
 			enqueued++
 		}
-		if len(ids) < scanBatchSize {
+		if len(rows) < scanBatchSize {
 			break
 		}
-		// All items in this batch are already in-flight; SQL has no OFFSET so the same
-		// rows would be returned again, causing an infinite loop. Stop scanning until
-		// the next rescan ticker fires and some workers have completed.
-		if batchSkipped == len(ids) {
-			q.logger.Warn().Int("total", enqueued).Int("batch", batchSkipped).Bool("failed", failed).
-				Msg("scan stopped: all items in batch already in-flight")
-			break
+		last := rows[len(rows)-1]
+		// The cursor must only ever advance to values returned by the query:
+		// pgx truncates timestamptz to microseconds, so a Go-side timestamp
+		// could skip rows.
+		afterCreatedAt = last.CreatedAt
+		afterID = last.ID
+	}
+	return enqueued, skipped
+}
+
+func (q *Queue) scanFailedChunks(ctx context.Context) (enqueued int, skipped int) {
+	ids, err := q.queries.GetFailedChunksAllWorkspaces(ctx, scanBatchSize)
+	if err != nil {
+		q.logger.Error().Err(err).Bool("failed", true).Msg("failed to scan chunks")
+		return enqueued, skipped
+	}
+	for _, id := range ids {
+		q.clearRetries(id)
+		if !q.Enqueue(id) {
+			if q.pending.Load() >= rejectionThreshold || len(q.ch) >= channelCapacity {
+				q.logger.Info().Int("total", enqueued).Bool("failed", true).Msg("scan stopped (queue full)")
+				return enqueued, skipped
+			}
+			skipped++
+			continue
 		}
+		enqueued++
 	}
 	return enqueued, skipped
 }

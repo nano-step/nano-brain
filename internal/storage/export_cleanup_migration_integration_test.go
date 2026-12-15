@@ -15,23 +15,32 @@ func TestExportCleanupMigrationUpDownUp(t *testing.T) {
 	ctx := context.Background()
 	db := stdlib.OpenDBFromPool(testutil.SetupTestDB(t))
 	t.Cleanup(func() { _ = db.Close() })
-	version, err := goose.GetDBVersionContext(ctx, db)
-	if err != nil || version != 34 {
-		t.Fatalf("initial up version=%d err=%v", version, err)
+	migs, err := goose.CollectMigrations(".", 0, goose.MaxVersion)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := goose.DownContext(ctx, db, "."); err != nil {
+	if len(migs) == 0 {
+		t.Fatal("no migrations collected")
+	}
+	head := migs[len(migs)-1].Version
+
+	version, err := goose.GetDBVersionContext(ctx, db)
+	if err != nil || version != head {
+		t.Fatalf("initial up version=%d err=%v, want head %d", version, err, head)
+	}
+	if err := goose.DownToContext(ctx, db, ".", 33); err != nil {
 		t.Fatal(err)
 	}
 	version, err = goose.GetDBVersionContext(ctx, db)
 	if err != nil || version != 33 {
-		t.Fatalf("down version=%d err=%v", version, err)
+		t.Fatalf("down version=%d err=%v, want 33", version, err)
 	}
 	if err := goose.UpContext(ctx, db, "."); err != nil {
 		t.Fatal(err)
 	}
 	version, err = goose.GetDBVersionContext(ctx, db)
-	if err != nil || version != 34 {
-		t.Fatalf("second up version=%d err=%v", version, err)
+	if err != nil || version != head {
+		t.Fatalf("second up version=%d err=%v, want head %d", version, err, head)
 	}
-	t.Log("migration versions: up 34, down 33, up 34")
+	t.Logf("migration versions: up %d, down 33, up %d", head, head)
 }
