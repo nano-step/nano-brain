@@ -13,7 +13,10 @@ The reviewer did not run the integration tests. See the separate
 
 The PR review identified an opposite-order read deadlock. The regression
 test hit SQLSTATE 55P03 reading chunks on the original PR, then passed
-three times under the race detector with the retry loop. Independent
-reviewer 2411d8d2 found no blocking defects. A separate lock probe measured
-55P03 after 153 ms with a 150 ms lock timeout and after 5.002 seconds with
-the default. A 200 ms statement timeout interrupted the retry with 57014.
+three times under the race detector with the retry loop. A second review
+found the initial NOWAIT solution let later readers jump the queue.
+The queued version passed both read orders and the incoming reader test
+three times under the race detector. A 325 ms lock timeout raised 55P03
+after 329 ms. The default now has a five-minute upper bound to cover
+indirect wait cycles identified by independent review. The full five
+minutes were not timed.

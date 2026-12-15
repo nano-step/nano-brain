@@ -394,26 +394,46 @@ CREATE INDEX _new_idx_graph_edges_file ON _new_graph_edges (workspace_id, source
 -- +goose StatementBegin
 DO $$
 DECLARE
-    -- NOWAIT bypasses lock_timeout and deadlock detection. Bound retries even
-    -- when unset: a reader may itself be waiting to upgrade to a writer.
+    caller_timeout text := current_setting('lock_timeout');
+    -- With lock_timeout disabled, cap cutover retries at five minutes:
+    -- the direct blocker check below cannot detect indirect wait cycles.
     deadline timestamptz := clock_timestamp() + COALESCE(
-        NULLIF(current_setting('lock_timeout')::interval, interval '0'), interval '5 seconds');
+        NULLIF(caller_timeout::interval, interval '0'), interval '5 minutes');
+    -- Retry before PostgreSQL picks a deadlock victim for opposite-order reads.
+    slice_ms integer := GREATEST(1, LEAST(200,
+        EXTRACT(EPOCH FROM current_setting('deadlock_timeout')::interval) * 1000 / 5));
+    target regclass;
+    remaining_ms bigint;
 BEGIN
     RAISE NOTICE '00030: switching to normalized tables';
     LOOP
         BEGIN
-            -- DROP also locks workspaces to remove the legacy FK triggers.
-            LOCK TABLE chunk_entities, embeddings, chunks, documents, graph_edges, workspaces
-                IN ACCESS EXCLUSIVE MODE NOWAIT;
+            -- Queue ahead of incoming reads, including on the FK target.
+            -- PostgreSQL applies lock_timeout separately to each acquisition.
+            FOREACH target IN ARRAY ARRAY['workspaces', 'documents', 'chunks',
+                    'embeddings', 'chunk_entities', 'graph_edges']::regclass[] LOOP
+                remaining_ms := CEIL(EXTRACT(EPOCH FROM deadline - clock_timestamp()) * 1000);
+                IF remaining_ms <= 0 THEN
+                    RAISE lock_not_available USING MESSAGE = '00030: cutover lock timeout';
+                END IF;
+                PERFORM set_config('lock_timeout', LEAST(slice_ms, remaining_ms)::text, true);
+                EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', target);
+            END LOOP;
+            PERFORM set_config('lock_timeout', caller_timeout, true);
             EXIT;
         EXCEPTION WHEN lock_not_available THEN
-            -- Subtransaction rollback releases partial upgrades, not the
-            -- outer writer barriers. Readers can finish in any table order.
-            IF clock_timestamp() >= deadline THEN
+            -- Partial upgrades are gone. A reader waiting on our outer writer
+            -- barrier still cannot finish, so retrying that cycle cannot help.
+            IF clock_timestamp() >= deadline OR EXISTS (
+                SELECT FROM pg_locks
+                WHERE relation = target AND granted AND pid <> pg_backend_pid()
+                  AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+            ) THEN
                 RAISE;
             END IF;
         END;
-        PERFORM pg_sleep(LEAST(0.05, EXTRACT(EPOCH FROM deadline - clock_timestamp())));
+        -- Give opposite-order readers a chance to finish before requeuing.
+        PERFORM pg_sleep(LEAST(0.01, EXTRACT(EPOCH FROM deadline - clock_timestamp())));
     END LOOP;
 END $$;
 -- +goose StatementEnd

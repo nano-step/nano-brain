@@ -135,6 +135,20 @@ func TestMigration00030_BackfillAllowsReadersButBlocksWriters(t *testing.T) {
 }
 
 func TestMigration00030_CutoverLetsReaderFinish(t *testing.T) {
+	t.Run("documents then chunks", func(t *testing.T) {
+		testCutoverReader(t, "documents", "chunks")
+	})
+	t.Run("chunks then documents", func(t *testing.T) {
+		testCutoverReader(t, "chunks", "documents")
+	})
+}
+
+func TestMigration00030_CutoverQueuesNewReaders(t *testing.T) {
+	testCutoverReader(t, "workspaces", "")
+}
+
+func testCutoverReader(t *testing.T, held, next string) {
+	t.Helper()
 	pool, db, _ := setupMigration00030(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -143,7 +157,7 @@ func TestMigration00030_CutoverLetsReaderFinish(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reader.Rollback(context.Background())
-	if _, err := reader.Exec(ctx, "SELECT * FROM documents LIMIT 1"); err != nil {
+	if _, err := reader.Exec(ctx, "SELECT * FROM "+held+" LIMIT 1"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -157,47 +171,69 @@ func TestMigration00030_CutoverLetsReaderFinish(t *testing.T) {
 		<-done
 	}()
 
-	// Observe cutover from outside the reader's transaction so each poll gets
-	// fresh statistics. The old DROP waits on documents while holding chunks;
-	// the retry loop sleeps with its partial lock upgrades rolled back.
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case err := <-done:
-			t.Fatalf("migration ended before reader released documents: %v", err)
-		case <-ctx.Done():
-			t.Fatal("timed out waiting for cutover")
-		case <-ticker.C:
+	waitForLock := func(mode string, result <-chan error) {
+		t.Helper()
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case err := <-result:
+				t.Fatalf("expected pending %s on %s before release, operation ended: %v", mode, held, err)
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for %s on %s", mode, held)
+			case <-ticker.C:
+			}
+			var waiting bool
+			if err := pool.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1 FROM pg_locks
+					WHERE relation = $1::text::regclass AND mode = $2 AND NOT granted
+					  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+				)
+			`, held, mode).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+			if waiting {
+				return
+			}
 		}
-		var waiting bool
-		if err := pool.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1 FROM pg_stat_activity a JOIN pg_locks l USING (pid)
-				WHERE l.relation = 'documents'::regclass
-				  AND l.mode = 'ShareRowExclusiveLock' AND l.granted
-				  AND a.datname = current_database()
-				  AND a.wait_event IN ('PgSleep', 'relation')
-			)
-		`).Scan(&waiting); err != nil {
+	}
+	waitForLock("AccessExclusiveLock", done)
+
+	var late chan error
+	if next != "" {
+		// In reverse order the migration must release its partial upgrades.
+		if _, err := reader.Exec(ctx, "SET LOCAL lock_timeout = '500ms'"); err != nil {
 			t.Fatal(err)
 		}
-		if waiting {
-			break
+		if _, err := reader.Exec(ctx, "SELECT * FROM "+next+" LIMIT 1"); err != nil {
+			t.Fatalf("reader blocked on %s during cutover: %v", next, err)
 		}
-	}
-
-	if _, err := reader.Exec(ctx, "SET LOCAL lock_timeout = '500ms'"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reader.Exec(ctx, "SELECT * FROM chunks LIMIT 1"); err != nil {
-		t.Fatalf("reader blocked on chunks during cutover: %v", err)
+	} else {
+		// Another SELECT is compatible with the held reader; only the queued
+		// exclusive request prevents it from overtaking the migration.
+		late = make(chan error, 1)
+		go func() {
+			defer close(late)
+			_, err := pool.Exec(ctx, "SELECT * FROM workspaces LIMIT 1")
+			late <- err
+		}()
+		defer func() {
+			cancel()
+			<-late
+		}()
+		waitForLock("AccessShareLock", late)
 	}
 	if err := reader.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("cutover after reader committed: %v", err)
+	}
+	if late != nil {
+		if err := <-late; err != nil {
+			t.Fatalf("queued reader after cutover: %v", err)
+		}
 	}
 }
 
