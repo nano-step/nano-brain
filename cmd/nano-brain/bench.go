@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strconv"
@@ -25,7 +26,7 @@ import (
 	"github.com/rs/zerolog"
 )
 
-func printBenchHelp() {
+func printBenchHelp(w io.Writer) {
 	help := `Usage: nano-brain bench <command> [flags]
 
 Commands:
@@ -66,13 +67,13 @@ Commands:
              --compare=FILE       Compare against baseline JSON report (exit 1 on regression)
              --json               Print JSON report to stdout instead of Markdown
 `
-	fmt.Fprint(os.Stderr, help)
+	fmt.Fprint(w, help)
 }
 
 func runBenchCmd(args []string, configPath string) {
 	cliLog.Info().Str("cmd", "bench").Msg("cli command started")
 	if len(args) == 0 || (len(args) > 0 && (args[0] == "--help" || args[0] == "-h")) {
-		printBenchHelp()
+		printBenchHelp(os.Stderr)
 		os.Exit(1)
 	}
 	switch args[0] {
@@ -88,7 +89,7 @@ func runBenchCmd(args []string, configPath string) {
 		runBenchEval(args[1:], configPath)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown bench subcommand: %s\n\n", args[0])
-		printBenchHelp()
+		printBenchHelp(os.Stderr)
 		os.Exit(1)
 	}
 	cliLog.Info().Str("cmd", "bench."+args[0]).Msg("cli command completed")
