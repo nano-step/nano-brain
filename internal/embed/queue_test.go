@@ -1422,3 +1422,126 @@ func TestProcessChunk_CacheHitDoesNotResetProviderBackoff(t *testing.T) {
 		t.Error("cache hit replaced recovered channel")
 	}
 }
+
+func TestQueue_RetryBudgetCoversOldFirstRetryWindow(t *testing.T) {
+	chunkID := uuid.New()
+	me := &mockEmbedder{
+		embedFn: func(_ context.Context, _ string) ([]float32, error) {
+			return nil, fmt.Errorf("connection refused")
+		},
+	}
+	mq := &mockQuerier{}
+	eq := newTestQueue(me, mq)
+	eq.pending.Store(1)
+
+	var mu sync.Mutex
+	var durations []time.Duration
+	eq.after = func(d time.Duration) <-chan time.Time {
+		mu.Lock()
+		durations = append(durations, d)
+		mu.Unlock()
+		ch := make(chan time.Time, 1)
+		ch <- time.Now()
+		return ch
+	}
+
+	failed := false
+	for i := 0; i < 50 && !failed; i++ {
+		eq.processChunk(context.Background(), chunkID)
+		mq.mu.Lock()
+		failed = mq.markChunkEmbedFailedCalls > 0
+		mq.mu.Unlock()
+		if failed {
+			break
+		}
+		select {
+		case <-eq.ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("chunk was not re-enqueued for retry")
+		}
+	}
+	if !failed {
+		t.Fatal("chunk was never marked embed_failed")
+	}
+
+	if got := me.callCount(); got != maxRetries {
+		t.Errorf("embed calls = %d, want %d", got, maxRetries)
+	}
+	mq.mu.Lock()
+	if mq.markChunkEmbedFailedCalls != 1 {
+		t.Errorf("MarkChunkEmbedFailed calls = %d, want 1", mq.markChunkEmbedFailedCalls)
+	}
+	mq.mu.Unlock()
+
+	mu.Lock()
+	var total time.Duration
+	for _, d := range durations {
+		total += d
+	}
+	mu.Unlock()
+	if total < 150*time.Second {
+		t.Errorf("total backoff wait before giving up = %v, want >= 150s", total)
+	}
+}
+
+func TestQueue_ChunkSurvivesBriefProviderOutage(t *testing.T) {
+	chunkID := uuid.New()
+	var callMu sync.Mutex
+	calls := 0
+	me := &mockEmbedder{
+		embedFn: func(_ context.Context, _ string) ([]float32, error) {
+			callMu.Lock()
+			calls++
+			n := calls
+			callMu.Unlock()
+			if n <= 3 {
+				return nil, fmt.Errorf("connection refused")
+			}
+			return []float32{0.1, 0.2, 0.3}, nil
+		},
+	}
+	mq := &mockQuerier{}
+	eq := newTestQueue(me, mq)
+	eq.pending.Store(1)
+
+	eq.after = func(_ time.Duration) <-chan time.Time {
+		ch := make(chan time.Time, 1)
+		ch <- time.Now()
+		return ch
+	}
+
+	embedded := false
+	for i := 0; i < 50 && !embedded; i++ {
+		eq.processChunk(context.Background(), chunkID)
+		mq.mu.Lock()
+		embedded = mq.markChunkEmbeddedCalls > 0
+		failedOut := mq.markChunkEmbedFailedCalls > 0
+		mq.mu.Unlock()
+		if embedded || failedOut {
+			break
+		}
+		select {
+		case <-eq.ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("chunk was not re-enqueued for retry")
+		}
+	}
+
+	if !embedded {
+		t.Fatal("chunk was never embedded after brief provider outage")
+	}
+	mq.mu.Lock()
+	if mq.insertEmbeddingCalls != 1 {
+		t.Errorf("InsertEmbedding calls = %d, want 1", mq.insertEmbeddingCalls)
+	}
+	if mq.markChunkEmbeddedCalls != 1 {
+		t.Errorf("MarkChunkEmbedded calls = %d, want 1", mq.markChunkEmbeddedCalls)
+	}
+	if mq.markChunkEmbedFailedCalls != 0 {
+		t.Errorf("MarkChunkEmbedFailed calls = %d, want 0", mq.markChunkEmbedFailedCalls)
+	}
+	mq.mu.Unlock()
+	if eq.pending.Load() != 0 {
+		t.Errorf("pending = %d, want 0", eq.pending.Load())
+	}
+}

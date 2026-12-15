@@ -32,7 +32,7 @@ const (
 	backoffMultiplier  = 1.5
 	backoffMax         = 30 * time.Second
 	rejectionThreshold = 50000
-	maxRetries         = 3
+	maxRetries         = 9
 	// defaultMaxEmbedChars is the fallback char budget when EmbeddingConfig.MaxChars
 	// is unset. SentencePiece tokenizes dense CSV/code at ~1 char/token, so 3000 chars
 	// stays well under nomic-embed-text's 2048-token limit (worst case ~2300 tokens).

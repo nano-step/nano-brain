@@ -27,7 +27,7 @@ Both providers implement `Embedder`. Ollama is local, no key required. VoyageAI 
 - Semaphore limits concurrent embed calls to `concurrency` (default 4).
 - Backpressure: enqueues rejected when pending backlog >= 50,000.
 - Embed timeout: 2 min per chunk. Content truncated to 3,000 chars (fits 2k-token model window).
-- Retry limit: 3; then `MarkChunkEmbedFailed`. Backoff: 5 s base, 1.5x multiplier, 30 s cap; waits only before the provider call and wakes on the first success.
+- Retry limit: 9; then `MarkChunkEmbedFailed`. Backoff: 5 s base, 1.5x multiplier, 30 s cap; waits only before the provider call and wakes on the first success.
 - FK violation on `InsertEmbedding` (chunk deleted mid-flight) is silently skipped.
 
 ## Config (`config.EmbeddingConfig`)
