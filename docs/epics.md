@@ -45,7 +45,7 @@ This document provides the complete epic and story breakdown for nano-brain-gree
 - FR-28: Storage limits enforced: `storage.max_file_size` (300KB), `storage.max_size` (10GB per workspace).
 - FR-29: Embedding provider configured via `embedding.provider` and `embedding.url`. Ollama needs running instance. VoyageAI needs `VOYAGE_API_KEY`.
 - FR-30: Embedding runs asynchronously in background goroutine. HTTP API and search remain available while embedding pending.
-- FR-31: Embedding goroutine uses adaptive backoff on errors: 60s start, 1.5× multiplier, 300s max.
+- FR-31: Embedding goroutine uses adaptive backoff on errors: 5s start, 1.5× multiplier, 30s max.
 - FR-32: Embedding concurrency configurable via `embedding.concurrency` (default 3).
 - FR-33: `POST /api/embed` triggers immediate embedding pass for up to 50 pending chunks. Returns `{embedded: N, remaining: M}`.
 - FR-34: `nano-brain embed [--force]` triggers embedding via CLI. `--force` re-embeds all chunks.
@@ -217,7 +217,7 @@ No UX Design document exists. This is a backend/CLI project with no graphical us
 | FR-9 | Epic 3 | POST /api/vsearch (vector only) |
 | FR-29 | Epic 3 | Embedding provider config (Ollama/VoyageAI) |
 | FR-30 | Epic 3 | Async embedding goroutine |
-| FR-31 | Epic 3 | Adaptive backoff (60s start, 1.5×, 300s max) |
+| FR-31 | Epic 3 | Adaptive backoff (5s start, 1.5×, 30s max) |
 | FR-32 | Epic 3 | Embedding concurrency config (default 3) |
 | FR-33 | Epic 3 | POST /api/embed (immediate pass, 50 chunks) |
 | FR-34 | Epic 3 | CLI embed [--force] |

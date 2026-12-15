@@ -50,7 +50,7 @@ Stories must be implemented in sequence: provider interface first, then the asyn
 
 - Given a chunk is inserted into PostgreSQL, when the embedding goroutine is running, then an embedding row appears in the `embeddings` table within one embedding cycle without any manual trigger.
 - Given the embedding goroutine is started after a restart with 50 un-embedded chunks in PostgreSQL, when it starts up, then it scans and enqueues those chunks without waiting for new writes.
-- Given the Ollama provider is unreachable, when the embedder goroutine encounters the error, then it backs off starting at 60 s, multiplying by 1.5 on each consecutive failure, capping at 300 s. On recovery it resets to the base interval (FR-31).
+- Given the Ollama provider is unreachable, when the embedder goroutine encounters the error, then it backs off starting at 5 s, multiplying by 1.5 on each consecutive failure, capping at 30 s. On recovery it resets to the base interval (FR-31).
 - Given `embedding.concurrency = 3`, when the goroutine is draining the queue, then at most 3 concurrent calls to the provider are made.
 - Given the server receives `SIGTERM`, when `errgroup.Wait()` is called, then the embedder goroutine finishes its current batch before exiting — it does not abandon partially embedded chunks.
 - Given the queue channel has 10,000 items, when one more chunk is produced, then the send is handled gracefully (see Story 3.3 for the 503 path — this story only ensures the channel size is enforced and the atomic counter reflects the PG backlog).
