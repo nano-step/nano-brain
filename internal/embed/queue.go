@@ -28,11 +28,11 @@ const (
 	scanBatchSize      = 1000
 	rescanInterval     = 5 * time.Minute
 	embedTimeout       = 2 * time.Minute
-	backoffBase        = 60 * time.Second
+	backoffBase        = 5 * time.Second
 	backoffMultiplier  = 1.5
-	backoffMax         = 300 * time.Second
+	backoffMax         = 30 * time.Second
 	rejectionThreshold = 50000
-	maxRetries         = 3
+	maxRetries         = 9
 	// defaultMaxEmbedChars is the fallback char budget when EmbeddingConfig.MaxChars
 	// is unset. SentencePiece tokenizes dense CSV/code at ~1 char/token, so 3000 chars
 	// stays well under nomic-embed-text's 2048-token limit (worst case ~2300 tokens).
@@ -52,20 +52,22 @@ type QueueQuerier interface {
 }
 
 type Queue struct {
-	ch          chan uuid.UUID
-	embedder    Embedder
-	queries     QueueQuerier
-	logger      zerolog.Logger
-	provider    string
-	model       string
-	concurrency int
-	maxChars    int
-	backoff     backoffState
-	mu          sync.Mutex
-	pending        atomic.Int64
-	inflight       sync.Map
-	retries        map[uuid.UUID]int
-	retriesMu      sync.Mutex
+	ch              chan uuid.UUID
+	embedder        Embedder
+	queries         QueueQuerier
+	logger          zerolog.Logger
+	provider        string
+	model           string
+	concurrency     int
+	maxChars        int
+	backoff         backoffState
+	recovered       chan struct{}
+	after           func(time.Duration) <-chan time.Time
+	mu              sync.Mutex
+	pending         atomic.Int64
+	inflight        sync.Map
+	retries         map[uuid.UUID]int
+	retriesMu       sync.Mutex
 	lastCapacityLog time.Time
 	pub             eventbus.Publisher
 	lastPubTime     time.Time
@@ -89,6 +91,8 @@ func NewQueue(embedder Embedder, queries QueueQuerier, logger zerolog.Logger, pr
 		concurrency: concurrency,
 		maxChars:    defaultMaxEmbedChars,
 		backoff:     backoffState{current: 0},
+		recovered:   make(chan struct{}),
+		after:       time.After,
 		retries:     make(map[uuid.UUID]int),
 	}
 }
@@ -277,21 +281,6 @@ func (q *Queue) processChunk(ctx context.Context, chunkID uuid.UUID) {
 		return
 	}
 
-	q.mu.Lock()
-	delay := q.backoff.current
-	q.mu.Unlock()
-
-	if delay > 0 {
-		jitter := time.Duration(rand.Int63n(int64(delay / 4)))
-		delay += jitter
-		select {
-		case <-ctx.Done():
-			q.pending.Add(-1)
-			return
-		case <-time.After(delay):
-		}
-	}
-
 	chunk, err := q.queries.GetChunkByID(ctx, chunkID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -316,13 +305,29 @@ func (q *Queue) processChunk(ctx context.Context, chunkID uuid.UUID) {
 		}); cacheErr == nil {
 			q.pending.Add(-1)
 			q.clearRetries(chunkID)
-			q.resetBackoff()
 			q.publishStatus()
 			q.logger.Debug().
 				Str("chunk_id", chunkID.String()).
 				Str("file", chunk.SourcePath).
 				Msg("reused cached blob embedding")
 			return
+		}
+	}
+
+	q.mu.Lock()
+	delay := q.backoff.current
+	recovered := q.recovered
+	q.mu.Unlock()
+
+	if delay > 0 {
+		jitter := time.Duration(rand.Int63n(int64(delay / 4)))
+		delay += jitter
+		select {
+		case <-ctx.Done():
+			q.pending.Add(-1)
+			return
+		case <-recovered:
+		case <-q.after(delay):
 		}
 	}
 
@@ -426,6 +431,11 @@ func (q *Queue) increaseBackoff() {
 func (q *Queue) resetBackoff() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.backoff.current == 0 {
+		return
+	}
+	close(q.recovered)
+	q.recovered = make(chan struct{})
 	q.backoff.current = 0
 }
 
