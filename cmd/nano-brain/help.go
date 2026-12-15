@@ -113,7 +113,9 @@ Flags:
 		"vsearch": stub("vsearch"),
 		"write": {valueFlags: "--tags --collection --workspace", print: helpText(`Usage: nano-brain write "<content>" --workspace <hash> [--tags tag1,tag2] [--collection name] [--json]
 
-Write a document.`)},
+Write a document. Put content that looks like a flag after --, as the last argument:
+  nano-brain write --workspace <hash> -- -h
+  nano-brain write --workspace <hash> -- --help`)},
 		"harvest": {print: helpText("Usage: nano-brain harvest [--json]\n\nTrigger session harvesting.")},
 		"reindex": {valueFlags: "--root --workspace", print: helpText(`Usage: nano-brain reindex --root <path> [--workspace <hash>] [--force-wipe] [--json]
 
@@ -184,8 +186,12 @@ Run 'nano-brain help collection <subcommand>' for flags.`)},
 		"docker stop":   docker("stop", "Stop the Docker Compose stack."),
 		"docker status": docker("status", "Show Docker Compose status."),
 
-		"auth":       {group: true, print: helpText("Usage: nano-brain auth <hash|token>\n\nManage auth credentials.")},
-		"auth hash":  {print: helpText("Usage: nano-brain auth hash <password>\n\nPrint the bcrypt hash of a password.")},
+		"auth": {group: true, print: helpText("Usage: nano-brain auth <hash|token>\n\nManage auth credentials.")},
+		"auth hash": {print: helpText(`Usage: nano-brain auth hash [--] <password>
+
+Print the bcrypt hash of a password. Put a password that looks like a flag after --:
+  nano-brain auth hash -- -h
+  nano-brain auth hash -- --help`)},
 		"auth token": {print: helpText("Usage: nano-brain auth token\n\nGenerate a random API token.")},
 
 		"bench": {group: true, print: func() { printBenchHelp(os.Stdout) }},

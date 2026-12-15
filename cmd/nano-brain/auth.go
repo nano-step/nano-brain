@@ -27,8 +27,12 @@ func runAuthCmd(args []string) {
 }
 
 func runAuthHash(args []string) {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: nano-brain auth hash <password>")
+	// "--" marks the next argument as literal; a lone "--" is itself the password.
+	if len(args) > 1 && args[0] == "--" {
+		args = args[1:]
+	}
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "Usage: nano-brain auth hash [--] <password>")
 		os.Exit(1)
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(args[0]), 10)

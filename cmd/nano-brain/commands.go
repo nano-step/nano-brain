@@ -190,6 +190,13 @@ func runWriteCmd(args []string) {
 			workspace = args[i]
 		case "--json":
 			jsonFlag = true
+		case "--":
+			if content != "" || i+2 != len(args) {
+				fmt.Fprintln(os.Stderr, "-- must be followed by the content only")
+				os.Exit(1)
+			}
+			i++
+			content = args[i]
 		default:
 			if strings.HasPrefix(args[i], "--") {
 				fmt.Fprintf(os.Stderr, "unknown flag: %s\n", args[i])
