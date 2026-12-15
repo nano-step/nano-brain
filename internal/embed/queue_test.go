@@ -18,9 +18,9 @@ import (
 )
 
 type mockEmbedder struct {
-	mu       sync.Mutex
-	embedFn  func(ctx context.Context, text string) ([]float32, error)
-	calls    int
+	mu      sync.Mutex
+	embedFn func(ctx context.Context, text string) ([]float32, error)
+	calls   int
 }
 
 type mockPublisher struct {
@@ -50,16 +50,16 @@ func (m *mockEmbedder) callCount() int {
 }
 
 type mockQuerier struct {
-	mu                                    sync.Mutex
-	getChunkByIDFn                        func(ctx context.Context, id uuid.UUID) (sqlc.GetChunkByIDRow, error)
-	getPendingChunksAllWorkspacesFn       func(ctx context.Context, limit int32) ([]uuid.UUID, error)
-	getFailedChunksAllWorkspacesFn        func(ctx context.Context, limit int32) ([]uuid.UUID, error)
-	insertEmbeddingFn                     func(ctx context.Context, arg sqlc.InsertEmbeddingParams) (sqlc.Embedding, error)
-	markChunkEmbeddedFn                   func(ctx context.Context, arg sqlc.MarkChunkEmbeddedParams) error
-	markChunkEmbedFailedFn                func(ctx context.Context, arg sqlc.MarkChunkEmbedFailedParams) error
-	insertEmbeddingCalls                  int
-	markChunkEmbeddedCalls                int
-	markChunkEmbedFailedCalls             int
+	mu                              sync.Mutex
+	getChunkByIDFn                  func(ctx context.Context, id uuid.UUID) (sqlc.GetChunkByIDRow, error)
+	getPendingChunksAllWorkspacesFn func(ctx context.Context, limit int32) ([]uuid.UUID, error)
+	getFailedChunksAllWorkspacesFn  func(ctx context.Context, limit int32) ([]uuid.UUID, error)
+	insertEmbeddingFn               func(ctx context.Context, arg sqlc.InsertEmbeddingParams) (sqlc.Embedding, error)
+	markChunkEmbeddedFn             func(ctx context.Context, arg sqlc.MarkChunkEmbeddedParams) error
+	markChunkEmbedFailedFn          func(ctx context.Context, arg sqlc.MarkChunkEmbedFailedParams) error
+	insertEmbeddingCalls            int
+	markChunkEmbeddedCalls          int
+	markChunkEmbedFailedCalls       int
 }
 
 func (m *mockQuerier) GetChunkByID(ctx context.Context, id uuid.UUID) (sqlc.GetChunkByIDRow, error) {
@@ -1206,5 +1206,219 @@ func TestForceEnqueue_BypassesInflight(t *testing.T) {
 	// Verify pending count is 2
 	if p := eq.pending.Load(); p != 2 {
 		t.Errorf("pending = %d, want 2", p)
+	}
+}
+
+type cacheReuseQuerier struct {
+	*mockQuerier
+	reuseFn func(ctx context.Context, arg sqlc.ReuseEmbeddingIfCachedParams) (uuid.UUID, error)
+}
+
+func (m *cacheReuseQuerier) ReuseEmbeddingIfCached(ctx context.Context, arg sqlc.ReuseEmbeddingIfCachedParams) (uuid.UUID, error) {
+	if m.reuseFn != nil {
+		return m.reuseFn(ctx, arg)
+	}
+	return arg.ChunkID, nil
+}
+
+func neverAfter(calls *int) func(time.Duration) <-chan time.Time {
+	return func(time.Duration) <-chan time.Time {
+		*calls++
+		return make(chan time.Time)
+	}
+}
+
+func waitProcessChunk(eq *Queue, chunkID uuid.UUID) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		eq.processChunk(context.Background(), chunkID)
+		close(done)
+	}()
+	return done
+}
+
+func TestProcessChunk_MissingChunkSkipsProviderBackoff(t *testing.T) {
+	chunkID := uuid.New()
+	me := &mockEmbedder{}
+	mq := &mockQuerier{
+		getChunkByIDFn: func(context.Context, uuid.UUID) (sqlc.GetChunkByIDRow, error) {
+			return sqlc.GetChunkByIDRow{}, sql.ErrNoRows
+		},
+	}
+	eq := newTestQueue(me, mq)
+	eq.pending.Store(1)
+	eq.backoff.current = backoffMax
+	afterCalls := 0
+	eq.after = neverAfter(&afterCalls)
+
+	done := waitProcessChunk(eq, chunkID)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("processChunk did not return for missing chunk")
+	}
+	if got := eq.pending.Load(); got != 0 {
+		t.Errorf("pending = %d, want 0", got)
+	}
+	if got := me.callCount(); got != 0 {
+		t.Errorf("embed calls = %d, want 0", got)
+	}
+	if afterCalls != 0 {
+		t.Errorf("after calls = %d, want 0", afterCalls)
+	}
+}
+
+func TestProcessChunk_CachedChunkSkipsProviderBackoff(t *testing.T) {
+	chunkID := uuid.New()
+	me := &mockEmbedder{}
+	mq := &cacheReuseQuerier{mockQuerier: &mockQuerier{}}
+	eq := newTestQueue(me, mq)
+	eq.pending.Store(1)
+	eq.backoff.current = backoffMax
+	afterCalls := 0
+	eq.after = neverAfter(&afterCalls)
+
+	done := waitProcessChunk(eq, chunkID)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("processChunk did not return for cached chunk")
+	}
+	if got := me.callCount(); got != 0 {
+		t.Errorf("embed calls = %d, want 0", got)
+	}
+	if afterCalls != 0 {
+		t.Errorf("after calls = %d, want 0", afterCalls)
+	}
+}
+
+func TestProcessChunk_BackoffWakesOnProviderRecovery(t *testing.T) {
+	chunkID := uuid.New()
+	me := &mockEmbedder{}
+	mq := &mockQuerier{}
+	eq := newTestQueue(me, mq)
+	eq.pending.Store(1)
+	eq.backoff.current = backoffMax
+	afterInvoked := make(chan struct{})
+	var invokeOnce sync.Once
+	eq.after = func(time.Duration) <-chan time.Time {
+		invokeOnce.Do(func() { close(afterInvoked) })
+		return make(chan time.Time)
+	}
+
+	done := waitProcessChunk(eq, chunkID)
+	select {
+	case <-afterInvoked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("processChunk did not enter provider backoff wait")
+	}
+	if got := me.callCount(); got != 0 {
+		t.Fatalf("embed calls before recovery = %d, want 0", got)
+	}
+	eq.resetBackoff()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("processChunk did not wake after provider recovery")
+	}
+	if got := me.callCount(); got != 1 {
+		t.Errorf("embed calls = %d, want 1", got)
+	}
+	mq.mu.Lock()
+	markCalls := mq.markChunkEmbeddedCalls
+	mq.mu.Unlock()
+	if markCalls != 1 {
+		t.Errorf("MarkChunkEmbedded calls = %d, want 1", markCalls)
+	}
+	if got := eq.pending.Load(); got != 0 {
+		t.Errorf("pending = %d, want 0", got)
+	}
+}
+
+func TestProcessChunk_BackoffTimerGatesProvider(t *testing.T) {
+	chunkID := uuid.New()
+	me := &mockEmbedder{}
+	mq := &mockQuerier{}
+	eq := newTestQueue(me, mq)
+	eq.pending.Store(1)
+	eq.backoff.current = backoffMax
+	timer := make(chan time.Time)
+	afterInvoked := make(chan struct{})
+	var invokeOnce sync.Once
+	eq.after = func(time.Duration) <-chan time.Time {
+		invokeOnce.Do(func() { close(afterInvoked) })
+		return timer
+	}
+
+	done := waitProcessChunk(eq, chunkID)
+	select {
+	case <-afterInvoked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("processChunk did not enter provider backoff wait")
+	}
+	if got := me.callCount(); got != 0 {
+		t.Fatalf("embed calls before timer = %d, want 0", got)
+	}
+	close(timer)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("processChunk did not finish after backoff timer")
+	}
+	if got := me.callCount(); got != 1 {
+		t.Errorf("embed calls = %d, want 1", got)
+	}
+}
+
+func TestQueue_ResetBackoffClosesRecoveredOnlyWhenBackedOff(t *testing.T) {
+	eq := newTestQueue(&mockEmbedder{}, &mockQuerier{})
+	initial := eq.recovered
+	eq.resetBackoff()
+	if eq.recovered != initial {
+		t.Fatal("resetBackoff with zero backoff replaced recovered channel")
+	}
+	select {
+	case <-initial:
+		t.Fatal("resetBackoff with zero backoff closed recovered channel")
+	default:
+	}
+
+	eq.increaseBackoff()
+	eq.resetBackoff()
+	select {
+	case <-initial:
+	default:
+		t.Fatal("resetBackoff did not close recovered channel while backed off")
+	}
+	if eq.recovered == initial {
+		t.Fatal("resetBackoff did not install a fresh recovered channel")
+	}
+	select {
+	case <-eq.recovered:
+		t.Fatal("new recovered channel is closed")
+	default:
+	}
+}
+
+func TestProcessChunk_CacheHitDoesNotResetProviderBackoff(t *testing.T) {
+	chunkID := uuid.New()
+	mq := &cacheReuseQuerier{mockQuerier: &mockQuerier{}}
+	eq := newTestQueue(&mockEmbedder{}, mq)
+	eq.pending.Store(1)
+	eq.backoff.current = backoffMax
+	recovered := eq.recovered
+
+	eq.processChunk(context.Background(), chunkID)
+
+	if eq.backoff.current != backoffMax {
+		t.Errorf("backoff = %v, want %v after cache hit", eq.backoff.current, backoffMax)
+	}
+	select {
+	case <-recovered:
+		t.Error("cache hit closed recovered channel")
+	default:
+	}
+	if eq.recovered != recovered {
+		t.Error("cache hit replaced recovered channel")
 	}
 }
