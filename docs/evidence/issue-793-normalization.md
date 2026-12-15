@@ -12,7 +12,7 @@ PostgreSQL 17.10, isolated `nanobrain_test` schema, `work_mem = 4MB`.
 The old lookup on 674,000 UUID pairs showed `SubPlan 1` with an inner
 sequential scan in EXPLAIN. We did not run that plan to completion.
 
-Migration 00030 Up SQL took 14.159 seconds on a synthetic v29 fixture
+Migration 00030 Up SQL took 19.215 seconds on the final synthetic v29 run
 with 674,000 documents and 1,000 distinct contents. All 674,000 documents
 were visible through the view, with 67,400 predecessor links and 606,600
 null links. There were zero mismatches in IDs, paths, contents or links.
@@ -36,7 +36,10 @@ Independent static review found no blocking migration or test issues.
 ## Upgrade considerations
 
 Use a maintenance window for writes. The migration blocks writers before
-reading source rows. Existing long transactions can delay the exclusive
-lock at cutover, and new reads can queue behind it. Leave disk space for
+reading source rows. At cutover, partial lock upgrades are released
+before retrying so that a reader can finish in a different table order.
+The retry budget is the session's positive `lock_timeout`, or five seconds
+when disabled. If it expires the upgrade rolls back. Drain long transactions
+before retrying and allow enough time for active readers. Leave disk space for
 both schemas, indexes and temporary sorts. Server logs show `00030:`
 phase notices. No database-wide memory settings are changed.

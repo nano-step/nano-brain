@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -130,6 +131,73 @@ func TestMigration00030_BackfillAllowsReadersButBlocksWriters(t *testing.T) {
 				t.Fatalf("expected writer lock conflict, got %v", err)
 			}
 		})
+	}
+}
+
+func TestMigration00030_CutoverLetsReaderFinish(t *testing.T) {
+	pool, db, _ := setupMigration00030(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	reader, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Rollback(context.Background())
+	if _, err := reader.Exec(ctx, "SELECT * FROM documents LIMIT 1"); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		done <- goose.UpToContext(ctx, db, ".", 30)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// Observe cutover from outside the reader's transaction so each poll gets
+	// fresh statistics. The old DROP waits on documents while holding chunks;
+	// the retry loop sleeps with its partial lock upgrades rolled back.
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("migration ended before reader released documents: %v", err)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for cutover")
+		case <-ticker.C:
+		}
+		var waiting bool
+		if err := pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_stat_activity a JOIN pg_locks l USING (pid)
+				WHERE l.relation = 'documents'::regclass
+				  AND l.mode = 'ShareRowExclusiveLock' AND l.granted
+				  AND a.datname = current_database()
+				  AND a.wait_event IN ('PgSleep', 'relation')
+			)
+		`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+	}
+
+	if _, err := reader.Exec(ctx, "SET LOCAL lock_timeout = '500ms'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.Exec(ctx, "SELECT * FROM chunks LIMIT 1"); err != nil {
+		t.Fatalf("reader blocked on chunks during cutover: %v", err)
+	}
+	if err := reader.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("cutover after reader committed: %v", err)
 	}
 }
 

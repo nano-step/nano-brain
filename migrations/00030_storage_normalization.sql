@@ -393,12 +393,31 @@ CREATE INDEX _new_idx_graph_edges_file ON _new_graph_edges (workspace_id, source
 
 -- +goose StatementBegin
 DO $$
+DECLARE
+    -- NOWAIT bypasses lock_timeout and deadlock detection. Bound retries even
+    -- when unset: a reader may itself be waiting to upgrade to a writer.
+    deadline timestamptz := clock_timestamp() + COALESCE(
+        NULLIF(current_setting('lock_timeout')::interval, interval '0'), interval '5 seconds');
 BEGIN
     RAISE NOTICE '00030: switching to normalized tables';
+    LOOP
+        BEGIN
+            -- DROP also locks workspaces to remove the legacy FK triggers.
+            LOCK TABLE chunk_entities, embeddings, chunks, documents, graph_edges, workspaces
+                IN ACCESS EXCLUSIVE MODE NOWAIT;
+            EXIT;
+        EXCEPTION WHEN lock_not_available THEN
+            -- Subtransaction rollback releases partial upgrades, not the
+            -- outer writer barriers. Readers can finish in any table order.
+            IF clock_timestamp() >= deadline THEN
+                RAISE;
+            END IF;
+        END;
+        PERFORM pg_sleep(LEAST(0.05, EXTRACT(EPOCH FROM deadline - clock_timestamp())));
+    END LOOP;
 END $$;
 -- +goose StatementEnd
 
--- First exclusive locks on the legacy tables. DROP removes their triggers.
 DROP TABLE chunk_entities, embeddings, chunks, documents, graph_edges;
 ALTER TABLE _new_documents RENAME TO documents;
 ALTER TABLE _new_chunks RENAME TO chunks;
