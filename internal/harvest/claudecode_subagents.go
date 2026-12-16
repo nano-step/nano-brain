@@ -84,12 +84,12 @@ func (h *ClaudeCodeHarvester) inheritClaudeParentCwds(child, parent []claudeCode
 		if child[i].Cwd != "" {
 			continue
 		}
-		cwd := "unattributed"
+		cwd := claudeUnattributedCwd
 		if unique != "" && unique != "?" {
 			cwd = uniqueCwd
 		}
 		if cwd == "" {
-			cwd = "unattributed"
+			cwd = claudeUnattributedCwd
 		}
 		child[i].Cwd = cwd
 	}

@@ -267,9 +267,14 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 		}
 	}
 
-	msgs, parseErr := parseJSONLFile(sessionFile)
+	msgs, parseErr := parseClaudeTranscript(sessionFile)
 	if parseErr != nil {
 		return harvestTally{}, fmt.Errorf("parse JSONL: %w", parseErr)
+	}
+	for _, msg := range msgs {
+		if msg.malformed {
+			h.logger.Warn().Str("file", sessionFile).Int("line", msg.line).Msg("malformed transcript line becomes an unattributed boundary")
+		}
 	}
 
 	if len(msgs) == 0 {
@@ -569,21 +574,36 @@ func (h *ClaudeCodeHarvester) skipIfOwnersPresent(ctx context.Context, owners []
 // planClaudeOwners); a record is persisted only to the workspace it
 // attributes to.
 func (h *ClaudeCodeHarvester) planOwners(sessionID string, msgs []claudeCodeMessage) []claudeOwnerPlan {
-	if len(msgs) == 0 {
+	var real []claudeCodeMessage
+	hasPlaceholder := false
+	for _, m := range msgs {
+		if m.malformed {
+			hasPlaceholder = true
+			continue
+		}
+		real = append(real, m)
+	}
+	if len(real) == 0 {
 		return nil
 	}
-	whole := []claudeOwnerPlan{{workspace: h.workspace, msgs: msgs}}
+	whole := []claudeOwnerPlan{{workspace: h.workspace, msgs: real}}
 	if h.workspacePath == "" {
 		return whole
 	}
 	hasCwd := false
-	for i := range msgs {
-		if msgs[i].Cwd != "" {
+	for i := range real {
+		if real[i].Cwd != "" {
 			hasCwd = true
 			break
 		}
 	}
 	if !hasCwd {
+		if hasPlaceholder {
+			h.logger.Warn().
+				Str("session", sessionID).
+				Msg("skipping session: malformed transcript lines and no record carries a cwd")
+			return nil
+		}
 		if h.failClosedWithoutCwd {
 			h.logger.Warn().
 				Str("session", sessionID).
@@ -927,6 +947,8 @@ type claudeCodeMessage struct {
 
 	// line is the 1-based transcript line the record was parsed from.
 	line int
+	// malformed marks a placeholder for a line that failed to parse.
+	malformed bool
 	// gapBefore marks the first kept record of a segment that does not follow
 	// the previous kept record directly.
 	gapBefore bool
@@ -1008,24 +1030,46 @@ func (m *claudeCodeMessage) extractText() string {
 	return b.String()
 }
 
+// claudeUnattributedCwd is the sentinel relative cwd that attributes to no
+// workspace.
+const claudeUnattributedCwd = "unattributed"
+
+type claudeParseMode int
+
+const (
+	// parseLenient skips malformed lines.
+	parseLenient claudeParseMode = iota
+	// parseBoundaries turns a malformed complete line into an unattributed
+	// placeholder that acts as a segment boundary.
+	parseBoundaries
+	// parseStrict fails on any malformed line.
+	parseStrict
+)
+
+// parseClaudeTranscript reads a transcript for harvest attribution: malformed
+// complete lines become unattributed boundary placeholders.
+func parseClaudeTranscript(path string) ([]claudeCodeMessage, error) {
+	return parseClaudeJSONL(path, parseBoundaries)
+}
+
 // parseJSONLFile reads a Claude Code JSONL session file and returns the messages.
 // Invalid lines are skipped with no error (log + continue pattern).
 func parseJSONLFile(path string) ([]claudeCodeMessage, error) {
-	return parseClaudeJSONL(path, false)
+	return parseClaudeJSONL(path, parseLenient)
 }
 
 func parseClaudeParentStrict(path string) ([]claudeCodeMessage, error) {
-	return parseClaudeJSONL(path, true)
+	return parseClaudeJSONL(path, parseStrict)
 }
 
-func parseClaudeJSONL(path string, strict bool) ([]claudeCodeMessage, error) {
+func parseClaudeJSONL(path string, mode claudeParseMode) ([]claudeCodeMessage, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 	var parentInfo os.FileInfo
-	if strict {
+	if mode == parseStrict {
 		info, err := f.Stat()
 		if err != nil {
 			return nil, fmt.Errorf("stat parent JSONL: %w", err)
@@ -1047,6 +1091,7 @@ func parseClaudeJSONL(path string, strict bool) ([]claudeCodeMessage, error) {
 	scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024) // 10MB max line
 
 	lineNo := 0
+	pendingLine := 0
 	for scanner.Scan() {
 		lineNo++
 		line := scanner.Bytes()
@@ -1054,15 +1099,23 @@ func parseClaudeJSONL(path string, strict bool) ([]claudeCodeMessage, error) {
 			continue
 		}
 		var msg claudeCodeMessage
-		if err := json.Unmarshal(line, &msg); err != nil {
-			if strict {
-				return nil, fmt.Errorf("invalid parent JSONL line %d: %w", lineNo, err)
+		unmarshalErr := json.Unmarshal(line, &msg)
+		if mode == parseStrict {
+			if unmarshalErr != nil {
+				return nil, fmt.Errorf("invalid parent JSONL line %d: %w", lineNo, unmarshalErr)
 			}
-			continue // skip invalid lines
-		}
-		if msg.Type == "" {
-			if strict {
+			if msg.Type == "" {
 				return nil, fmt.Errorf("invalid parent JSONL line %d: missing type", lineNo)
+			}
+		}
+		if mode == parseBoundaries && pendingLine > 0 {
+			// A non-blank line proves the previous failure was complete.
+			msgs = append(msgs, claudeCodeMessage{Cwd: claudeUnattributedCwd, line: pendingLine, malformed: true})
+			pendingLine = 0
+		}
+		if unmarshalErr != nil || msg.Type == "" {
+			if mode == parseBoundaries {
+				pendingLine = lineNo
 			}
 			continue
 		}
@@ -1073,7 +1126,10 @@ func parseClaudeJSONL(path string, strict bool) ([]claudeCodeMessage, error) {
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan JSONL: %w", err)
 	}
-	if strict {
+	if mode == parseBoundaries && pendingLine > 0 && fileEndsWithNewline(f) {
+		msgs = append(msgs, claudeCodeMessage{Cwd: claudeUnattributedCwd, line: pendingLine, malformed: true})
+	}
+	if mode == parseStrict {
 		info, err := f.Stat()
 		if err != nil {
 			return nil, fmt.Errorf("restat parent JSONL: %w", err)
@@ -1084,6 +1140,20 @@ func parseClaudeJSONL(path string, strict bool) ([]claudeCodeMessage, error) {
 	}
 
 	return msgs, nil
+}
+
+// fileEndsWithNewline reports whether the file's last byte is a newline. A
+// stat or read error, or an empty file, counts as unterminated.
+func fileEndsWithNewline(f *os.File) bool {
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return false
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+		return false
+	}
+	return last[0] == '\n'
 }
 
 // renderClaudeCodeMarkdown renders Claude Code messages into a markdown document.
