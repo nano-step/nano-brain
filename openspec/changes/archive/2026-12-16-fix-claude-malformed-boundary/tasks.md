@@ -29,5 +29,5 @@
 
 - [x] 3.1 `internal/harvest/AGENTS.md`: malformed-line rule
 - [x] 3.2 gofmt, vet, build, `-race -count=3 ./internal/harvest/`, short suite, integration suite, `git diff --check`
-- [ ] 3.3 E2E old vs new on `nanobrain_test`/`:3199`
-- [ ] 3.4 `openspec archive fix-claude-malformed-boundary -y` and validate
+- [x] 3.3 E2E old vs new on `nanobrain_test`/`:3199`
+- [x] 3.4 `openspec archive fix-claude-malformed-boundary -y` and validate
