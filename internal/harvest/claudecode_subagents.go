@@ -80,16 +80,26 @@ func (h *ClaudeCodeHarvester) inheritClaudeParentCwds(child, parent []claudeCode
 	if len(parent) == 0 {
 		unique = "?"
 	}
+	blocked := false
 	for i := range child {
-		if child[i].Cwd != "" {
+		if child[i].malformed {
+			// A child placeholder is a boundary: cwd-less records after it
+			// must not inherit the parent's cwd.
+			blocked = true
 			continue
 		}
-		cwd := "unattributed"
-		if unique != "" && unique != "?" {
+		if child[i].Cwd != "" {
+			if child[i].Cwd != claudeUnattributedCwd {
+				blocked = false
+			}
+			continue
+		}
+		cwd := claudeUnattributedCwd
+		if !blocked && unique != "" && unique != "?" {
 			cwd = uniqueCwd
 		}
 		if cwd == "" {
-			cwd = "unattributed"
+			cwd = claudeUnattributedCwd
 		}
 		child[i].Cwd = cwd
 	}
