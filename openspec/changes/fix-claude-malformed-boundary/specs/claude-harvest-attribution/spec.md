@@ -16,8 +16,8 @@ When the Claude/CCS harvester parses a transcript for attribution, a complete li
 - **THEN** those leading records are not persisted to any workspace
 
 #### Scenario: Trailing incomplete line
-- **WHEN** the last line of a transcript has no terminating newline and is not valid JSON
-- **THEN** it is not a placeholder and not a boundary, and the transcript is parsed again once its size or modification time changes
+- **WHEN** the last line of a transcript has no terminating newline when it is read and is not valid JSON
+- **THEN** it is not a placeholder and not a boundary, even if a newline is appended after it was read, and the transcript is parsed again once its size or modification time changes
 
 #### Scenario: Valid unterminated last line
 - **WHEN** the last line of a transcript has no terminating newline and is valid JSON with a `type`
@@ -25,11 +25,15 @@ When the Claude/CCS harvester parses a transcript for attribution, a complete li
 
 #### Scenario: Only placeholders remain
 - **WHEN** every non-blank line of a transcript is malformed
-- **THEN** nothing is persisted for it
+- **THEN** nothing is persisted for it and every document already stored under its session id, including one stored from another copy, is left unchanged
 
 #### Scenario: Placeholder without any real cwd
 - **WHEN** no record of a transcript carries a cwd and at least one line is malformed
-- **THEN** nothing new is persisted for it and a whole document already stored for it is left unchanged
+- **THEN** nothing new is persisted for it and every document already stored under its session id is left unchanged
+
+#### Scenario: Subagent child after a malformed line
+- **WHEN** a subagent child has a malformed line followed by records without a cwd and its parent belongs to one workspace
+- **THEN** those records do not inherit the parent's cwd until a later child record carries a cwd
 
 #### Scenario: Message count excludes placeholders
 - **WHEN** a transcript with a malformed line is persisted whole

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -296,7 +297,16 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 			msgs = h.inheritClaudeParentCwds(msgs, parent)
 		}
 	}
-	plans := h.planOwners(sessionID, msgs)
+	plans, undecided := h.planOwners(sessionID, msgs)
+	if undecided {
+		// Ownership cannot be decided (every line malformed, or a placeholder
+		// may have eaten the only cwd): write nothing, delete nothing, and do
+		// not parse this version of the file again.
+		if cacheable && h.workspacePath != "" {
+			h.processed.record(sessionFile, stamp, nil)
+		}
+		return harvestTally{skipped: 1}, nil
+	}
 	for i := range plans {
 		plans[i].parentID, plans[i].agentID = parentID, agentID
 	}
@@ -573,7 +583,7 @@ func (h *ClaudeCodeHarvester) skipIfOwnersPresent(ctx context.Context, owners []
 // Otherwise every record is attributed through its cwd (see
 // planClaudeOwners); a record is persisted only to the workspace it
 // attributes to.
-func (h *ClaudeCodeHarvester) planOwners(sessionID string, msgs []claudeCodeMessage) []claudeOwnerPlan {
+func (h *ClaudeCodeHarvester) planOwners(sessionID string, msgs []claudeCodeMessage) ([]claudeOwnerPlan, bool) {
 	var real []claudeCodeMessage
 	hasPlaceholder := false
 	for _, m := range msgs {
@@ -584,11 +594,11 @@ func (h *ClaudeCodeHarvester) planOwners(sessionID string, msgs []claudeCodeMess
 		real = append(real, m)
 	}
 	if len(real) == 0 {
-		return nil
+		return nil, true
 	}
 	whole := []claudeOwnerPlan{{workspace: h.workspace, msgs: real}}
 	if h.workspacePath == "" {
-		return whole
+		return whole, false
 	}
 	hasCwd := false
 	for i := range real {
@@ -602,15 +612,15 @@ func (h *ClaudeCodeHarvester) planOwners(sessionID string, msgs []claudeCodeMess
 			h.logger.Warn().
 				Str("session", sessionID).
 				Msg("skipping session: malformed transcript lines and no record carries a cwd")
-			return nil
+			return nil, true
 		}
 		if h.failClosedWithoutCwd {
 			h.logger.Warn().
 				Str("session", sessionID).
 				Msg("skipping cwd-less session in ambiguous encoded workspace leaf")
-			return nil
+			return nil, false
 		}
-		return whole
+		return whole, false
 	}
 
 	attributor := h.attributor
@@ -633,7 +643,7 @@ func (h *ClaudeCodeHarvester) planOwners(sessionID string, msgs []claudeCodeMess
 		Int("records_kept", kept).
 		Int("records_dropped", len(msgs)-kept).
 		Msg("attributed transcript records by cwd")
-	return plans
+	return plans, false
 }
 
 // sessionAlreadyHarvested reports whether a summary document already exists
@@ -1086,14 +1096,46 @@ func parseClaudeJSONL(path string, mode claudeParseMode) ([]claudeCodeMessage, e
 		}
 	}
 
+	msgs, err := scanClaudeJSONL(f, mode)
+	if err != nil {
+		return nil, err
+	}
+	if mode == parseStrict {
+		info, err := f.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("restat parent JSONL: %w", err)
+		}
+		if info.Size() != parentInfo.Size() || !info.ModTime().Equal(parentInfo.ModTime()) {
+			return nil, fmt.Errorf("parent JSONL changed while parsing")
+		}
+	}
+
+	return msgs, nil
+}
+
+// scanClaudeJSONL scans JSONL records from r. Whether a trailing failed line
+// was complete is decided from the bytes read, never from a second look at the
+// file: the split func records for every token whether its advance included
+// the terminating newline.
+func scanClaudeJSONL(r io.Reader, mode claudeParseMode) ([]claudeCodeMessage, error) {
 	var msgs []claudeCodeMessage
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024) // 10MB max line
+	terminated := false
+	scanner.Split(func(data []byte, atEOF bool) (advance int, token []byte, err error) {
+		advance, token, err = bufio.ScanLines(data, atEOF)
+		if token != nil {
+			terminated = advance > 0 && data[advance-1] == '\n'
+		}
+		return advance, token, err
+	})
 
 	lineNo := 0
 	pendingLine := 0
+	pendingTerminated := false
 	for scanner.Scan() {
 		lineNo++
+		lineTerminated := terminated
 		line := scanner.Bytes()
 		if len(line) == 0 {
 			continue
@@ -1116,6 +1158,7 @@ func parseClaudeJSONL(path string, mode claudeParseMode) ([]claudeCodeMessage, e
 		if unmarshalErr != nil || msg.Type == "" {
 			if mode == parseBoundaries {
 				pendingLine = lineNo
+				pendingTerminated = lineTerminated
 			}
 			continue
 		}
@@ -1126,34 +1169,10 @@ func parseClaudeJSONL(path string, mode claudeParseMode) ([]claudeCodeMessage, e
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan JSONL: %w", err)
 	}
-	if mode == parseBoundaries && pendingLine > 0 && fileEndsWithNewline(f) {
+	if mode == parseBoundaries && pendingLine > 0 && pendingTerminated {
 		msgs = append(msgs, claudeCodeMessage{Cwd: claudeUnattributedCwd, line: pendingLine, malformed: true})
 	}
-	if mode == parseStrict {
-		info, err := f.Stat()
-		if err != nil {
-			return nil, fmt.Errorf("restat parent JSONL: %w", err)
-		}
-		if info.Size() != parentInfo.Size() || !info.ModTime().Equal(parentInfo.ModTime()) {
-			return nil, fmt.Errorf("parent JSONL changed while parsing")
-		}
-	}
-
 	return msgs, nil
-}
-
-// fileEndsWithNewline reports whether the file's last byte is a newline. A
-// stat or read error, or an empty file, counts as unterminated.
-func fileEndsWithNewline(f *os.File) bool {
-	info, err := f.Stat()
-	if err != nil || info.Size() == 0 {
-		return false
-	}
-	var last [1]byte
-	if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
-		return false
-	}
-	return last[0] == '\n'
 }
 
 // renderClaudeCodeMarkdown renders Claude Code messages into a markdown document.

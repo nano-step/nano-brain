@@ -2,6 +2,7 @@ package harvest
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -218,6 +219,56 @@ func TestParseClaudeTranscriptPlaceholders(t *testing.T) {
 	})
 }
 
+// eofAppendReader wraps a file: the first time the underlying read would
+// return io.EOF, it appends extra bytes to the file before returning EOF. It
+// reproduces a writer finishing a line while the scanner is reading.
+type eofAppendReader struct {
+	f      *os.File
+	append []byte
+	done   bool
+}
+
+func (r *eofAppendReader) Read(p []byte) (int, error) {
+	n, err := r.f.Read(p)
+	if err == io.EOF && !r.done {
+		r.done = true
+		// The read offset is at the end of the file, so this appends.
+		_, _ = r.f.Write(r.append)
+	}
+	return n, err
+}
+
+// A newline appended to the file after the scanner already read the partial
+// final token must not turn it into a placeholder.
+func TestParseClaudeTranscriptNoRaceOnLateNewline(t *testing.T) {
+	path := writeTranscriptBytes(t, append(joinLines(jsonlRecord("user", "/a")), '\n'))
+	// Append a partial final line with no terminator.
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(`{"type":"user","cwd":"/a","mess`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	r := &eofAppendReader{f: f, append: []byte("\n")}
+	msgs, err := scanClaudeJSONL(r, parseBoundaries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if m.malformed {
+			t.Fatalf("the partial token must not become a placeholder even though the file now ends with a newline: %+v", msgs)
+		}
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("msgs = %d, want only the first complete record", len(msgs))
+	}
+}
+
 func TestPlanMalformedAtWorkspaceMove(t *testing.T) {
 	attr, a, _, b, _ := twoWorkspaces(t)
 	h := &ClaudeCodeHarvester{workspace: "A", workspacePath: a, attributor: attr}
@@ -227,7 +278,7 @@ func TestPlanMalformedAtWorkspaceMove(t *testing.T) {
 		[]claudeCodeMessage{rec(8, "user", ""), rec(9, "assistant", "")},
 		recs(10, 6, b),
 	)
-	plans := h.planOwners("s", msgs)
+	plans, _ := h.planOwners("s", msgs)
 	pa, pb := planFor(plans, "A"), planFor(plans, "B")
 	if pa == nil || pb == nil {
 		t.Fatalf("plans = %+v, want one for A and one for B", plans)
@@ -258,7 +309,7 @@ func TestPlanMalformedInsideSingleOwnerRun(t *testing.T) {
 		[]claudeCodeMessage{malformedPlaceholder(6)},
 		recs(7, 5, a),
 	)
-	plans := h.planOwners("s", msgs)
+	plans, _ := h.planOwners("s", msgs)
 	if len(plans) != 1 {
 		t.Fatalf("plans = %+v, want one segmented plan for A", plans)
 	}
@@ -289,7 +340,7 @@ func TestPlanMalformedBeforeFirstCwd(t *testing.T) {
 		[]claudeCodeMessage{malformedPlaceholder(3)},
 		recs(4, 4, a),
 	)
-	plans := h.planOwners("s", msgs)
+	plans, _ := h.planOwners("s", msgs)
 	pa := planFor(plans, "A")
 	if pa == nil {
 		t.Fatalf("plans = %+v, want a plan for A", plans)
@@ -312,21 +363,21 @@ func TestPlanOwnersPlaceholderEdgeCases(t *testing.T) {
 
 	t.Run("all placeholders gives nil", func(t *testing.T) {
 		msgs := []claudeCodeMessage{malformedPlaceholder(1), malformedPlaceholder(2)}
-		if plans := newH().planOwners("s", msgs); len(plans) != 0 {
+		if plans, _ := newH().planOwners("s", msgs); len(plans) != 0 {
 			t.Fatalf("plans = %+v, want none for an all-placeholder transcript", plans)
 		}
 	})
 
 	t.Run("cwd-less records plus a placeholder gives nil", func(t *testing.T) {
 		msgs := concat(recs(1, 3, ""), []claudeCodeMessage{malformedPlaceholder(4)})
-		if plans := newH().planOwners("s", msgs); len(plans) != 0 {
+		if plans, _ := newH().planOwners("s", msgs); len(plans) != 0 {
 			t.Fatalf("plans = %+v, want fail-closed nil", plans)
 		}
 	})
 
 	t.Run("cwd-less records without a placeholder keep the whole plan", func(t *testing.T) {
 		msgs := recs(1, 3, "")
-		plans := newH().planOwners("s", msgs)
+		plans, _ := newH().planOwners("s", msgs)
 		if len(plans) != 1 || len(plans[0].msgs) != 3 || plans[0].provenance != nil {
 			t.Fatalf("plans = %+v, want one whole plan of 3 records", plans)
 		}
@@ -335,7 +386,7 @@ func TestPlanOwnersPlaceholderEdgeCases(t *testing.T) {
 	t.Run("legacy whole mode excludes placeholders", func(t *testing.T) {
 		h := &ClaudeCodeHarvester{workspace: "A"}
 		msgs := concat(recs(1, 2, ""), []claudeCodeMessage{malformedPlaceholder(3)}, recs(4, 2, ""))
-		plans := h.planOwners("s", msgs)
+		plans, _ := h.planOwners("s", msgs)
 		if len(plans) != 1 {
 			t.Fatalf("plans = %+v, want one whole plan", plans)
 		}
@@ -362,7 +413,32 @@ func TestInheritParentCwdsSkipsPlaceholder(t *testing.T) {
 	if got[0].Cwd != claudeUnattributedCwd || !got[0].malformed {
 		t.Fatalf("placeholder must keep the sentinel cwd, got %+v", got[0])
 	}
-	if got[1].Cwd != a {
-		t.Fatalf("cwd-less child record must still inherit the parent cwd %q, got %q", a, got[1].Cwd)
+	if got[1].Cwd != claudeUnattributedCwd {
+		t.Fatalf("cwd-less child record after a placeholder must stay unattributed, got %q", got[1].Cwd)
+	}
+}
+
+func TestInheritParentCwdsBlockedAfterPlaceholder(t *testing.T) {
+	attr, a, _, b, _ := twoWorkspaces(t)
+	h := &ClaudeCodeHarvester{workspace: "A", workspacePath: a, attributor: attr}
+	parent := recs(1, 4, a)
+	for i := range parent {
+		parent[i].Timestamp = "2026-01-01T10:00:00Z"
+	}
+	child := concat(
+		recs(1, 4, a),
+		[]claudeCodeMessage{malformedPlaceholder(5)},
+		recs(6, 4, ""),
+		[]claudeCodeMessage{rec(10, "user", b)},
+		recs(11, 1, ""),
+	)
+	got := h.inheritClaudeParentCwds(child, parent)
+	for i := 5; i <= 8; i++ {
+		if got[i].Cwd != claudeUnattributedCwd {
+			t.Fatalf("record %d after the placeholder: cwd = %q, want the sentinel", i+1, got[i].Cwd)
+		}
+	}
+	if got[10].Cwd != a {
+		t.Fatalf("cwd-less record after a later real cwd must inherit the parent cwd %q again, got %q", a, got[10].Cwd)
 	}
 }

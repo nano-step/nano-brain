@@ -17,6 +17,12 @@
 - [x] 2.4 `planOwners` placeholder handling (empty, legacy whole, fail closed without real cwd)
 - [x] 2.5 Tests green in `.omc/state/788/green.txt`
 
+## 2b. PR #801 review fixes
+
+- [x] 2b.1 Undecided plans skip reconciliation (`planOwners` returns undecided; caller skips before `sessionDocs`, caches empty owners). Tests: signed whole doc survives an all-malformed rewrite; signed whole doc survives a cwd-less rewrite with a placeholder
+- [x] 2b.2 Termination decided from scanned bytes (split func), `fileEndsWithNewline` removed. Test: newline appended to the file after the scanner reached EOF does not create a placeholder
+- [x] 2b.3 `inheritClaudeParentCwds` stops inheriting after a child placeholder. Tests: unit, plus integration with a single-owner parent and more than 2 cwd-less child records after a malformed line
+
 ## 3. Docs, gates, E2E, archive
 
 - [x] 3.1 `internal/harvest/AGENTS.md`: malformed-line rule

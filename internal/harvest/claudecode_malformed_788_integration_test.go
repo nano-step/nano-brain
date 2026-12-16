@@ -159,3 +159,93 @@ func TestClaudeMalformedAppendToCwdLessLeavesDocUnchanged(t *testing.T) {
 		t.Fatal("the unchanged document must carry no segmentation provenance")
 	}
 }
+
+// A transcript rewritten in place to only malformed lines leaves ownership
+// undecided: the previously stored signed whole document must survive.
+func TestClaudeMalformedOnlyRewriteKeepsSignedWholeDoc(t *testing.T) {
+	f := newSegFixture(t)
+	alpha := f.paths["alpha"]
+
+	f.writeRaw("ses_rewrite_malformed", encodeTurns(t, segTurns(alpha, "healthy", 3)))
+	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
+		t.Fatalf("harvest = %d harvested, %d errors; want 1/0", harvested, errCount)
+	}
+	before := f.doc("alpha", "ses_rewrite_malformed")
+	if before == nil {
+		t.Fatal("missing the healthy document")
+	}
+
+	// Rewrite the file in place: every non-blank line is malformed now.
+	if err := os.WriteFile(f.transcriptPath("ses_rewrite_malformed"), []byte("{broken json\nalso not json at all\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("second harvest errors: %d", errCount)
+	}
+	after := f.doc("alpha", "ses_rewrite_malformed")
+	if after == nil {
+		t.Fatal("the signed whole document must survive an all-malformed rewrite")
+	}
+	if after.ID != before.ID || after.Content != before.Content {
+		t.Fatal("the stored document must be unchanged (same id, same content)")
+	}
+}
+
+// A transcript rewritten to cwd-less valid records plus a malformed line is
+// undecided too: the bad line may have held the only cwd.
+func TestClaudeMalformedCwdLessRewriteKeepsSignedWholeDoc(t *testing.T) {
+	f := newSegFixture(t)
+	alpha := f.paths["alpha"]
+
+	f.writeRaw("ses_rewrite_cwdless", encodeTurns(t, segTurns(alpha, "healthy", 3)))
+	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
+		t.Fatalf("harvest = %d harvested, %d errors; want 1/0", harvested, errCount)
+	}
+	before := f.doc("alpha", "ses_rewrite_cwdless")
+	if before == nil {
+		t.Fatal("missing the healthy document")
+	}
+
+	var buf bytes.Buffer
+	buf.Write(encodeTurns(t, segTurns("", "cwdless", 2)))
+	buf.WriteString("{malformed line\n")
+	if err := os.WriteFile(f.transcriptPath("ses_rewrite_cwdless"), buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("second harvest errors: %d", errCount)
+	}
+	after := f.doc("alpha", "ses_rewrite_cwdless")
+	if after == nil {
+		t.Fatal("the signed whole document must survive a cwd-less rewrite with a placeholder")
+	}
+	if after.ID != before.ID || after.Content != before.Content {
+		t.Fatal("the stored document must be unchanged (same id, same content)")
+	}
+}
+
+// A subagent child's cwd-less records after a malformed line must not inherit
+// the parent's cwd.
+func TestClaudeSubagentMalformedChildStopsInheriting(t *testing.T) {
+	f := newSegFixture(t)
+	alpha := f.paths["alpha"]
+
+	f.write("parent", segTurns(alpha, "parent", 4))
+	if err := os.MkdirAll(filepath.Join(f.leafDir, "parent", "subagents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	buf.Write(encodeTurns(t, segTurns(alpha, "pre", 2)))
+	buf.WriteString("{malformed child line\n")
+	buf.Write(encodeTurns(t, segTurns("", "post", 3)))
+	f.writeRaw("parent/subagents/agent-blocked", buf.Bytes())
+
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("harvest errors: %d", errCount)
+	}
+	// More than K=2 cwd-less records follow the malformed line, so at least
+	// one of them would survive the boundary window if they inherited the
+	// parent's cwd.
+	f.assertContent("alpha", "parent/subagent/agent-blocked", []string{"pre-q0"}, []string{"post-q0", "post-q1", "post-q2", "post-a0", "post-a1", "post-a2"})
+	f.assertNoDoc("beta", "parent/subagent/agent-blocked")
+}
