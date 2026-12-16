@@ -16,5 +16,5 @@
 
 - [x] 3.1 Docs: no watcher AGENTS.md exists; timing is documented in the spec and in the helper comments
 - [x] 3.2 gofmt, vet, build, `-race -count=3 ./internal/watcher/`, short suite, integration suite, `git diff --check`
-- [ ] 3.3 E2E old vs new on `nanobrain_test`/`:3199`
-- [ ] 3.4 `openspec archive fix-flow-notify-after-mounts -y` and validate
+- [x] 3.3 E2E old vs new on `nanobrain_test`/`:3199`
+- [x] 3.4 `openspec archive fix-flow-notify-after-mounts -y` and validate
