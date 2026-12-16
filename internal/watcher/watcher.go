@@ -158,6 +158,7 @@ type Watcher struct {
 
 	summarizeNotify func()
 	flowNotify      func(string)
+	flowPending     map[string]bool
 
 	// fileCache is keyed file path → workspaceHash → state, so two workspaces
 	// watching the same path keep independent fingerprints while a
@@ -210,6 +211,7 @@ func New(db *sql.DB, queries WatcherQuerier, logger zerolog.Logger, cfg config.C
 		hotRegisterCh:       make(chan struct{}, 1),
 		fileCache:           make(map[string]map[string]fileState),
 		warmed:              make(map[collectionKey]bool),
+		flowPending:         make(map[string]bool),
 	}
 }
 
@@ -254,6 +256,28 @@ func (w *Watcher) WithSummarizeNotify(fn func()) *Watcher {
 func (w *Watcher) WithFlowNotify(fn func(string)) *Watcher {
 	w.flowNotify = fn
 	return w
+}
+
+// markFlowPending records that workspaceHash needs a flow materialization once
+// the tick's mount pass has finished (#785): processFile runs before the
+// composed route edges exist, so notifying there would materialize a graph
+// without them.
+func (w *Watcher) markFlowPending(workspaceHash string) {
+	w.mu.Lock()
+	w.flowPending[workspaceHash] = true
+	w.mu.Unlock()
+}
+
+// flushFlowNotify fires the pending notification of workspaceHash, if any,
+// without holding w.mu, and at most once per mark.
+func (w *Watcher) flushFlowNotify(workspaceHash string) {
+	w.mu.Lock()
+	pending := w.flowPending[workspaceHash]
+	delete(w.flowPending, workspaceHash)
+	w.mu.Unlock()
+	if pending && w.flowNotify != nil {
+		w.flowNotify(workspaceHash)
+	}
 }
 
 func (w *Watcher) Watch(collectionName, dirPath, workspaceHash, globPattern string) error {
@@ -369,6 +393,7 @@ func (w *Watcher) UnwatchCollection(workspaceHash, dirPath string) error {
 	if workspaceGone {
 		delete(w.contextualReextract, workspaceHash)
 		delete(w.rateLimiters, workspaceHash)
+		delete(w.flowPending, workspaceHash)
 		w.dropExpressBackfillLocked(workspaceHash)
 	}
 
@@ -547,6 +572,7 @@ func (w *Watcher) ResetWorkspace(ctx context.Context, workspaceHash string, wipe
 	if err == nil {
 		w.dropExpressBackfillLocked(workspaceHash)
 		delete(w.contextualReextract, workspaceHash)
+		delete(w.flowPending, workspaceHash)
 		w.dropFileCacheForWorkspace(workspaceHash)
 	}
 	for key := range w.collections {
@@ -606,6 +632,7 @@ func (w *Watcher) UnwatchWorkspace(workspaceHash string) error {
 
 	delete(w.contextualReextract, workspaceHash)
 	delete(w.rateLimiters, workspaceHash)
+	delete(w.flowPending, workspaceHash)
 
 	w.pruneWatchedDirsLocked()
 	return nil
@@ -1854,7 +1881,7 @@ func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePa
 			w.extractAndUpsertCFGs(ctx, col, filePath, content)
 		}
 		if w.flowNotify != nil {
-			w.flowNotify(col.workspaceHash)
+			w.markFlowPending(col.workspaceHash)
 		}
 	}
 	return edgesCurrent

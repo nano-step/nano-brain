@@ -249,6 +249,7 @@ func (w *Watcher) workspaceHasExpress(workspaceHash string) bool {
 // is picked up even though the route file was not re-extracted. It must run
 // after resolveRubyCrossFileCalls, which deletes all reconcile edges.
 func (w *Watcher) resolveExpressMounts(ctx context.Context, workspaceHash string) {
+	defer w.flushFlowNotify(workspaceHash)
 	if w.db == nil || !w.workspaceHasExpress(workspaceHash) {
 		return
 	}
