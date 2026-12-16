@@ -31,6 +31,10 @@ When the Claude/CCS harvester parses a transcript for attribution, a complete li
 - **WHEN** no record of a transcript carries a cwd and at least one line is malformed
 - **THEN** nothing new is persisted for it and every document already stored under its session id is left unchanged
 
+#### Scenario: A malformed line never deletes a stored document
+- **WHEN** a transcript that contains a malformed line yields no share for a workspace that already holds a document of it, for example a short session whose records all fall inside the boundary drop or a subagent child whose surviving records have no attributable cwd
+- **THEN** that document is left unchanged, with the same id and content
+
 #### Scenario: Subagent child after a malformed line
 - **WHEN** a subagent child has a malformed line followed by records without a cwd and its parent belongs to one workspace
 - **THEN** those records do not inherit the parent's cwd until a later child record carries a cwd

@@ -23,6 +23,8 @@
 - [x] 2b.2 Termination decided from scanned bytes (split func), `fileEndsWithNewline` removed. Test: newline appended to the file after the scanner reached EOF does not create a placeholder
 - [x] 2b.3 `inheritClaudeParentCwds` stops inheriting after a child placeholder. Tests: unit, plus integration with a single-owner parent and more than 2 cwd-less child records after a malformed line
 
+- [x] 2b.4 A transcript with a placeholder collects no obsolete owners. Tests: signed subagent summary survives a rewrite to a malformed first line plus cwd-less records; signed whole short session survives a rewrite where every record falls inside the boundary drop
+
 ## 3. Docs, gates, E2E, archive
 
 - [x] 3.1 `internal/harvest/AGENTS.md`: malformed-line rule

@@ -249,3 +249,86 @@ func TestClaudeSubagentMalformedChildStopsInheriting(t *testing.T) {
 	f.assertContent("alpha", "parent/subagent/agent-blocked", []string{"pre-q0"}, []string{"post-q0", "post-q1", "post-q2", "post-a0", "post-a1", "post-a2"})
 	f.assertNoDoc("beta", "parent/subagent/agent-blocked")
 }
+
+// A subagent child rewritten to a malformed first line plus cwd-less records
+// must not lose its stored signed summary, even though nothing of the rewrite
+// can be attributed.
+func TestClaudeSubagentMalformedRewriteKeepsSignedChildDoc(t *testing.T) {
+	f := newSegFixture(t)
+	alpha := f.paths["alpha"]
+
+	f.write("parent", segTurns(alpha, "parent", 4))
+	if err := os.MkdirAll(filepath.Join(f.leafDir, "parent", "subagents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.write("parent/subagents/agent-kept", segTurns("", "childturn", 3))
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("harvest errors: %d", errCount)
+	}
+	before := f.doc("alpha", "parent/subagent/agent-kept")
+	if before == nil {
+		t.Fatal("missing the signed child summary")
+	}
+
+	var buf bytes.Buffer
+	buf.WriteString("{malformed first line\n")
+	buf.Write(encodeTurns(t, segTurns("", "rewr", 3)))
+	if err := os.WriteFile(f.transcriptPath("parent/subagents/agent-kept"), buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("second harvest errors: %d", errCount)
+	}
+	after := f.doc("alpha", "parent/subagent/agent-kept")
+	if after == nil {
+		t.Fatal("a malformed line must never delete the stored child summary")
+	}
+	if after.ID != before.ID || after.Content != before.Content {
+		t.Fatal("the stored child summary must be unchanged (same id, same content)")
+	}
+}
+
+// A short session rewritten so a malformed line drops every conversational
+// record into the K=2 boundary window produces no plan, but the stored signed
+// whole document must survive.
+func TestClaudeMalformedSwallowedSessionKeepsSignedWholeDoc(t *testing.T) {
+	f := newSegFixture(t)
+	alpha := f.paths["alpha"]
+
+	f.writeRaw("ses_swallowed", encodeTurns(t, segTurns(alpha, "tiny", 1)))
+	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
+		t.Fatalf("harvest = %d harvested, %d errors; want 1/0", harvested, errCount)
+	}
+	before := f.doc("alpha", "ses_swallowed")
+	if before == nil {
+		t.Fatal("missing the signed whole document")
+	}
+
+	userLine, err := json.Marshal(map[string]any{"type": "user", "cwd": alpha, "timestamp": "2026-01-01T10:00:00Z", "message": map[string]any{"role": "user", "content": "tiny-q0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assistantLine, err := json.Marshal(map[string]any{"type": "assistant", "cwd": alpha, "timestamp": "2026-01-01T10:00:01Z", "message": map[string]any{"role": "assistant", "content": []map[string]any{{"type": "text", "text": "tiny-a0"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	buf.Write(userLine)
+	buf.WriteByte('\n')
+	buf.WriteString("{malformed middle line\n")
+	buf.Write(assistantLine)
+	buf.WriteByte('\n')
+	if err := os.WriteFile(f.transcriptPath("ses_swallowed"), buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, errCount := f.harvest(); errCount != 0 {
+		t.Fatalf("second harvest errors: %d", errCount)
+	}
+	after := f.doc("alpha", "ses_swallowed")
+	if after == nil {
+		t.Fatal("a malformed line must never delete the stored whole document")
+	}
+	if after.ID != before.ID || after.Content != before.Content {
+		t.Fatal("the stored document must be unchanged (same id, same content)")
+	}
+}

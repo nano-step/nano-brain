@@ -272,8 +272,10 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 	if parseErr != nil {
 		return harvestTally{}, fmt.Errorf("parse JSONL: %w", parseErr)
 	}
+	hasPlaceholder := false
 	for _, msg := range msgs {
 		if msg.malformed {
+			hasPlaceholder = true
 			h.logger.Warn().Str("file", sessionFile).Int("line", msg.line).Msg("malformed transcript line becomes an unattributed boundary")
 		}
 	}
@@ -338,7 +340,9 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 	// longer owns any record of it (a nested workspace registered since, or a
 	// later boundary swallowed its share) must not keep that document.
 	for workspace, doc := range existing {
-		if !planned[workspace] && doc.signature != "" && h.workspacePath != "" {
+		// A placeholder means part of the transcript is unreadable, so an empty
+		// plan can never prove an owner lost its share: delete nothing.
+		if !hasPlaceholder && !planned[workspace] && doc.signature != "" && h.workspacePath != "" {
 			doc.workspace = workspace
 			obsolete = append(obsolete, doc)
 		}
