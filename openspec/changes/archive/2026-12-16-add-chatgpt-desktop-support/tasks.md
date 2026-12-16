@@ -15,5 +15,5 @@
 ## 3. Gates, E2E, archive
 
 - [x] 3.1 gofmt, vet, build, `-race -count=3 ./internal/mcp/ ./cmd/nano-brain/`, short suite, integration suite, `git diff --check`
-- [ ] 3.2 E2E: old vs new initialize on `:3199`, plus a ChatGPT desktop thread against the new server
-- [ ] 3.3 `openspec archive add-chatgpt-desktop-support -y` and validate
+- [x] 3.2 E2E: old vs new initialize on `:3199`, plus a ChatGPT desktop thread against the new server
+- [x] 3.3 `openspec archive add-chatgpt-desktop-support -y` and validate
