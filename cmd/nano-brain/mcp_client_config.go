@@ -320,6 +320,10 @@ func promptMCPClientConfig(scanner *bufio.Scanner, projectRoot, workspaceName st
 	}
 }
 
+// codexClientLabel names the client family in the wizard: the Codex CLI
+// and the ChatGPT desktop app share ~/.codex/config.toml.
+const codexClientLabel = "Codex CLI / ChatGPT desktop app"
+
 // promptAndWriteCodex handles Codex CLI specially: unlike Claude Code and
 // OpenCode (always project-local), Codex config can be GLOBAL
 // (~/.codex/config.toml, shared by every project) or PROJECT-scoped
@@ -330,14 +334,14 @@ func promptMCPClientConfig(scanner *bufio.Scanner, projectRoot, workspaceName st
 // (the agent passes a workspace per call), project writes a workspace-bound
 // URL but requires trusting the directory (Codex's trusted-project gate).
 func promptAndWriteCodex(scanner *bufio.Scanner, baseURL, workspaceName, projectRoot string) {
-	answer, ok := promptConsequential(scanner, "Configure Codex CLI for this workspace?", "Y")
+	answer, ok := promptConsequential(scanner, "Configure "+codexClientLabel+" for this workspace?", "Y")
 	if !ok || !isAffirmative(answer) {
 		return
 	}
 
 	scope, ok := promptConsequential(scanner, "Codex config scope — [g]lobal (shared, no workspace binding) or [p]roject (this dir, workspace-bound)?", "g")
 	if !ok {
-		fmt.Println("  Skipped Codex CLI.")
+		fmt.Println("  Skipped " + codexClientLabel + ".")
 		return
 	}
 
@@ -355,27 +359,27 @@ func promptAndWriteCodex(scanner *bufio.Scanner, baseURL, workspaceName, project
 	}
 
 	if oldURL, nonEmpty := peekExistingCodexURL(configPath); oldURL != "" && oldURL != newURL {
-		fmt.Printf("  Codex CLI already has a nano-brain entry:\n    current: %s\n    new:     %s\n", oldURL, newURL)
+		fmt.Printf("  "+codexClientLabel+" already has a nano-brain entry:\n    current: %s\n    new:     %s\n", oldURL, newURL)
 		if nonEmpty {
 			fmt.Println("  Note: rewriting this file may drop any hand-written comments (data keys/values are preserved).")
 		}
 		confirm, ok := promptConsequential(scanner, "Overwrite existing nano-brain entry?", "Y")
 		if !ok || !isAffirmative(confirm) {
-			fmt.Println("  Skipped Codex CLI (kept existing entry).")
+			fmt.Println("  Skipped " + codexClientLabel + " (kept existing entry).")
 			return
 		}
 	}
 
 	changed, _, err := writeCodexMCPConfigTo(configPath, newURL)
 	if err != nil {
-		fmt.Printf("  Error configuring Codex CLI: %v\n", err)
+		fmt.Printf("  Error configuring "+codexClientLabel+": %v\n", err)
 		return
 	}
 	if !changed {
-		fmt.Println("  Codex CLI already configured (no change).")
+		fmt.Println("  " + codexClientLabel + " already configured (no change).")
 		return
 	}
-	fmt.Printf("  Codex CLI configured: %s\n", configPath)
+	fmt.Printf("  "+codexClientLabel+" configured: %s\n", configPath)
 	if project {
 		fmt.Println("  Note: Codex only loads project config from a TRUSTED directory — trust this project in Codex if the entry doesn't take effect.")
 	} else {
