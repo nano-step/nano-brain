@@ -119,14 +119,12 @@ func TestClaudeMalformedTrailingTailStaysWhole(t *testing.T) {
 	}
 
 	// Complete the line; the size stamp changes, so the next cycle re-parses
-	// the file and finds no placeholder. A whole transcript is presence-based
-	// by design (the first stored copy wins), so nothing is rewritten: the
-	// observable proof of the re-parse is that no segmentation appears.
+	// the file, finds no placeholder and adds the completed record.
 	f.appendRaw(t, "ses_malformed_tail", []byte(tail[half:]+"\n"))
-	if harvested, errCount := f.harvest(); harvested != 0 || errCount != 0 {
-		t.Fatalf("second harvest = %d harvested, %d errors; want 0/0 (whole transcripts are write-once)", harvested, errCount)
+	if harvested, errCount := f.harvest(); harvested != 1 || errCount != 0 {
+		t.Fatalf("second harvest = %d harvested, %d errors; want 1/0", harvested, errCount)
 	}
-	f.assertContent("alpha", "ses_malformed_tail", []string{"whole-q0"}, nil)
+	f.assertContent("alpha", "ses_malformed_tail", []string{"whole-q0", "whole-a2", "tail-q0"}, nil)
 	if hasSegmentationMeta(t, f, "alpha", "ses_malformed_tail") {
 		t.Fatal("completed single-owner transcript must have no segmentation provenance")
 	}

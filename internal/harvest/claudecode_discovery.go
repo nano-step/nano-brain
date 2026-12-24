@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/rs/zerolog"
@@ -23,7 +24,14 @@ type ClaudeCodeDiscoveryHarvester struct {
 	summarizer     SessionSummarizer
 	exportCleanup  exportCleanup
 	processed      *claudeProcessedFiles
+	chunksPerCycle int
 }
+
+// claudeChunksPerCycle paces the catch-up after an upgrade or a long pause.
+// Once a cycle has inserted this many chunks, sessions that are already stored
+// wait for the next one, so the backlog does not hold the harvest loop or bury
+// fresh chunks in the embedding queue. Sessions not stored yet never wait.
+const claudeChunksPerCycle = 2000
 
 func (h *ClaudeCodeDiscoveryHarvester) WithExportCleanup(cleanup exportCleanup) *ClaudeCodeDiscoveryHarvester {
 	h.exportCleanup = cleanup
@@ -39,6 +47,7 @@ func NewClaudeCodeDiscoveryHarvester(db *sql.DB, logger zerolog.Logger, resolveB
 		logger:         logger.With().Str("component", "claudecode-discovery-harvester").Logger(),
 		resolveBaseDir: resolveBaseDirs,
 		processed:      newClaudeProcessedFiles(),
+		chunksPerCycle: claudeChunksPerCycle,
 	}
 }
 
@@ -72,7 +81,10 @@ func (h *ClaudeCodeDiscoveryHarvester) HarvestAll(ctx context.Context, enqueuer 
 	attributor := newCwdAttributor(registered)
 	h.processed.reset(registeredFingerprint(registered))
 
-	for _, binding := range discoverClaudeLeafBindings(baseDirs, workspaces) {
+	bindings := discoverClaudeLeafBindings(baseDirs, workspaces)
+	superseded := supersededClaudeCopies(bindings)
+	chunkBudget := h.chunksPerCycle
+	for _, binding := range bindings {
 		if ctx.Err() != nil {
 			return harvested, skipped, errCount
 		}
@@ -91,12 +103,75 @@ func (h *ClaudeCodeDiscoveryHarvester) HarvestAll(ctx context.Context, enqueuer 
 			withAttribution(attributor, h.processed)
 		leaf.setSummarizer(h.summarizer)
 		leaf.exportCleanup = h.exportCleanup
+		leaf.superseded = superseded
+		leaf.chunkBudget = &chunkBudget
 		harvestedN, skippedN, errN := leaf.HarvestAll(ctx, enqueuer)
 		harvested += harvestedN
 		skipped += skippedN
 		errCount += errN
 	}
 	return harvested, skipped, errCount
+}
+
+// supersededClaudeCopies returns the transcripts that must not be harvested
+// because another leaf holds a longer file for the same session or subagent.
+// Both would be stored under one source path, so harvesting both makes them
+// overwrite each other. Of equally long copies the first one is harvested.
+func supersededClaudeCopies(bindings []*claudeLeafBinding) map[string]bool {
+	leaves := make(map[string][]string)
+	for _, binding := range bindings {
+		// An unreadable leaf is reported when it is harvested.
+		entries, _ := os.ReadDir(binding.leafDir)
+		for _, e := range entries {
+			if session, ok := strings.CutSuffix(e.Name(), ".jsonl"); ok && !e.IsDir() {
+				leaves[session] = append(leaves[session], binding.leafDir)
+			}
+		}
+	}
+	superseded := make(map[string]bool)
+	for session, dirs := range leaves {
+		if len(dirs) < 2 {
+			continue
+		}
+		copies := make(map[string][]string) // by file name
+		for _, dir := range dirs {
+			main := filepath.Join(dir, session+".jsonl")
+			children, _, _ := discoverClaudeSubagents(dir, session)
+			for _, file := range append(children, main) {
+				copies[filepath.Base(file)] = append(copies[filepath.Base(file)], file)
+			}
+		}
+		for _, files := range copies {
+			longest, longestSize := "", int64(-1)
+			for _, file := range files {
+				size := claudeCopySize(file)
+				if longest != "" && size <= longestSize {
+					superseded[file] = true
+					continue
+				}
+				if longest != "" {
+					superseded[longest] = true
+				}
+				longest, longestSize = file, size
+			}
+		}
+	}
+	return superseded
+}
+
+// claudeCopySize returns -1 for a copy that cannot be opened, so it never wins
+// over one that can.
+func claudeCopySize(path string) int64 {
+	f, err := os.Open(path)
+	if err != nil {
+		return -1
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return -1
+	}
+	return info.Size()
 }
 
 type claudeLeafBinding struct {

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,6 +48,8 @@ type ClaudeCodeHarvester struct {
 	failClosedWithoutCwd bool
 	attributor           *cwdAttributor
 	processed            *claudeProcessedFiles
+	superseded           map[string]bool // files that lose to a longer copy of their session
+	chunkBudget          *int            // chunks this cycle may still insert; nil means no limit
 	summarizer           SessionSummarizer
 	exportCleanup        exportCleanup
 }
@@ -242,6 +245,9 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 		sessionID = parentID + "/subagent/" + agentID
 	}
 	sourcePath := "summary://claude/" + sessionID
+	if h.superseded[sessionFile] {
+		return harvestTally{skipped: 1}, nil
+	}
 
 	// The presence check that decides whether a file needs any work is
 	// answerable without reading it, so it runs before the parse. A
@@ -256,15 +262,30 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 			return harvestTally{skipped: 1}, nil
 		}
 	}
+	// A subagent is remembered under its own stamp, or under both stamps when
+	// its parent had a say in the outcome.
+	source := claudeSourceOf(sessionFile)
 	stamp := claudeFileStamp(sessionFile)
-	if parentFile != "" {
-		stamp += "/" + claudeFileStamp(parentFile)
-	}
+	stampWithParent := stamp + "/" + claudeFileStamp(parentFile)
 	if h.workspacePath != "" {
-		if owners, ok := h.processed.unchanged(sessionFile, stamp); ok {
+		owners, ok := h.processed.unchanged(sessionFile, stamp)
+		if !ok && parentFile != "" {
+			owners, ok = h.processed.unchanged(sessionFile, stampWithParent)
+		}
+		if ok {
 			if tally, done, err := h.skipIfOwnersPresent(ctx, owners, sessionID, sourcePath); err != nil || done {
 				return tally, err
 			}
+		}
+	}
+
+	if h.chunkBudget != nil && *h.chunkBudget <= 0 {
+		var stored bool
+		if err := h.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM documents WHERE source_path = $1)`, sourcePath).Scan(&stored); err != nil {
+			return harvestTally{}, fmt.Errorf("lookup stored session: %w", err)
+		}
+		if stored {
+			return harvestTally{skipped: 1}, nil
 		}
 	}
 
@@ -284,20 +305,20 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 		return harvestTally{skipped: 1}, nil
 	}
 	cacheable := true
-	if parentFile != "" {
-		needsParent := false
-		for _, msg := range msgs {
-			needsParent = needsParent || msg.Cwd == ""
+	var parent []claudeCodeMessage
+	parentUnreadable := false
+	if parentFile != "" && needsClaudeParent(msgs) {
+		stamp = stampWithParent
+		var err error
+		if parent, err = parseClaudeParentStrict(parentFile); err != nil {
+			h.logger.Warn().Err(err).Str("file", parentFile).Msg("cannot attribute cwd-less subagent records from parent")
+			// The same bytes fail the same way, so the outcome holds until
+			// either file changes, unless the file system itself failed.
+			var pathErr *os.PathError
+			cacheable = !errors.As(err, &pathErr)
+			parent, parentUnreadable = nil, true
 		}
-		if needsParent {
-			parent, err := parseClaudeParentStrict(parentFile)
-			if err != nil {
-				h.logger.Warn().Err(err).Str("file", parentFile).Msg("cannot attribute cwd-less subagent records from parent")
-				cacheable = false
-				parent = nil
-			}
-			msgs = h.inheritClaudeParentCwds(msgs, parent)
-		}
+		msgs = h.inheritClaudeParentCwds(msgs, parent)
 	}
 	plans, undecided := h.planOwners(sessionID, msgs)
 	if undecided {
@@ -316,6 +337,12 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 	if err != nil {
 		return harvestTally{}, err
 	}
+	attr := h.cwdOwners()
+	if h.workspacePath != "" {
+		for _, doc := range existing {
+			doc.compareSource(source, attr, parentUnreadable)
+		}
+	}
 
 	// Reconcile in two phases. Preparing runs every LLM call and decides, per
 	// owner, what to write, without touching the store. Committing then runs every
@@ -329,9 +356,21 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 	planned := make(map[string]bool, len(plans))
 	for _, plan := range plans {
 		planned[plan.workspace] = true
-		w, err := h.prepareOwnerPlan(ctx, sessionID, sourcePath, plan, existing[plan.workspace])
+		doc := existing[plan.workspace]
+		if doc != nil && doc.keep {
+			writes = append(writes, ownerWrite{res: harvestSkipped})
+			continue
+		}
+		w, err := h.prepareOwnerPlan(ctx, sessionID, sourcePath, plan, doc)
 		if err != nil {
 			return harvestTally{}, err
+		}
+		if h.workspacePath != "" {
+			src := source.withCwds(plan, parent, attr)
+			// A parent can visit new directories without changing the text.
+			if w.apply != nil || doc.source.File != src.File || parent != nil && !slices.Equal(doc.source.Cwds, src.Cwds) {
+				w.workspace, w.source = plan.workspace, src
+			}
 		}
 		writes = append(writes, w)
 	}
@@ -342,12 +381,12 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 	for workspace, doc := range existing {
 		// A placeholder means part of the transcript is unreadable, so an empty
 		// plan can never prove an owner lost its share: delete nothing.
-		if !hasPlaceholder && !planned[workspace] && doc.signature != "" && h.workspacePath != "" {
+		if !hasPlaceholder && !planned[workspace] && !doc.keep && doc.signature != "" && h.workspacePath != "" {
 			doc.workspace = workspace
 			obsolete = append(obsolete, doc)
 		}
 	}
-	if err := h.commitReconciliation(ctx, sessionID, writes, obsolete, enqueuer); err != nil {
+	if err := h.commitReconciliation(ctx, sessionID, sourcePath, writes, obsolete, enqueuer); err != nil {
 		return harvestTally{}, err
 	}
 
@@ -376,12 +415,14 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 }
 
 // ownerWrite is one owner's prepared share of a reconciliation. apply is nil
-// when there is nothing to write because the stored document is current.
+// when there is nothing to write because the stored document is current. source,
+// when set, is recorded in the document's metadata.
 type ownerWrite struct {
 	res       harvestResult
 	doc       *claudeSessionDoc
 	content   string
 	workspace string
+	source    *claudeSource
 	apply     func(ctx context.Context, tx *sql.Tx) (after func(), chunkIDs []uuid.UUID, err error)
 }
 
@@ -393,10 +434,10 @@ type summaryPreparer interface {
 
 // commitReconciliation runs the database part of a reconciliation in one
 // transaction and the disk side effects after it.
-func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionID string, writes []ownerWrite, obsolete []*claudeSessionDoc, enqueuer ChunkEnqueuer) error {
+func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionID, sourcePath string, writes []ownerWrite, obsolete []*claudeSessionDoc, enqueuer ChunkEnqueuer) error {
 	pending := false
 	for _, w := range writes {
-		pending = pending || w.apply != nil
+		pending = pending || w.apply != nil || w.source != nil
 	}
 	if !pending && len(obsolete) == 0 {
 		return nil
@@ -408,7 +449,7 @@ func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionI
 	defer func() { _ = tx.Rollback() }()
 	owners := make(map[string]bool)
 	for _, w := range writes {
-		if w.apply != nil {
+		if w.apply != nil || w.source != nil {
 			owners[w.workspace] = true
 		}
 	}
@@ -435,20 +476,28 @@ func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionI
 	var chunkIDs []uuid.UUID
 	var stale []*claudeSessionDoc // documents whose export the commit leaves behind
 	for _, w := range writes {
-		if w.apply == nil {
-			continue
+		if w.apply != nil {
+			if w.doc != nil && w.doc.content != w.content {
+				stale = append(stale, w.doc)
+			}
+			after, ids, err := w.apply(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if after != nil {
+				afters = append(afters, after)
+			}
+			chunkIDs = append(chunkIDs, ids...)
 		}
-		if w.doc != nil && w.doc.content != w.content {
-			stale = append(stale, w.doc)
+		if w.source != nil {
+			meta, err := json.Marshal(map[string]any{claudeSourceKey: w.source})
+			if err != nil {
+				return fmt.Errorf("encode session document source: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE documents SET metadata = COALESCE(metadata, '{}') || $1::jsonb WHERE source_path = $2 AND workspace_hash = $3`, meta, sourcePath, w.workspace); err != nil {
+				return fmt.Errorf("record session document source: %w", err)
+			}
 		}
-		after, ids, err := w.apply(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if after != nil {
-			afters = append(afters, after)
-		}
-		chunkIDs = append(chunkIDs, ids...)
 	}
 	for _, doc := range obsolete {
 		stale = append(stale, doc)
@@ -474,6 +523,9 @@ func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionI
 	for _, after := range afters {
 		after()
 	}
+	if h.chunkBudget != nil {
+		*h.chunkBudget -= len(chunkIDs)
+	}
 	h.enqueueChunks(sessionID, chunkIDs, enqueuer)
 	return nil
 }
@@ -484,15 +536,77 @@ type claudeSessionDoc struct {
 	workspace string
 	content   string
 	signature string
+	raw       bool // stored as rendered, not as an LLM summary
+	source    claudeSource
+
+	// Set by compareSource. keep means the transcript at hand cannot improve on
+	// the document, so it is neither rewritten nor deleted.
+	keep     bool
+	disowned bool
+}
+
+// claudeSource says which file a document was written from. It is stored in the
+// document's metadata, so it survives a restart and the loss of the file.
+type claudeSource struct {
+	File string   `json:"file"` // hash of the path
+	Size int64    `json:"size"`
+	Cwds []string `json:"cwds"` // of the document's records and of the parent they may inherit from
+}
+
+const claudeSourceKey = "source_file"
+
+// claudeSourceOf is taken before the transcript is parsed, so Size never counts
+// records the document does not have.
+func claudeSourceOf(path string) claudeSource {
+	sum := sha256.Sum256([]byte(path))
+	source := claudeSource{File: hex.EncodeToString(sum[:8])}
+	if info, err := os.Stat(path); err == nil {
+		source.Size = info.Size()
+	}
+	return source
+}
+
+// withCwds adds the plan's cwds, and those of the parent that belong to the
+// plan's workspace: inherited records rest on all of them, not only on one.
+func (s claudeSource) withCwds(plan claudeOwnerPlan, parent []claudeCodeMessage, attr *cwdAttributor) *claudeSource {
+	s.Cwds = []string{}
+	for _, msgs := range [][]claudeCodeMessage{plan.msgs, parent} {
+		for i := range msgs {
+			cwd := sanitizeText(msgs[i].Cwd)
+			if cwd != "" && !slices.Contains(s.Cwds, cwd) && attr.ownerOf(cwd) == plan.workspace {
+				s.Cwds = append(s.Cwds, cwd)
+			}
+		}
+	}
+	return &s
+}
+
+// compareSource relates a stored document to the transcript about to be
+// reconciled. A shorter transcript in another file is an older copy of the
+// session: it cannot prove that the document's owner lost anything, so the
+// document stays as it is. The same file getting shorter is a rewrite and
+// reconciles. So does a document holding records of a directory its workspace no
+// longer owns, whichever copy is left: isolation wins over keeping text.
+//
+// Without its parent a subagent cannot improve on a document either: planning
+// would shrink what an earlier cycle attributed with it. That holds only while
+// the record proves that the owner did not change.
+func (d *claudeSessionDoc) compareSource(source claudeSource, attr *cwdAttributor, parentUnreadable bool) {
+	d.disowned = slices.ContainsFunc(d.source.Cwds, func(cwd string) bool { return attr.ownerOf(cwd) != d.workspace })
+	shorterCopy := d.source.File != source.File && d.source.Size > source.Size
+	d.keep = d.source.File != "" && !d.disowned && (shorterCopy || parentUnreadable)
 }
 
 const claudeSignatureTagPrefix = "harvest-sig:"
+
+// claudeRawTag marks a document that holds the rendered transcript itself.
+const claudeRawTag = "fallback"
 
 func claudeSignatureTag(signature string) string { return claudeSignatureTagPrefix + signature }
 
 // sessionDocs lists the documents stored for a transcript, by workspace.
 func (h *ClaudeCodeHarvester) sessionDocs(ctx context.Context, sourcePath string) (map[string]*claudeSessionDoc, error) {
-	rows, err := h.db.QueryContext(ctx, `SELECT id, workspace_hash, content, tags FROM document_views WHERE source_path = $1`, sourcePath)
+	rows, err := h.db.QueryContext(ctx, `SELECT id, workspace_hash, content, tags, metadata->$2 FROM document_views WHERE source_path = $1`, sourcePath, claudeSourceKey)
 	if err != nil {
 		return nil, fmt.Errorf("list session documents: %w", err)
 	}
@@ -503,14 +617,21 @@ func (h *ClaudeCodeHarvester) sessionDocs(ctx context.Context, sourcePath string
 			doc       claudeSessionDoc
 			workspace string
 			tags      []string
+			source    []byte
 		)
-		if err := rows.Scan(&doc.id, &workspace, &doc.content, pq.Array(&tags)); err != nil {
+		if err := rows.Scan(&doc.id, &workspace, &doc.content, pq.Array(&tags), &source); err != nil {
 			return nil, fmt.Errorf("scan session document: %w", err)
+		}
+		if source != nil {
+			if err := json.Unmarshal(source, &doc.source); err != nil {
+				return nil, fmt.Errorf("decode session document source: %w", err)
+			}
 		}
 		for _, tag := range tags {
 			if sig, ok := strings.CutPrefix(tag, claudeSignatureTagPrefix); ok {
 				doc.signature = sig
 			}
+			doc.raw = doc.raw || tag == claudeRawTag
 		}
 		doc.workspace = workspace
 		docs[workspace] = &doc
@@ -580,6 +701,15 @@ func (h *ClaudeCodeHarvester) skipIfOwnersPresent(ctx context.Context, owners []
 	return tally, true, nil
 }
 
+// cwdOwners returns the attributor of a path-bound harvester. Without the full
+// registered set, cwds attribute against the bound workspace only.
+func (h *ClaudeCodeHarvester) cwdOwners() *cwdAttributor {
+	if h.attributor != nil {
+		return h.attributor
+	}
+	return newCwdAttributor([]claudeWorkspaceRef{{hash: h.workspace, path: h.workspacePath}})
+}
+
 // planOwners decides which workspaces get which records of a transcript.
 // Without a bound workspace path the whole transcript belongs to the one
 // workspace. A transcript with no cwd at all belongs to the bound workspace
@@ -627,11 +757,7 @@ func (h *ClaudeCodeHarvester) planOwners(sessionID string, msgs []claudeCodeMess
 		return whole, false
 	}
 
-	attributor := h.attributor
-	if attributor == nil {
-		attributor = newCwdAttributor([]claudeWorkspaceRef{{hash: h.workspace, path: h.workspacePath}})
-	}
-	plans := planClaudeOwners(sessionID, msgs, attributor)
+	plans := planClaudeOwners(sessionID, msgs, h.cwdOwners())
 	kept := 0
 	for _, plan := range plans {
 		kept += len(plan.msgs)
@@ -653,6 +779,22 @@ func (h *ClaudeCodeHarvester) planOwners(sessionID string, msgs []claudeCodeMess
 // sessionAlreadyHarvested reports whether a summary document already exists
 // for the session in the workspace.
 func (h *ClaudeCodeHarvester) sessionAlreadyHarvested(ctx context.Context, workspace, sessionID, sourcePath string) (bool, error) {
+	// Opportunistically backfill disk: if this summary was created before
+	// write_to_disk was enabled, the file may be absent. The type assertion
+	// keeps the SessionSummarizer interface stable — mocks and other
+	// implementations that do not support disk backfill are unaffected.
+	dw, backfills := h.summarizer.(interface {
+		EnsureSummaryOnDisk(context.Context, string, SummaryMeta)
+	})
+	if !backfills {
+		// Runs for every stored session every cycle, so it leaves the text alone.
+		var stored bool
+		err := h.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM documents WHERE source_path = $1 AND workspace_hash = $2 AND content_hash <> '')`, sourcePath, workspace).Scan(&stored)
+		if err != nil {
+			return true, fmt.Errorf("lookup existing summary: %w", err)
+		}
+		return stored, nil
+	}
 	existing, err := sqlc.New(h.db).GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
 		SourcePath:    sourcePath,
 		WorkspaceHash: workspace,
@@ -668,21 +810,13 @@ func (h *ClaudeCodeHarvester) sessionAlreadyHarvested(ctx context.Context, works
 	if err != nil || existing.ContentHash == "" {
 		return false, nil
 	}
-	// Opportunistically backfill disk: if this summary was created before
-	// write_to_disk was enabled, the file may be absent. The type assertion
-	// keeps the SessionSummarizer interface stable — mocks and other
-	// implementations that do not support disk backfill are unaffected.
-	if dw, ok := h.summarizer.(interface {
-		EnsureSummaryOnDisk(context.Context, string, SummaryMeta)
-	}); ok {
-		dw.EnsureSummaryOnDisk(ctx, existing.Content, sanitizeSummaryMeta(SummaryMeta{
-			Source:        "claude",
-			SessionID:     sessionID,
-			Title:         "Claude Code Session " + sessionID,
-			CreatedAt:     existing.CreatedAt,
-			WorkspaceHash: workspace,
-		}))
-	}
+	dw.EnsureSummaryOnDisk(ctx, existing.Content, sanitizeSummaryMeta(SummaryMeta{
+		Source:        "claude",
+		SessionID:     sessionID,
+		Title:         "Claude Code Session " + sessionID,
+		CreatedAt:     existing.CreatedAt,
+		WorkspaceHash: workspace,
+	}))
 	return true, nil
 }
 
@@ -690,16 +824,24 @@ func (h *ClaudeCodeHarvester) sessionAlreadyHarvested(ctx context.Context, works
 // runs the LLM call when there is one, without writing to the store. The
 // returned write is applied by commitReconciliation inside its transaction.
 func (h *ClaudeCodeHarvester) prepareOwnerPlan(ctx context.Context, sessionID, sourcePath string, plan claudeOwnerPlan, doc *claudeSessionDoc) (ownerWrite, error) {
-	if doc != nil && doc.upToDate(plan) {
-		if skip, err := h.sessionAlreadyHarvested(ctx, plan.workspace, sessionID, sourcePath); err != nil || skip {
-			return ownerWrite{res: harvestSkipped}, err
-		}
-	}
-	// A stale document (ownership of this transcript's records changed since it
-	// was written: a later boundary, a returning owner, a newly registered
-	// nested workspace, a rewritten transcript) is replaced in place.
 	msgs := plan.msgs
 	md := renderClaudeCodeMarkdown(sessionID, msgs)
+	// A stale document (ownership of this transcript's records changed since it
+	// was written: a later boundary, a returning owner, a newly registered
+	// nested workspace, a rewritten transcript) is replaced in place. A current
+	// raw one follows its transcript, but only forward: another profile can hold
+	// a shorter copy of the session. A summary is left as it is, since
+	// refreshing it would cost an LLM call per append.
+	grown := false
+	if doc != nil && !doc.disowned && doc.upToDate(plan) {
+		grown = doc.raw && len(md) > len(doc.content)
+		if !grown {
+			skip, err := h.sessionAlreadyHarvested(ctx, plan.workspace, sessionID, sourcePath)
+			if err != nil || skip {
+				return ownerWrite{res: harvestSkipped}, err
+			}
+		}
+	}
 
 	sum := sha256.Sum256([]byte(md))
 	contentHash := hex.EncodeToString(sum[:])
@@ -754,7 +896,7 @@ func (h *ClaudeCodeHarvester) prepareOwnerPlan(ctx context.Context, sessionID, s
 		}}
 	}
 
-	if h.summarizer == nil || plan.parentID != "" {
+	if h.summarizer == nil || plan.parentID != "" || grown {
 		return rawWrite(harvestFallback), nil
 	}
 	smeta := sanitizeSummaryMeta(SummaryMeta{
@@ -863,8 +1005,9 @@ func (h *ClaudeCodeHarvester) enqueueChunks(sessionID string, chunkIDs []uuid.UU
 	h.logger.Info().Str("session", sessionID).Bool("fallback", true).Int("chunks", len(chunkIDs)).Msg("raw fallback persisted")
 }
 
-// writeRawFallbackTx upserts the owner's document and replaces its chunks
-// inside tx, which the caller commits or rolls back.
+// writeRawFallbackTx upserts the owner's document and reconciles its chunks
+// inside tx, which the caller commits or rolls back. It returns the ids of the
+// chunks it inserted.
 func (h *ClaudeCodeHarvester) writeRawFallbackTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -898,30 +1041,62 @@ func (h *ClaudeCodeHarvester) writeRawFallbackTx(
 		Content:       md,
 		SourcePath:    sourcePath,
 		Collection:    "sessions",
-		Tags:          append([]string{"claude_code", "session", "fallback"}, ticketTags...),
+		Tags:          append([]string{"claude_code", "session", claudeRawTag}, ticketTags...),
 		Metadata:      meta,
 	})
 
 	tq := sqlc.New(tx)
+	var replacedBlob sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT blob_id FROM documents WHERE source_path = $1 AND workspace_hash = $2`, params.SourcePath, workspace).Scan(&replacedBlob)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("lookup replaced content: %w", err)
+	}
 	docRow, err := tq.UpsertDocumentBySourcePath(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("upsert document: %w", err)
 	}
 
-	if err := tq.DeleteChunksByDocumentID(ctx, sqlc.DeleteChunksByDocumentIDParams{
-		DocumentID:    docRow.ID,
-		WorkspaceHash: workspace,
-	}); err != nil {
-		return nil, fmt.Errorf("delete old chunks: %w", err)
+	stored, err := storedChunks(ctx, tx, docRow.ID)
+	if err != nil {
+		return nil, err
+	}
+	wanted := make(map[string]bool, len(chunks))
+	for _, c := range chunks {
+		wanted[c.Hash] = true
+	}
+	var vanished []uuid.UUID
+	for hash, s := range stored {
+		if !wanted[hash] {
+			vanished = append(vanished, s.id)
+		}
+	}
+	if len(vanished) > 0 {
+		if err := tq.DeleteChunksByIDs(ctx, vanished); err != nil {
+			return nil, fmt.Errorf("delete vanished chunks: %w", err)
+		}
 	}
 
 	var chunkIDs []uuid.UUID
+	placed := make(map[string]bool, len(chunks))
 	for i, c := range chunks {
-		chunkHash := sha256.Sum256([]byte(c.Content))
+		// A text that repeats in the document is one row, at its first position.
+		if placed[c.Hash] {
+			continue
+		}
+		placed[c.Hash] = true
+		if s, ok := stored[c.Hash]; ok {
+			if s.index == i && s.startLine == c.StartLine && s.endLine == c.EndLine {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE chunks SET chunk_index = $2, start_line = $3, end_line = $4 WHERE id = $1`, s.id, i, c.StartLine, c.EndLine); err != nil {
+				return nil, fmt.Errorf("move chunk %d: %w", i, err)
+			}
+			continue
+		}
 		chunkID, err := tq.UpsertChunk(ctx, sqlc.UpsertChunkParams{
 			DocumentID:        docRow.ID,
 			WorkspaceHash:     workspace,
-			ContentHash:       hex.EncodeToString(chunkHash[:]),
+			ContentHash:       c.Hash,
 			Content:           c.Content,
 			ChunkIndex:        int32(i),
 			StartLine:         sql.NullInt32{Int32: int32(c.StartLine), Valid: true},
@@ -935,7 +1110,50 @@ func (h *ClaudeCodeHarvester) writeRawFallbackTx(
 		}
 		chunkIDs = append(chunkIDs, chunkID)
 	}
+
+	// Nothing collects content_blobs, so a session that is followed as it grows
+	// would leave a full copy of its text behind per append.
+	// A blob with a vector stays: deleting it cascades into a scan of embeddings.
+	if replacedBlob.Valid {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM content_blobs b WHERE b.id = $1
+			AND NOT EXISTS (SELECT 1 FROM documents WHERE blob_id = b.id)
+			AND NOT EXISTS (SELECT 1 FROM chunks WHERE blob_id = b.id)
+			AND NOT EXISTS (SELECT 1 FROM embedding_vectors WHERE blob_id = b.id)`, replacedBlob.Int64); err != nil {
+			return nil, fmt.Errorf("remove replaced content: %w", err)
+		}
+	}
 	return chunkIDs, nil
+}
+
+// storedChunk is what reconciling needs to know about an existing chunk.
+type storedChunk struct {
+	id                        uuid.UUID
+	index, startLine, endLine int
+}
+
+// storedChunks lists a document's chunks by content hash, which is unique
+// within a document.
+func storedChunks(ctx context.Context, tx *sql.Tx, documentID uuid.UUID) (map[string]storedChunk, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, content_hash, chunk_index, COALESCE(start_line, 0), COALESCE(end_line, 0) FROM chunks WHERE document_id = $1`, documentID)
+	if err != nil {
+		return nil, fmt.Errorf("list stored chunks: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]storedChunk)
+	for rows.Next() {
+		var (
+			c    storedChunk
+			hash string
+		)
+		if err := rows.Scan(&c.id, &hash, &c.index, &c.startLine, &c.endLine); err != nil {
+			return nil, fmt.Errorf("scan stored chunk: %w", err)
+		}
+		out[hash] = c
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list stored chunks: %w", err)
+	}
+	return out, nil
 }
 
 // claudeCodeMessage represents a single line from a Claude Code JSONL transcript.
@@ -1050,6 +1268,10 @@ const claudeUnattributedCwd = "unattributed"
 
 type claudeParseMode int
 
+// claudeMaxLineBytes bounds the memory one transcript line can take. A longer
+// line is not read; it counts as malformed.
+const claudeMaxLineBytes = 10 * 1024 * 1024
+
 const (
 	// parseLenient skips malformed lines.
 	parseLenient claudeParseMode = iota
@@ -1124,12 +1346,22 @@ func parseClaudeJSONL(path string, mode claudeParseMode) ([]claudeCodeMessage, e
 func scanClaudeJSONL(r io.Reader, mode claudeParseMode) ([]claudeCodeMessage, error) {
 	var msgs []claudeCodeMessage
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024) // 10MB max line
+	scanner.Buffer(make([]byte, 0, 1024*1024), claudeMaxLineBytes)
 	terminated := false
+	discarding := false // inside an oversized line, dropping it piece by piece
+	oversized := false  // the current token stands for an oversized line
 	scanner.Split(func(data []byte, atEOF bool) (advance int, token []byte, err error) {
 		advance, token, err = bufio.ScanLines(data, atEOF)
+		if token == nil && len(data) >= claudeMaxLineBytes {
+			discarding = true
+			return len(data), nil, nil
+		}
+		if token == nil && discarding && atEOF {
+			token = []byte{}
+		}
 		if token != nil {
 			terminated = advance > 0 && data[advance-1] == '\n'
+			oversized, discarding = discarding, false
 		}
 		return advance, token, err
 	})
@@ -1141,11 +1373,14 @@ func scanClaudeJSONL(r io.Reader, mode claudeParseMode) ([]claudeCodeMessage, er
 		lineNo++
 		lineTerminated := terminated
 		line := scanner.Bytes()
-		if len(line) == 0 {
+		if len(line) == 0 && !oversized {
 			continue
 		}
 		var msg claudeCodeMessage
-		unmarshalErr := json.Unmarshal(line, &msg)
+		unmarshalErr := bufio.ErrTooLong
+		if !oversized {
+			unmarshalErr = json.Unmarshal(line, &msg)
+		}
 		if mode == parseStrict {
 			if unmarshalErr != nil {
 				return nil, fmt.Errorf("invalid parent JSONL line %d: %w", lineNo, unmarshalErr)

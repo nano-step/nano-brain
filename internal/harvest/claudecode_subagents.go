@@ -50,12 +50,27 @@ func discoverClaudeSubagents(leaf, parent string) ([]string, bool, error) {
 	return paths, truncated, nil
 }
 
+// needsClaudeParent reports whether a subagent's own records leave open who
+// owns its text. Bookkeeping records never carry a cwd and are never rendered,
+// so they stay in the segment around them, as in a main transcript.
+func needsClaudeParent(child []claudeCodeMessage) bool {
+	hasCwd := false
+	for i := range child {
+		if child[i].malformed {
+			continue
+		}
+		if child[i].Cwd != "" {
+			hasCwd = true
+		} else if isConversational(&child[i]) {
+			return true
+		}
+	}
+	return !hasCwd
+}
+
 // inheritClaudeParentCwds inherits only an unambiguous single parent owner.
 func (h *ClaudeCodeHarvester) inheritClaudeParentCwds(child, parent []claudeCodeMessage) []claudeCodeMessage {
-	attr := h.attributor
-	if attr == nil {
-		attr = newCwdAttributor([]claudeWorkspaceRef{{hash: h.workspace, path: h.workspacePath}})
-	}
+	attr := h.cwdOwners()
 	first := ""
 	for _, m := range parent {
 		if m.Cwd != "" {

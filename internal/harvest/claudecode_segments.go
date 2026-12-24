@@ -296,8 +296,8 @@ type claudeProvenance struct {
 }
 
 // claudeWholeSignature marks a plan that keeps the transcript whole. Such a
-// document stays presence-based, as it always was: the first stored copy wins
-// (two profiles can hold different copies of one session id), so its content is
+// document is replaced only when the transcript stops being whole. Its growth is
+// followed by rendered length (see prepareOwnerPlan), so its content is
 // deliberately not part of the signature.
 const claudeWholeSignature = "whole"
 
@@ -311,8 +311,8 @@ type claudeOwnerPlan struct {
 	provenance *claudeProvenance
 	// signature identifies the shape of this owner's share (its segment line
 	// ranges, with the transcript's still-open last segment left open), not its
-	// length: a stored document is replaced when the shape changes and left
-	// alone while a segment merely grows. Empty for whole, unsegmented plans of
+	// length: a stored document is replaced when the shape changes, while mere
+	// growth only extends a raw one and leaves a summary alone. Empty for whole, unsegmented plans of
 	// the legacy modes.
 	signature string
 	ranges    [][2]int

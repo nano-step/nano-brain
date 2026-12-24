@@ -121,13 +121,19 @@ func TestClaudeSubagentMalformedParentDropsAndRetries(t *testing.T) {
 	}
 	childPath := filepath.Join(f.leafDir, "parent", "subagents", "agent-unknown.jsonl")
 	stamp := claudeFileStamp(childPath) + "/" + claudeFileStamp(parentPath)
-	if _, ok := f.h.processed.unchanged(childPath, stamp); ok {
-		t.Fatal("uncertain parent was cached")
+	if _, ok := f.h.processed.unchanged(childPath, stamp); !ok {
+		t.Fatal("an unreadable parent must not be read again until a file changes")
 	}
-	mixedPath := filepath.Join(f.leafDir, "parent", "subagents", "agent-mixed.jsonl")
-	if _, ok := f.h.processed.unchanged(mixedPath, claudeFileStamp(mixedPath)+"/"+claudeFileStamp(parentPath)); ok {
-		t.Fatal("mixed uncertain parent was cached")
+
+	// The repaired parent settles who owns the cwd-less records.
+	if err := os.WriteFile(parentPath, data, 0o600); err != nil {
+		t.Fatal(err)
 	}
+	if _, errors := f.harvest(); errors != 0 {
+		t.Fatalf("retry errors: %d", errors)
+	}
+	f.assertContent("alpha", "parent/subagent/agent-unknown", []string{"unknown-q0"}, nil)
+	f.assertContent("alpha", "parent/subagent/agent-mixed", []string{"allowed-q0", "secret-q0"}, nil)
 }
 
 func TestClaudeSubagentParentParseFailure(t *testing.T) {
@@ -142,8 +148,8 @@ func TestClaudeSubagentParentParseFailure(t *testing.T) {
 	f.write("parent/subagents/agent-explicit", segTurns(f.paths["alpha"], "explicit", 4))
 	f.write("parent/subagents/agent-unknown", segTurns("", "unknown", 4))
 	_, errors := f.harvest()
-	if errors != 1 {
-		t.Fatalf("expected the parent parse error, got %d", errors)
+	if errors != 0 {
+		t.Fatalf("an oversized line must not fail the parent transcript, got %d errors", errors)
 	}
 	f.assertContent("alpha", "parent/subagent/agent-explicit", []string{"explicit-q0"}, nil)
 	f.assertNoDoc("alpha", "parent/subagent/agent-unknown")

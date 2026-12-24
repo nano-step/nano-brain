@@ -537,8 +537,8 @@ func TestClaudeDiscoveryFailedWriteLeavesPreviousStateIntact(t *testing.T) {
 
 // TestClaudeDiscoveryRewriteWithSameShapeIsRevised: a transcript rewritten in
 // place with the same line ranges (a compaction, a redaction) replaces the
-// stored documents, while an ordinary append to the open last segment leaves
-// them alone.
+// stored documents, while an ordinary append to the open last segment extends
+// its owner's document and leaves the other owner's alone.
 func TestClaudeDiscoveryRewriteWithSameShapeIsRevised(t *testing.T) {
 	f := newSegFixture(t)
 	alpha, beta := f.paths["alpha"], f.paths["beta"]
@@ -548,16 +548,16 @@ func TestClaudeDiscoveryRewriteWithSameShapeIsRevised(t *testing.T) {
 		t.Fatalf("cycle 1 errors = %d", errCount)
 	}
 	f.assertContent("alpha", "ses_rw", []string{"orig-q0", "tail-q1"}, nil)
-	before := f.doc("alpha", "ses_rw")
+	before, betaBefore := f.doc("alpha", "ses_rw"), f.doc("beta", "ses_rw")
 
 	// An append to the open last segment keeps the shape of the earlier ones.
 	f.write("ses_rw", segTurns(alpha, "orig", 3), segTurns(beta, "bOne", 3), segTurns(alpha, "tail", 4))
 	if _, errCount := f.harvest(); errCount != 0 {
 		t.Fatalf("cycle 2 errors = %d", errCount)
 	}
-	same := f.doc("alpha", "ses_rw")
-	if same.ContentHash != before.ContentHash || !same.UpdatedAt.Equal(before.UpdatedAt) {
-		t.Fatal("an append to the open segment must not rewrite the stored document")
+	f.assertContent("alpha", "ses_rw", []string{"orig-q0", "tail-a3"}, []string{"bOne"})
+	if same := f.doc("beta", "ses_rw"); !same.UpdatedAt.Equal(betaBefore.UpdatedAt) {
+		t.Fatal("an append to the open segment must not rewrite another owner's document")
 	}
 
 	// The same line ranges with different content in a closed segment.
@@ -572,11 +572,10 @@ func TestClaudeDiscoveryRewriteWithSameShapeIsRevised(t *testing.T) {
 	}
 }
 
-// TestClaudeDiscoveryLegacyUnsignedParentDocumentIsLeftAlone: a document stored
-// before segmentation exists holds a session whose cwd is exactly the parent
-// root (anything with another cwd was skipped), so a nested child that
-// registers later cannot own any of it and the document stays as it is.
-func TestClaudeDiscoveryLegacyUnsignedParentDocumentIsLeftAlone(t *testing.T) {
+// TestClaudeDiscoveryLegacyUnsignedDocumentCatchesUp: a truncated document
+// stored before segmentation existed, so without a signature, is completed in
+// its own workspace and keeps its id. A summary from that time is left alone.
+func TestClaudeDiscoveryLegacyUnsignedDocumentCatchesUp(t *testing.T) {
 	f := newSegFixture(t)
 	alpha := f.paths["alpha"]
 	cwdless := segTurns("", "plain", 2)
@@ -585,22 +584,28 @@ func TestClaudeDiscoveryLegacyUnsignedParentDocumentIsLeftAlone(t *testing.T) {
 	}
 	f.write("ses_legacy", segTurns(alpha, "legacyRoot", 3))
 	f.write("ses_nocwd", cwdless)
-	for session, body := range map[string]string{"ses_legacy": "legacy body, stored before segmentation", "ses_nocwd": "legacy cwd-less body"} {
-		if _, err := f.q.UpsertDocumentBySourcePath(f.ctx, sqlc.UpsertDocumentBySourcePathParams{
+	f.write("ses_summary", segTurns(alpha, "summarized", 3))
+	raw := []string{"claude_code", "session", "fallback"}
+	ids := map[string]string{}
+	for session, tags := range map[string][]string{"ses_legacy": raw, "ses_nocwd": raw, "ses_summary": {"summary", "claude"}} {
+		row, err := f.q.UpsertDocumentBySourcePath(f.ctx, sqlc.UpsertDocumentBySourcePathParams{
 			WorkspaceHash: f.hashes["alpha"], ContentHash: "legacy-" + session, Title: "Claude Code Session " + session,
-			Content: body, SourcePath: "summary://claude/" + session, Collection: "sessions",
-			Tags: []string{"claude_code", "session", "fallback"},
-		}); err != nil {
+			Content: "legacy body", SourcePath: "summary://claude/" + session, Collection: "sessions", Tags: tags,
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
+		ids[session] = row.ID.String()
 	}
 	if _, errCount := f.harvest(); errCount != 0 {
 		t.Fatalf("harvest errors = %d", errCount)
 	}
-	for session, body := range map[string]string{"ses_legacy": "legacy body, stored before segmentation", "ses_nocwd": "legacy cwd-less body"} {
-		d := f.doc("alpha", session)
-		if d == nil || d.Content != body {
-			t.Fatalf("%s: legacy parent document must be kept as it was", session)
+	f.assertContent("alpha", "ses_legacy", []string{"legacyRoot-q0", "legacyRoot-a2"}, []string{"legacy body"})
+	f.assertContent("alpha", "ses_nocwd", []string{"plain-q0", "plain-a1"}, []string{"legacy body"})
+	f.assertContent("alpha", "ses_summary", []string{"legacy body"}, []string{"summarized"})
+	for session, id := range ids {
+		if got := f.doc("alpha", session).ID.String(); got != id {
+			t.Errorf("%s: document id changed", session)
 		}
 		f.assertNoDoc("inner", session)
 	}

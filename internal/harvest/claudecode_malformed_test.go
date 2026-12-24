@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -217,6 +218,48 @@ func TestParseClaudeTranscriptPlaceholders(t *testing.T) {
 			t.Fatalf("parseJSONLFile no-type msgs = %d, want 2", len(msgs))
 		}
 	})
+}
+
+// A line over the limit counts as malformed: a placeholder at its own line
+// number, a skipped line, or a strict failure.
+func TestScanClaudeJSONLOversizedLine(t *testing.T) {
+	oversized := bytes.Repeat([]byte("x"), 2*claudeMaxLineBytes+5)
+	body := func(tail ...[]byte) []byte {
+		return joinLines(append([][]byte{jsonlRecord("user", "/a"), oversized}, tail...)...)
+	}
+	for _, tc := range []struct {
+		name  string
+		data  []byte
+		lines []int // of the parsed records
+		bad   int   // line of the placeholder, 0 for none
+	}{
+		{"in the middle", body(jsonlRecord("assistant", "/a"), nil), []int{1, 2, 3}, 2},
+		{"last and terminated", body(nil), []int{1, 2}, 2},
+		{"last and still being written", body(), []int{1}, 0},
+		{"exact multiple of the limit, still being written", body()[:len(body())-5], []int{1}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msgs, err := scanClaudeJSONL(bytes.NewReader(tc.data), parseBoundaries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := lines(msgs); !slices.Equal(got, tc.lines) {
+				t.Fatalf("lines = %v, want %v", got, tc.lines)
+			}
+			for _, m := range msgs {
+				if m.malformed != (m.line == tc.bad) {
+					t.Fatalf("line %d: malformed = %v", m.line, m.malformed)
+				}
+			}
+			lenient, err := scanClaudeJSONL(bytes.NewReader(tc.data), parseLenient)
+			if err != nil || len(lenient) != len(tc.lines)-min(tc.bad, 1) {
+				t.Fatalf("lenient = %d records, %v", len(lenient), err)
+			}
+			if _, err := scanClaudeJSONL(bytes.NewReader(tc.data), parseStrict); err == nil {
+				t.Fatal("the strict parent parse must fail")
+			}
+		})
+	}
 }
 
 // eofAppendReader wraps a file: the first time the underlying read would

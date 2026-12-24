@@ -431,7 +431,7 @@ func TestClaudeDiscovery_NonSharedMultiProfileUnionMerge(t *testing.T) {
 	requireSessionDocument(t, q, hashA, "ses-gamma-a", "ccs-nonshared-gamma-a-token")
 }
 
-func TestClaudeDiscovery_NonSharedProfilesSameSessionIDFirstWins(t *testing.T) {
+func TestClaudeDiscovery_NonSharedProfilesEqualCopiesKeepOneDocument(t *testing.T) {
 	pgDB := setupClaudeInitTestPG(t)
 	q := sqlc.New(pgDB)
 	ctx := context.Background()
@@ -461,10 +461,10 @@ func TestClaudeDiscovery_NonSharedProfilesSameSessionIDFirstWins(t *testing.T) {
 		WorkspaceHash: wsHash,
 	})
 	if err != nil {
-		t.Fatalf("expected first-copy-wins document: %v", err)
+		t.Fatalf("expected the first of two equally long copies: %v", err)
 	}
 	if strings.Contains(doc.Content, "ccs-second-profile-beta-token") {
-		t.Fatal("first-copy-wins document must not contain the later beta profile token")
+		t.Fatal("the copies must not be merged: the later beta profile token leaked in")
 	}
 
 	harvested, skipped, errCount = h.HarvestAll(ctx, nil)
@@ -476,9 +476,9 @@ func TestClaudeDiscovery_NonSharedProfilesSameSessionIDFirstWins(t *testing.T) {
 		WorkspaceHash: wsHash,
 	})
 	if err != nil {
-		t.Fatalf("expected persisted first-copy-wins document after second harvest: %v", err)
+		t.Fatalf("expected the document to persist after the second harvest: %v", err)
 	}
 	if !strings.Contains(doc.Content, "ccs-first-profile-alpha-token") || strings.Contains(doc.Content, "ccs-second-profile-beta-token") {
-		t.Fatal("second harvest must preserve the alpha profile first-copy content")
+		t.Fatal("second harvest must preserve the alpha profile content")
 	}
 }
