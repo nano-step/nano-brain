@@ -303,7 +303,7 @@ func TestCollectRubyContents_SkipsSymlinkOutsideRoot(t *testing.T) {
 	mustSymlink(t, filepath.Join(base, "outside", "secret.rb"), filepath.Join(root, "leak.rb"))
 	mustSymlink(t, filepath.Join(root, "app.rb"), filepath.Join(root, "alias.rb"))
 
-	got := collectRubyContents(root)
+	got, _ := newTestWatcher(newMockQuerier(), 2000, 300).collectRubyContents(watchedCollection{dirPath: root})
 
 	if _, ok := got[filepath.Join(root, "leak.rb")]; ok {
 		t.Error("leak.rb resolves outside the root and must not be read")

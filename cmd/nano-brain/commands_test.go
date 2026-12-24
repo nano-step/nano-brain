@@ -118,9 +118,10 @@ func TestDoRequest_ServerError(t *testing.T) {
 }
 
 func TestDoRequest_ConnectionRefused(t *testing.T) {
-	t.Setenv("NANO_BRAIN_HOST", "localhost")
-	t.Setenv("NANO_BRAIN_PORT", "19999")
-	_, _, err := doRequest("GET", "http://localhost:19999/test", nil)
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	t.Setenv("NANO_BRAIN_NO_AUTO_START", "1")
+	_, _, err := doRequest("GET", closed.URL+"/test", nil)
 	if err == nil {
 		t.Fatal("expected error for connection refused")
 	}

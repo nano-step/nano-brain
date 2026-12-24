@@ -117,7 +117,8 @@ func TestNonRegularFilesAreSkipped(t *testing.T) {
 			ext:  ".rb",
 			run: func(t *testing.T, root string) map[string]bool {
 				read := map[string]bool{}
-				for path := range collectRubyContents(root) {
+				contents, _ := newTestWatcher(newMockQuerier(), 2000, 300).collectRubyContents(watchedCollection{dirPath: root})
+				for path := range contents {
 					read[path] = true
 				}
 				return read

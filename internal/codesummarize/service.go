@@ -52,6 +52,7 @@ type Service struct {
 	queries         ServiceQuerier
 	workspaceLister WorkspaceLister
 	embedQ          EmbedQueue
+	summaryStored   func(workspaceHash, sourceFile string)
 	logger          zerolog.Logger
 	notifyCh        chan struct{}
 	processing      atomic.Bool
@@ -79,6 +80,12 @@ func NewService(
 
 func (s *Service) WithWorkspaceLister(wl WorkspaceLister) *Service {
 	s.workspaceLister = wl
+	return s
+}
+
+// WithSummaryStored sets a function called after each stored summary document.
+func (s *Service) WithSummaryStored(fn func(workspaceHash, sourceFile string)) *Service {
+	s.summaryStored = fn
 	return s
 }
 
@@ -546,6 +553,9 @@ func (s *Service) upsertSummaryDocument(ctx context.Context, workspaceHash strin
 	})
 	if err != nil {
 		return fmt.Errorf("upsert document: %w", err)
+	}
+	if s.summaryStored != nil {
+		s.summaryStored(workspaceHash, symbol.File)
 	}
 
 	// Drop any prior chunks for this document before inserting the fresh one.

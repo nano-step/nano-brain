@@ -156,12 +156,17 @@ func sameFileIDs(ids map[string]bool, fileByID map[string]string, parentFile str
 	return same
 }
 
-// edgeIndex holds two indices over a slice of edges:
+// edgeIndex holds what buildFlow needs from a workspace's edges, whatever the
+// entry point:
 //   - bySource: exact SourceNode → []Edge
 //   - bySymbol: symbolPart(SourceNode) → []Edge (for reconciliation)
+//   - middleware: every middleware edge, in input order
+//   - serviceName: see deriveServiceName
 type edgeIndex struct {
-	bySource map[string][]graph.Edge
-	bySymbol map[string][]graph.Edge
+	bySource    map[string][]graph.Edge
+	bySymbol    map[string][]graph.Edge
+	middleware  []graph.Edge
+	serviceName string
 }
 
 func edgeConditional(e graph.Edge) bool {
@@ -190,10 +195,14 @@ func edgeConditionLabel(e graph.Edge) string {
 
 func buildIndex(edges []graph.Edge) edgeIndex {
 	idx := edgeIndex{
-		bySource: make(map[string][]graph.Edge),
-		bySymbol: make(map[string][]graph.Edge),
+		bySource:    make(map[string][]graph.Edge),
+		bySymbol:    make(map[string][]graph.Edge),
+		serviceName: deriveServiceName(edges),
 	}
 	for _, e := range edges {
+		if e.Kind == graph.EdgeMiddleware {
+			idx.middleware = append(idx.middleware, e)
+		}
 		if e.TargetNode == "<unresolved>" {
 			continue
 		}
@@ -208,7 +217,12 @@ func buildIndex(edges []graph.Edge) edgeIndex {
 // maxDepth caps the number of `calls` hops from the handler.
 // maxFanout caps the number of outgoing calls edges explored per node.
 func BuildFlow(edges []graph.Edge, entry string, maxDepth, maxFanout int) Flow {
-	idx := buildIndex(edges)
+	return buildFlow(buildIndex(edges), entry, maxDepth, maxFanout)
+}
+
+// buildFlow is BuildFlow over a prebuilt index. It only reads idx, so one index
+// serves every entry point of a workspace.
+func buildFlow(idx edgeIndex, entry string, maxDepth, maxFanout int) Flow {
 	lookupTarget := func(target string) []graph.Edge {
 		if graph.IsCanonicalJSCallTarget(target) {
 			return idx.bySource[target]
@@ -217,7 +231,8 @@ func BuildFlow(edges []graph.Edge, entry string, maxDepth, maxFanout int) Flow {
 	}
 
 	flow := Flow{
-		Entry: entry,
+		Entry:       entry,
+		ServiceName: idx.serviceName,
 	}
 
 	// Parse method and path from entry like "POST /api/topup".
@@ -270,7 +285,7 @@ func BuildFlow(edges []graph.Edge, entry string, maxDepth, maxFanout int) Flow {
 
 	// Step 3: attach middleware edges (source → handler) as guards.
 	// Middleware edges have source = middleware symbol, target = handler bare name.
-	// We scan ALL edges looking for middleware edges whose target matches a handler name.
+	// We scan every middleware edge for targets that match a handler name.
 	handlerSet := make(map[string]bool)
 	for _, h := range handlerNames {
 		handlerSet[h] = true
@@ -278,10 +293,7 @@ func BuildFlow(edges []graph.Edge, entry string, maxDepth, maxFanout int) Flow {
 			handlerSet[symbolPart(h)] = true
 		}
 	}
-	for _, e := range edges {
-		if e.Kind != graph.EdgeMiddleware {
-			continue
-		}
+	for _, e := range idx.middleware {
 		if handlerSet[e.TargetNode] {
 			mwNode := FlowNode{ID: e.SourceNode, Name: e.SourceNode, Role: RoleMiddleware}
 			addNode(mwNode)
@@ -554,11 +566,6 @@ func BuildFlow(edges []graph.Edge, entry string, maxDepth, maxFanout int) Flow {
 	}
 	for _, e := range edgeSet {
 		flow.Edges = append(flow.Edges, e)
-	}
-
-	// Derive service name from the source file paths of handler edges.
-	if flow.ServiceName == "" {
-		flow.ServiceName = deriveServiceName(edges)
 	}
 
 	return flow

@@ -124,6 +124,14 @@ type Watcher struct {
 	// path, so path alone cannot identify a collection (issue #714).
 	collections map[collectionKey]watchedCollection
 	dirty       map[collectionKey]bool
+	// rubyCurrent holds the collections whose last Ruby cross-file pass
+	// committed and whose workspace has had no graph change since. A missing
+	// entry means the next scan runs the pass.
+	rubyCurrent map[collectionKey]bool
+	// cleanedDirs holds, per collection, the ignored directories whose rows
+	// were already purged, so a scan does not purge them again. It only keeps
+	// directories the last walk stopped at.
+	cleanedDirs map[collectionKey]map[string]bool
 	// contextualReextract records workspaces whose JS/TS export surface changed.
 	// It is drained with the debounce batch, so a removed or unparsable event
 	// still re-extracts every source file in the owning workspace.
@@ -206,6 +214,8 @@ func New(db *sql.DB, queries WatcherQuerier, logger zerolog.Logger, cfg config.C
 		chunkOverlap:        cfg.Watcher.ChunkOverlap,
 		collections:         make(map[collectionKey]watchedCollection),
 		dirty:               make(map[collectionKey]bool),
+		rubyCurrent:         make(map[collectionKey]bool),
+		cleanedDirs:         make(map[collectionKey]map[string]bool),
 		contextualReextract: make(map[string]bool),
 		watchedDirs:         make(map[string]bool),
 		hotRegisterCh:       make(chan struct{}, 1),
@@ -318,6 +328,8 @@ func (w *Watcher) WatchWithFilter(collectionName, dirPath, workspaceHash, globPa
 		filter:             filter,
 		detectedFrameworks: detectedFrameworks,
 	}
+	delete(w.rubyCurrent, key)
+	delete(w.cleanedDirs, key)
 
 	if w.fsw != nil {
 		if _, err := os.Stat(absPath); err != nil {
@@ -366,6 +378,8 @@ func (w *Watcher) UnwatchCollection(workspaceHash, dirPath string) error {
 	key := collectionKey{workspaceHash: workspaceHash, dirPath: absPath}
 	delete(w.collections, key)
 	delete(w.dirty, key)
+	delete(w.rubyCurrent, key)
+	delete(w.cleanedDirs, key)
 	delete(w.warmed, key)
 	delete(w.startupAdmitted, key)
 	delete(w.startupBackfillPending, key)
@@ -587,6 +601,8 @@ func (w *Watcher) ResetWorkspace(ctx context.Context, workspaceHash string, wipe
 			w.aliasIndexes.Delete(key)
 			w.aliasIndexes.Delete(collectionKey{workspaceHash: workspaceHash, dirPath: w.collections[key].withRealRoot().dirPath})
 		}
+		delete(w.rubyCurrent, key)
+		delete(w.cleanedDirs, key)
 		w.dirty[key] = true
 	}
 	w.mu.Unlock()
@@ -622,6 +638,8 @@ func (w *Watcher) UnwatchWorkspace(workspaceHash string) error {
 		if key.workspaceHash == workspaceHash {
 			delete(w.collections, key)
 			delete(w.dirty, key)
+			delete(w.rubyCurrent, key)
+			delete(w.cleanedDirs, key)
 			delete(w.warmed, key)
 			delete(w.startupAdmitted, key)
 			delete(w.startupBackfillPending, key)
@@ -1115,6 +1133,7 @@ func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollect
 	// an unreadable subtree may hide live files, so sweeping then would
 	// delete their documents as false positives (issue #768).
 	seen := make(map[string]bool)
+	ignoredDirs := make(map[string]bool)
 	sweepSafe := true
 	edgesCurrent := true
 
@@ -1131,7 +1150,8 @@ func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollect
 		if adm.ignore(path, d.IsDir()) {
 			cleaned := false
 			if d.IsDir() {
-				cleaned = w.cleanupPathPrefix(ctx, col, path)
+				ignoredDirs[path] = true
+				cleaned = w.cleanupIgnoredDir(ctx, col, path)
 			} else {
 				cleaned = w.cleanupIgnoredDocument(ctx, col, path)
 			}
@@ -1162,6 +1182,14 @@ func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollect
 		}
 	}
 
+	w.mu.Lock()
+	for dir := range w.cleanedDirs[col.key()] {
+		if !ignoredDirs[dir] {
+			delete(w.cleanedDirs[col.key()], dir)
+		}
+	}
+	w.mu.Unlock()
+
 	// The sweep reconciles documents whose files were deleted while the
 	// server was stopped (or never produced fsnotify events). It must never
 	// run when the walk was incomplete — above all when the collection root
@@ -1176,7 +1204,12 @@ func (w *Watcher) scanCollectionNoMounts(ctx context.Context, col watchedCollect
 		edgesCurrent = false
 	}
 
-	w.resolveRubyCrossFileCalls(ctx, col)
+	w.mu.Lock()
+	rubyCurrent := w.rubyCurrent[col.key()]
+	w.mu.Unlock()
+	if !rubyCurrent {
+		w.resolveRubyCrossFileCalls(ctx, col)
+	}
 	return edgesCurrent && sweepSafe && ctx.Err() == nil
 }
 
@@ -1294,7 +1327,7 @@ func (w *Watcher) sweepMissingDocuments(ctx context.Context, col watchedCollecti
 	}
 	graphClean = true
 	if len(forms) > 0 {
-		if _, err := w.db.ExecContext(ctx,
+		if _, err := w.deleteGraphEdges(ctx,
 			`DELETE FROM graph_edges ge
 			 USING graph_nodes sf
 			 WHERE ge.workspace_id = resolve_workspace_short_id($1)
@@ -1531,7 +1564,7 @@ func (w *Watcher) deleteGraphRowsUnderPrefix(ctx context.Context, col watchedCol
 	}
 	prefix := filepath.Clean(dirPath) + "/"
 	relPrefix := collRelFile(col.dirPath, filepath.Clean(dirPath)) + "/"
-	if _, err := w.db.ExecContext(ctx,
+	if _, err := w.deleteGraphEdges(ctx,
 		`DELETE FROM graph_edges ge
 		 USING graph_nodes sf
 		 WHERE ge.workspace_id = resolve_workspace_short_id($1)
@@ -1544,6 +1577,103 @@ func (w *Watcher) deleteGraphRowsUnderPrefix(ctx context.Context, col watchedCol
 		`DELETE FROM function_flowcharts WHERE workspace_hash = $1 AND (starts_with(source_file, $2) OR starts_with(source_file, $3))`,
 		col.workspaceHash, prefix, relPrefix); err != nil {
 		w.logger.Warn().Err(err).Str("prefix", prefix).Msg("deleteGraphRowsUnderPrefix: delete flowcharts failed")
+	}
+}
+
+// markRubyStale makes the next scan of every collection of workspaceHash run
+// the Ruby cross-file pass. The pass reads the contains, calls and http edges
+// of the whole workspace, whatever language or collection they come from, so
+// any graph change counts. Call it after the change is committed: a pass that
+// began earlier may have missed it.
+func (w *Watcher) markRubyStale(workspaceHash string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for key := range w.rubyCurrent {
+		if key.workspaceHash == workspaceHash {
+			delete(w.rubyCurrent, key)
+		}
+	}
+}
+
+// deleteGraphEdges runs a graph_edges DELETE whose $1 is workspaceHash and
+// marks the Ruby pass stale if it removed, or may have removed, any row.
+func (w *Watcher) deleteGraphEdges(ctx context.Context, query, workspaceHash string, args ...any) (sql.Result, error) {
+	res, err := w.db.ExecContext(ctx, query, append([]any{workspaceHash}, args...)...)
+	if err != nil {
+		w.markRubyStale(workspaceHash)
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		w.markRubyStale(workspaceHash)
+	}
+	return res, nil
+}
+
+// cleanupIgnoredDir runs cleanupPathPrefix for an ignored directory unless an
+// earlier scan already did. The directory is recorded before the purge and
+// dropped again when it fails, so a ForgetCleanedDirs that lands meanwhile is
+// not overwritten.
+func (w *Watcher) cleanupIgnoredDir(ctx context.Context, col watchedCollection, dirPath string) (graphClean bool) {
+	key := col.key()
+	w.mu.Lock()
+	if w.cleanedDirs[key][dirPath] {
+		w.mu.Unlock()
+		return true
+	}
+	if w.cleanedDirs[key] == nil {
+		w.cleanedDirs[key] = make(map[string]bool)
+	}
+	w.cleanedDirs[key][dirPath] = true
+	w.mu.Unlock()
+
+	if w.cleanupPathPrefix(ctx, col, dirPath) {
+		return true
+	}
+	w.forgetCleanedDir(col, dirPath)
+	return false
+}
+
+// forgetCleanedDir makes the next scan purge dirPath again if it is ignored.
+// Walks that write rows call it for every directory they admit, since the
+// ignore rules may have changed after the scan.
+func (w *Watcher) forgetCleanedDir(col watchedCollection, dirPath string) {
+	w.mu.Lock()
+	delete(w.cleanedDirs[col.key()], dirPath)
+	w.mu.Unlock()
+}
+
+// ForgetCleanedDirsAbove is forgetCleanedDir for every remembered directory that
+// contains sourcePath. The code summarizer calls it for each summary it stores:
+// the source may have been ignored and purged while the model was working.
+// Summaries of files outside purged directories change nothing.
+func (w *Watcher) ForgetCleanedDirsAbove(workspaceHash, sourcePath string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for key, dirs := range w.cleanedDirs {
+		if key.workspaceHash != workspaceHash {
+			continue
+		}
+		for dir := range dirs {
+			if strings.HasPrefix(sourcePath, dir+"/") {
+				delete(dirs, dir)
+			}
+		}
+	}
+}
+
+// ForgetCleanedDirs makes the next scan purge every ignored directory of
+// workspaceHash again. Writers that run alongside the scans and may add rows
+// under a directory a scan ignores call it when they are done.
+func (w *Watcher) ForgetCleanedDirs(workspaceHash string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for key := range w.cleanedDirs {
+		if key.workspaceHash == workspaceHash {
+			delete(w.cleanedDirs, key)
+		}
 	}
 }
 
@@ -1577,7 +1707,7 @@ func (w *Watcher) cleanupPathPrefix(ctx context.Context, col watchedCollection, 
 	// prefix. source_file is stored workspace-relative or absolute, so match both.
 	relPrefix := collRelFile(col.dirPath, filepath.Clean(dirPath)) + "/"
 	graphClean = true
-	if _, err := w.db.ExecContext(ctx,
+	if _, err := w.deleteGraphEdges(ctx,
 		`DELETE FROM graph_edges ge
 		 USING graph_nodes sf
 		 WHERE ge.workspace_id = resolve_workspace_short_id($1)
@@ -1647,7 +1777,7 @@ func (w *Watcher) deleteGraphRowsForFile(ctx context.Context, col watchedCollect
 	if filePath != relFile {
 		forms = append(forms, filePath)
 	}
-	if _, err := w.db.ExecContext(ctx,
+	if _, err := w.deleteGraphEdges(ctx,
 		`DELETE FROM graph_edges ge
 		 USING graph_nodes sf
 		 WHERE ge.workspace_id = resolve_workspace_short_id($1)
@@ -2006,6 +2136,10 @@ func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollecti
 		relPath = filePath
 	}
 	relFile := filepath.ToSlash(relPath)
+	isRuby := filepath.Ext(filePath) == ".rb"
+	if isRuby {
+		defer w.markRubyStale(col.workspaceHash)
+	}
 
 	ic := graph.ImportContext{
 		AliasMap: w.aliasIndexFor(col.workspaceHash, col.dirPath).AliasMapFor(relFile),
@@ -2022,6 +2156,9 @@ func (w *Watcher) extractAndUpsertEdges(ctx context.Context, col watchedCollecti
 	if err != nil {
 		log.Warn().Err(err).Str("file", filePath).Msg("graph edge extraction failed")
 		return fmt.Errorf("extract graph edges for %s: %w", filePath, err)
+	}
+	if !isRuby && (len(edges) > 0 || w.hasGraphRowsForFile(ctx, col, filePath)) {
+		defer w.markRubyStale(col.workspaceHash)
 	}
 
 	tx, err := w.db.BeginTx(ctx, nil)
@@ -2143,6 +2280,7 @@ func (w *Watcher) ReextractSymbolsForWorkspace(ctx context.Context, workspaceHas
 	}
 	ctx, release := w.leaseWorkspace(ctx, workspaceHash)
 	defer release()
+	defer w.ForgetCleanedDirs(workspaceHash)
 
 	w.mu.Lock()
 	var cols []watchedCollection
@@ -2380,6 +2518,9 @@ func (w *Watcher) deleteStaleSymbolSpanDocs(ctx context.Context, col watchedColl
 func (w *Watcher) ReextractEdgesForWorkspace(ctx context.Context, workspaceHash string) int {
 	ctx, release := w.leaseWorkspace(ctx, workspaceHash)
 	defer release()
+	defer w.ForgetCleanedDirs(workspaceHash)
+	// A scan's Ruby pass running alongside may commit last with older inputs.
+	defer w.markRubyStale(workspaceHash)
 	res := w.reextractEdges(ctx, workspaceHash)
 	if w.graphRegistry != nil {
 		w.resolveExpressMounts(ctx, workspaceHash)
@@ -2443,6 +2584,7 @@ func (w *Watcher) reextractEdges(ctx context.Context, workspaceHash string) (res
 				return nil
 			}
 			if d.IsDir() {
+				w.forgetCleanedDir(col, path)
 				return nil
 			}
 			if info, ierr := d.Info(); ierr == nil && info.Size() > w.maxFileSize {
@@ -2549,7 +2691,7 @@ func (w *Watcher) sweepOrphanGraphRows(ctx context.Context, workspaceHash string
 	}
 	keep = append(keep, expressVersionFile)
 
-	edgeRes, err := w.db.ExecContext(ctx,
+	edgeRes, err := w.deleteGraphEdges(ctx,
 		`DELETE FROM graph_edges ge
 		 USING graph_nodes sf
 		 WHERE ge.workspace_id = resolve_workspace_short_id($1)
@@ -2716,6 +2858,21 @@ func (w *Watcher) resolveRubyCrossFileCalls(ctx context.Context, col watchedColl
 		return
 	}
 
+	// Set before the inputs are read and undone unless the pass commits, so a
+	// change that arrives while it runs still makes the next scan repeat it.
+	key := col.key()
+	w.mu.Lock()
+	w.rubyCurrent[key] = true
+	w.mu.Unlock()
+	current := false
+	defer func() {
+		if !current {
+			w.mu.Lock()
+			delete(w.rubyCurrent, key)
+			w.mu.Unlock()
+		}
+	}()
+
 	tq := sqlc.New(w.db)
 	allEdges, err := tq.ListAllEdgesByWorkspace(ctx, col.workspaceHash)
 	if err != nil {
@@ -2752,7 +2909,10 @@ func (w *Watcher) resolveRubyCrossFileCalls(ctx context.Context, col watchedColl
 	classIndex := graph.BuildClassIndex(containsEdges)
 	resolver := graph.NewRubyCrossFileResolver(classIndex, w.logger)
 
-	fileContents := collectRubyContents(col.dirPath)
+	fileContents, unread := w.collectRubyContents(col)
+	if unread != nil {
+		w.logger.Warn().Err(unread).Str("workspace", col.workspaceHash).Msg("ruby resolver: some files could not be read, the next scan repeats the pass")
+	}
 
 	var resolvedEdges []graph.Edge
 	if len(callsEdges) > 0 {
@@ -2833,6 +2993,7 @@ func (w *Watcher) resolveRubyCrossFileCalls(ctx context.Context, col watchedColl
 		w.logger.Warn().Err(err).Str("workspace", col.workspaceHash).Msg("ruby resolver: tx commit failed")
 		return
 	}
+	current = unread == nil
 
 	w.logger.Info().
 		Str("workspace", col.workspaceHash).
@@ -2849,33 +3010,66 @@ func isRegularFile(path string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
-func collectRubyContents(dirPath string) map[string][]byte {
-	contents := make(map[string][]byte)
-	realRoot, err := filepath.EvalSymlinks(dirPath)
-	if err != nil {
-		return contents
+// collectRubyContents reads the .rb files of col that a scan would index, so
+// the pass adds no edge for a file the scan ignores. unread is the first error
+// that may have hidden an existing file.
+func (w *Watcher) collectRubyContents(col watchedCollection) (contents map[string][]byte, unread error) {
+	contents = make(map[string][]byte)
+	col = col.withRealRoot()
+	if col.realRoot == "" {
+		return contents, fmt.Errorf("cannot resolve collection root %s", col.dirPath)
 	}
-	_ = filepath.WalkDir(dirPath, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	note := func(err error) {
+		if unread == nil && !errors.Is(err, fs.ErrNotExist) {
+			unread = err
+		}
+	}
+	adm := newWalkAdmitter(col.filter)
+	_ = filepath.WalkDir(col.dirPath, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			note(err)
+			return nil
+		}
+		if adm.ignore(path, d.IsDir()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			w.forgetCleanedDir(col, path)
 			return nil
 		}
 		if filepath.Ext(path) != ".rb" {
 			return nil
 		}
-		if d.Type()&fs.ModeSymlink != 0 && checkResolvedPath(dirPath, realRoot, nil, path) != nil {
+		if d.Type()&fs.ModeSymlink != 0 {
+			if err := checkResolvedPath(col.dirPath, col.realRoot, col.filter, path); err != nil {
+				if !errors.Is(err, ErrOutsideRoot) && !errors.Is(err, ErrTargetDenied) {
+					note(err)
+				}
+				return nil
+			}
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			note(err)
 			return nil
 		}
-		if !d.Type().IsRegular() && !isRegularFile(path) {
+		if !info.Mode().IsRegular() || info.Size() > w.maxFileSize {
 			return nil
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
+			note(err)
 			return nil
 		}
-		contents[path] = data
+		if !isBinaryContent(data) {
+			contents[path] = data
+		}
 		return nil
 	})
-	return contents
+	return contents, unread
 }
 
 func hasRailsFramework(fws []string) bool {

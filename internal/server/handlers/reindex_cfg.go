@@ -59,7 +59,7 @@ var cfgExts = map[string]bool{
 // @Security     WorkspaceRegisteredAuth
 // @Security     CSRFToken
 // @Router       /api/v1/reindex-cfg [post]
-func ReindexCFG(queries ReindexCFGQuerier, graphReg *graph.Registry, logger zerolog.Logger) echo.HandlerFunc {
+func ReindexCFG(queries ReindexCFGQuerier, graphReg *graph.Registry, w *watcher.Watcher, logger zerolog.Logger) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		start := time.Now()
 
@@ -92,6 +92,10 @@ func ReindexCFG(queries ReindexCFGQuerier, graphReg *graph.Registry, logger zero
 		if codeRoot == "" {
 			return echo.NewHTTPError(http.StatusInternalServerError, "no code collection found")
 		}
+
+		// This walk does not know the collection's exclude patterns, so it can
+		// write flowcharts under a directory the watcher ignores.
+		defer w.ForgetCleanedDirs(workspace)
 
 		var filesProcessed, cfgsExtracted int
 

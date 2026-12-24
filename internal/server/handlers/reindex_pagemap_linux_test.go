@@ -49,7 +49,7 @@ func TestReindexCFG_FullWalk_PagemapIgnoreFiles(t *testing.T) {
 			c := e.NewContext(req, rec)
 			c.Set("workspace", "ws123")
 
-			serveOrFailOnBlock(t, "", handlers.ReindexCFG(mq, graph.NewRegistry(), zerolog.Nop()), c)
+			serveOrFailOnBlock(t, "", handlers.ReindexCFG(mq, graph.NewRegistry(), nil, zerolog.Nop()), c)
 
 			if rec.Code != http.StatusOK {
 				t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())

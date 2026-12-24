@@ -168,12 +168,13 @@ func (m *Materializer) Materialize(ctx context.Context, workspaceHash string) er
 	}
 
 	// 3. Build and upsert a flow doc for each entry.
+	idx := buildIndex(edges)
 	currentSourcePaths := make(map[string]struct{}, len(entrySet))
 	for entry := range entrySet {
 		sourcePath := "flow://" + entry
 		currentSourcePaths[sourcePath] = struct{}{}
 
-		f := BuildFlow(edges, entry, m.maxDepth, m.maxFanout)
+		f := buildFlow(idx, entry, m.maxDepth, m.maxFanout)
 
 		// The deterministic text summary is the dedup signature. The optional
 		// LLM summary only changes the *display* content; we keep the signature
