@@ -728,7 +728,8 @@ func startServer(configPath string) {
 		csProvider := codesummarize.NewLLMProvider(cfg.CodeSummarization, logger)
 		csBudget := codesummarize.NewBudgetTracker(queries)
 		csSvc := codesummarize.NewService(cfg.CodeSummarization, csProvider, csBudget, queries, eq, logger).
-			WithWorkspaceLister(queries)
+			WithWorkspaceLister(queries).
+			WithSummaryStored(fw.ForgetCleanedDirsAbove)
 		srv.SetCodeSummarizer(csSvc)
 		fw.WithSummarizeNotify(csSvc.Notify)
 		if !cfg.Server.ServeOnly {

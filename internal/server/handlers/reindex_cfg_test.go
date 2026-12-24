@@ -71,7 +71,7 @@ func TestReindexCFG_NoJSTSFiles(t *testing.T) {
 	}
 	reg := graph.NewRegistry()
 
-	h := handlers.ReindexCFG(mq, reg, zerolog.Nop())
+	h := handlers.ReindexCFG(mq, reg, nil, zerolog.Nop())
 	if err := h(c); err != nil {
 		t.Fatalf("handler error: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestReindexCFG_WithJSFile(t *testing.T) {
 	}
 	reg := graph.NewRegistry()
 
-	h := handlers.ReindexCFG(mq, reg, zerolog.Nop())
+	h := handlers.ReindexCFG(mq, reg, nil, zerolog.Nop())
 	if err := h(c); err != nil {
 		t.Fatalf("handler error: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestReindexCFG_NilGraphRegistry(t *testing.T) {
 
 	mq := &mockReindexCFGQuerier{}
 
-	h := handlers.ReindexCFG(mq, nil, zerolog.Nop())
+	h := handlers.ReindexCFG(mq, nil, nil, zerolog.Nop())
 	err := h(c)
 	if err == nil {
 		t.Fatal("expected error for nil graph registry")
@@ -217,7 +217,7 @@ func TestReindexCFG_SkipsSymlinksNotResolvingToAdmittedFiles(t *testing.T) {
 			c := e.NewContext(req, rec)
 			c.Set("workspace", "ws123")
 
-			if err := handlers.ReindexCFG(mq, graph.NewRegistry(), zerolog.Nop())(c); err != nil {
+			if err := handlers.ReindexCFG(mq, graph.NewRegistry(), nil, zerolog.Nop())(c); err != nil {
 				t.Fatalf("handler error: %v", err)
 			}
 			if rec.Code != http.StatusOK {

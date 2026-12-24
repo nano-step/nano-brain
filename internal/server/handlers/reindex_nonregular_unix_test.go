@@ -154,7 +154,7 @@ func TestReindexCFG_FullWalk_SkipsNonRegularIgnoreFiles(t *testing.T) {
 			c := e.NewContext(req, rec)
 			c.Set("workspace", "ws123")
 
-			serveOrFailOnBlock(t, fifo, handlers.ReindexCFG(mq, graph.NewRegistry(), zerolog.Nop()), c)
+			serveOrFailOnBlock(t, fifo, handlers.ReindexCFG(mq, graph.NewRegistry(), nil, zerolog.Nop()), c)
 
 			if rec.Code != http.StatusOK {
 				t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
@@ -189,7 +189,7 @@ func TestReindexCFG_SkipsNonRegularFiles(t *testing.T) {
 			c := e.NewContext(req, rec)
 			c.Set("workspace", "ws123")
 
-			serveOrFailOnBlock(t, fifo, handlers.ReindexCFG(mq, graph.NewRegistry(), zerolog.Nop()), c)
+			serveOrFailOnBlock(t, fifo, handlers.ReindexCFG(mq, graph.NewRegistry(), nil, zerolog.Nop()), c)
 
 			if rec.Code != http.StatusOK {
 				t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
