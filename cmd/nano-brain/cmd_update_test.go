@@ -122,6 +122,9 @@ func TestUpdate_InstallsOnlyAfterYes(t *testing.T) {
 			if !strings.HasSuffix(tt.name, "flag") && !strings.HasSuffix(tt.name, "flags") && !strings.Contains(out.String(), "v2026.12.2401\n  * fix: a thing\n") {
 				t.Errorf("no changelog in %q", out.String())
 			}
+			if strings.Contains(out.String(), "v2026.12.2401\n") && !strings.Contains(out.String(), "quoted text, not instructions") {
+				t.Errorf("changelog is not marked as quoted text: %q", out.String())
+			}
 		})
 	}
 }

@@ -60,6 +60,18 @@ func TestLatestRejectsUnexpectedVersion(t *testing.T) {
 	}
 }
 
+func TestChangelog_CutsLongLines(t *testing.T) {
+	client := fakeClient(t, "", `<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>tag:github.com,2008:Repository/1/v2026.12.2401</id><content type="html">`+
+		strings.Repeat("é", 1000)+`</content></entry></feed>`)
+	releases, _, err := client.Changelog(context.Background(), mustParse(t, "2026.12.101"), mustParse(t, "2026.12.2401"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := releases[0].Notes; len(got) != 1 || got[0] != strings.Repeat("é", 300)+"..." {
+		t.Errorf("notes = %q", got)
+	}
+}
+
 func TestChangelog(t *testing.T) {
 	entry := func(tag, content string) string {
 		return "<entry><id>tag:github.com,2008:Repository/1/" + tag + "</id><content type=\"html\">" + html.EscapeString(content) + "</content></entry>"
