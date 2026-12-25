@@ -53,6 +53,7 @@ type Config struct {
 	Intelligence        IntelligenceConfig        `koanf:"intelligence" json:"intelligence"`
 	Bench               BenchConfig               `koanf:"bench" json:"bench"`
 	Flow                FlowConfig                `koanf:"flow" json:"flow"`
+	Updates             UpdatesConfig             `koanf:"updates" json:"updates"`
 }
 
 // ServerConfig holds server configuration.
@@ -289,6 +290,11 @@ type StorageConfig struct {
 
 type TelemetryConfig struct {
 	RetentionDays int `koanf:"retention_days" json:"retention_days"`
+}
+
+// UpdatesConfig controls the daily look for a newer nano-brain release.
+type UpdatesConfig struct {
+	Check bool `koanf:"check" json:"check"`
 }
 
 // LoggingConfig holds logging configuration.

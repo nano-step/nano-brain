@@ -1476,6 +1476,9 @@
           "embedding_queue_depth": {
             "type": "integer"
           },
+          "executable": {
+            "type": "string"
+          },
           "export_cleanup_pending": {
             "type": "integer"
           },
@@ -1485,11 +1488,17 @@
           "harvester_status": {
             "$ref": "#/components/schemas/handlers.harvesterStatusResponse"
           },
+          "launchd_service": {
+            "type": "string"
+          },
           "migration_version": {
             "type": "integer"
           },
           "pg_status": {
             "type": "string"
+          },
+          "pid": {
+            "type": "integer"
           },
           "queue_capacity": {
             "type": "integer"

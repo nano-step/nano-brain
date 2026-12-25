@@ -69,6 +69,10 @@ For OpenCode, you can bootstrap the current workspace with `npx @nano-step/nano-
 
 ## Upgrading
 
+`nano-brain update` shows the changelog since your version, asks, and installs the new version. It installs only copies from `npm install -g`; for others it says how to update them. It restarts a server that launchd runs. Restart any other server yourself, with the flags you started it with.
+
+The server also asks npm once a day for a newer version. When there is one, your agent offers it at the start of a session and shows the changelog. It installs nothing without your yes, and a version you decline is not offered again. This needs a client that shows MCP server instructions to its model: Claude Code does, Codex does not. Set `updates.check: false` to turn this off.
+
 Schema migrations run automatically when `nano-brain serve` starts, or explicitly via `nano-brain db:migrate`.
 
 When upgrading an existing pre-`v30` database to the normalized storage schema (~45%–77% smaller disk footprint via deduplicated `content_blobs`, `halfvec(768)` vectors, and interned graph/entity dictionaries):

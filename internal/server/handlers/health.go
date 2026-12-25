@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -63,12 +66,13 @@ type Health struct {
 	migrationVersion int64
 	harvestStatus    HarvestStatusSnapshot
 	exportCleanupDB  *sql.DB
+	executable       string
 }
 
 func (h *Health) SetExportCleanupDB(db *sql.DB) { h.exportCleanupDB = db }
 
 func NewHealth(pool PoolChecker, logger zerolog.Logger, version string, startTime time.Time, queue EmbedQueueInfo, getCfg func() (config.HarvesterConfig, config.IntervalsConfig), counter WorkspaceCounter, embedCfg config.EmbeddingConfig, migrationVersion int64) *Health {
-	return &Health{pool: pool, queue: queue, logger: logger, version: version, startTime: startTime, getCfg: getCfg, counter: counter, embedCfg: embedCfg, migrationVersion: migrationVersion}
+	return &Health{pool: pool, queue: queue, logger: logger, version: version, startTime: startTime, getCfg: getCfg, counter: counter, embedCfg: embedCfg, migrationVersion: migrationVersion, executable: executablePath()}
 }
 
 func (h *Health) SetHarvestStatus(s HarvestStatusSnapshot) {
@@ -127,6 +131,9 @@ type statusResponse struct {
 	QueuePending         int64                   `json:"queue_pending"`
 	HarvesterStatus      harvesterStatusResponse `json:"harvester_status"`
 	Version              string                  `json:"version,omitempty"`
+	LaunchdService       string                  `json:"launchd_service,omitempty"`
+	PID                  int                     `json:"pid"`
+	Executable           string                  `json:"executable"`
 }
 
 // Health godoc
@@ -152,6 +159,29 @@ func (h *Health) Health(c echo.Context) error {
 		UptimeS:        int64(time.Since(h.startTime).Seconds()),
 		WorkspaceCount: h.workspaceCount(c.Request().Context()),
 	})
+}
+
+// executablePath is read when the server starts: an update replaces the file.
+func executablePath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		return resolved
+	}
+	return exe
+}
+
+// launchdService returns the name of the launchd job this process was started
+// from, which `nano-brain update` needs to restart it. launchd sets "0" or
+// "application.<bundle>" for processes started from a terminal or an app.
+func launchdService() string {
+	name := os.Getenv("XPC_SERVICE_NAME")
+	if name == "0" || strings.HasPrefix(name, "application.") {
+		return ""
+	}
+	return name
 }
 
 // Status godoc
@@ -203,6 +233,9 @@ func (h *Health) Status(c echo.Context) error {
 		WorkspaceCount:      h.workspaceCount(c.Request().Context()),
 		HarvesterStatus:     harvestStatus,
 		Version:             h.version,
+		LaunchdService:      launchdService(),
+		PID:                 os.Getpid(),
+		Executable:          h.executable,
 	}
 
 	if h.queue != nil {

@@ -85,6 +85,9 @@ func getDefaults() *Config {
 		Telemetry: TelemetryConfig{
 			RetentionDays: 90,
 		},
+		Updates: UpdatesConfig{
+			Check: true,
+		},
 		Logging: LoggingConfig{
 			Level: "info",
 			File:  "",

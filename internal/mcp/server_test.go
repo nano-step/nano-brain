@@ -1,9 +1,14 @@
 package mcp_test
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
+
+	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/nano-brain/nano-brain/internal/mcp"
 )
@@ -53,6 +58,46 @@ func TestServerInstructions(t *testing.T) {
 	for _, want := range []string{"memory_workspaces_resolve", "memory_workspaces_list", "covered_by", "nano-brain init"} {
 		if !strings.Contains(first, want) {
 			t.Errorf("first paragraph missing %q", want)
+		}
+	}
+}
+
+func TestAddNotice(t *testing.T) {
+	notice := ""
+	server := mcp.NewMCPServer("test")
+	mcp.AddNotice(server, func() string { return notice })
+	instructions := func() string {
+		t.Helper()
+		ct, st := mcpsdk.NewInMemoryTransports()
+		if _, err := server.Connect(context.Background(), st, nil); err != nil {
+			t.Fatal(err)
+		}
+		session, err := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "c", Version: "v0"}, nil).Connect(context.Background(), ct, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Close()
+		return session.InitializeResult().Instructions
+	}
+	for _, text := range []string{"", "update available", ""} {
+		notice = text
+		want := mcp.ServerInstructions
+		if text != "" {
+			want += "\n\n" + text
+		}
+		if got := instructions(); got != want {
+			t.Errorf("notice %q: instructions = %q", text, got)
+		}
+
+		// The SDK client uses server/discover; older clients send initialize.
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"0"}}}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		rec := httptest.NewRecorder()
+		mcp.NewStreamableHTTPHandler(server).ServeHTTP(rec, req)
+		if got := strings.Contains(rec.Body.String(), "update available"); rec.Code != http.StatusOK || got != (text != "") {
+			t.Errorf("notice %q: initialize returned %d %s", text, rec.Code, rec.Body)
 		}
 	}
 }

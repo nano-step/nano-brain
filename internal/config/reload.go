@@ -67,6 +67,7 @@ func Reload(configPath string, current, restartBaseline *Config) (*Config, *Relo
 		{"search.limit", true, newCfg.Search.Limit != current.Search.Limit},
 		{"storage.max_file_size", false, newCfg.Storage.MaxFileSize != restartBaseline.Storage.MaxFileSize},
 		{"storage.max_size", false, newCfg.Storage.MaxSize != restartBaseline.Storage.MaxSize},
+		{"updates.check", false, newCfg.Updates.Check != restartBaseline.Updates.Check},
 		{"watcher.debounce_ms", false, newCfg.Watcher.DebounceMs != restartBaseline.Watcher.DebounceMs},
 		{"watcher.reindex_interval", false, newCfg.Watcher.ReindexInterval != restartBaseline.Watcher.ReindexInterval},
 		{"intervals.session_poll", false, newCfg.Intervals.SessionPoll != restartBaseline.Intervals.SessionPoll},
