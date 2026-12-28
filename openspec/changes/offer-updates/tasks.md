@@ -9,5 +9,5 @@
 - [x] 2.1 Unit tests with `-race`
 - [x] 2.2 `smoke:e2e`: separate server, HOME, npm prefix and launchd job; offer in Claude Code, skip, real npm install and restart
 - [x] 2.3 Independent review
-- [ ] 2.4 GitHub issue
+- [x] 2.4 GitHub issue #808
 - [ ] 2.5 `openspec archive offer-updates`
