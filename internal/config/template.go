@@ -197,6 +197,11 @@ storage:
 telemetry:
   retention_days: 90
 
+updates:
+  # Ask registry.npmjs.org once a day for a newer nano-brain. Agents then offer
+  # the update; nothing is installed without a yes.
+  check: true
+
 logging:
   level: info
   # file: defaults to ~/.nano-brain/logs/nano-brain.log when blank.

@@ -108,6 +108,7 @@ Flags:
   --json     Output JSON`)},
 		"status":  {print: helpText("Usage: nano-brain status [--json]\n\nShow server status.")},
 		"version": {print: helpText("Usage: nano-brain version [--json] [--which]\n\nShow the version; --which also shows the binary path and source.")},
+		"update":  {valueFlags: "--yes --skip", print: helpText(updateUsage)},
 		"query":   stub("query"),
 		"search":  stub("search"),
 		"vsearch": stub("vsearch"),

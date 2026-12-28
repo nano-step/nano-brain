@@ -30,6 +30,7 @@ import (
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/nano-brain/nano-brain/internal/summarize"
 	"github.com/nano-brain/nano-brain/internal/symbol"
+	"github.com/nano-brain/nano-brain/internal/update"
 	"github.com/nano-brain/nano-brain/internal/watcher"
 	"github.com/rs/zerolog"
 	"golang.org/x/sync/errgroup"
@@ -192,6 +193,9 @@ func main() {
 			return
 		case "version":
 			runVersionCmd(args[1:])
+			return
+		case "update":
+			runUpdateCmd(args[1:])
 			return
 		default:
 			fmt.Fprintf(os.Stderr, "Unknown command: %s\n\n", args[0])
@@ -573,6 +577,18 @@ func startServer(configPath string) {
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
+
+	// A container is updated by pulling an image, not by `nano-brain update`.
+	if current, released := update.ParseVersion(Version); released && cfg.Updates.Check && !cfg.Server.ServeOnly && !isContainer() {
+		if skipFile, err := updateSkipFile(); err != nil {
+			logger.Warn().Err(err).Msg("update check disabled")
+		} else {
+			checker := update.NewChecker(update.NewClient(), updatePackage(resolveBinaryPath()), current, skipFile, logger)
+			srv.SetAgentNotice(checker.Notice)
+			g.Go(func() error { return checker.Run(gctx) })
+		}
+	}
+
 	exportCleanup := summarize.NewExportCleanup(db, cfg.Summarization.OutputDir, logger)
 	if !cfg.Server.ServeOnly {
 		g.Go(func() error { return exportCleanup.Run(gctx) })

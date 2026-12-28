@@ -359,6 +359,14 @@ Cross-encoder reranking for higher precision.
 
 ---
 
+## updates
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `updates.check` | bool | `true` | Ask `registry.npmjs.org` once a day for a newer version and let agents offer it. Nothing is installed without a yes. Env: `NANO_BRAIN_UPDATES_CHECK` |
+
+---
+
 ## logging
 
 | Key | Type | Default | Description |
@@ -574,6 +582,9 @@ storage:
 
 telemetry:
   retention_days: 90
+
+updates:
+  check: true
 
 logging:
   level: info

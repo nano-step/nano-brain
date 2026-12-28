@@ -228,6 +228,12 @@ func (s *Server) Echo() *echo.Echo {
 	return s.echo
 }
 
+// SetAgentNotice adds a message to the MCP instructions of every client that
+// connects from now on.
+func (s *Server) SetAgentNotice(notice func() string) {
+	internalmcp.AddNotice(s.mcpServer, notice)
+}
+
 func (s *Server) SetHarvestRunner(r handlers.HarvestRunner) {
 	s.harvestMu.Lock()
 	s.harvestRunner = r

@@ -50,7 +50,7 @@ All memory operations use the `npx nano-brain` CLI via the Bash tool.
 | Command | Use When |
 |---------|----------|
 | `npx nano-brain status` | Check index health, embedding progress |
-| `npx nano-brain update` | Refresh all collection indexes |
+| `npx nano-brain update --check` | Show a newer version and its changelog |
 | `npx nano-brain harvest` | Harvest past AI sessions into searchable markdown |
 | `npx nano-brain embed` | Generate embeddings for unembedded chunks |
 | `npx nano-brain init --root=<path>` | Re-index a workspace |
@@ -73,7 +73,7 @@ npx nano-brain write "Decision: Use Redis for session storage. Why: Better perfo
 npx nano-brain write "Updated: Now using Redis Cluster" --supersedes=~/.nano-brain/memory/2026-03-01-redis.md --tags=decision,redis
 ```
 
-Alternatively, create a markdown file directly and run `npx nano-brain update` to index it.
+Alternatively, create a markdown file directly and run `npx nano-brain reindex --root=<path>` to index it.
 
 ## When to Use Memory
 
@@ -142,4 +142,4 @@ For large result sets, use **compact mode** to save ~70% tokens:
 | 0 codebase docs | Run `/nano-brain-init` |
 | Embeddings stuck | Check Ollama running: `ollama serve` |
 | Stale results | Run `/nano-brain-reindex` |
-| New notes not searchable | Run `npx nano-brain update` |
+| New notes not searchable | Run `npx nano-brain reindex --root=<path>` |

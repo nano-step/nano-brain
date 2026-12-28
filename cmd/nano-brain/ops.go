@@ -565,6 +565,7 @@ Commands:
   doctor             Check prerequisites (PostgreSQL, pgvector, embedding provider)
   status             Show server status
   version            Show version
+  update             Show the changelog of a newer version and install it (--check, --yes, --skip)
   config show        Show current configuration
   config check       Validate configuration
   query              Hybrid search (BM25 + vector)    [--scope all|workspace] [--workspace <hash>] [--tags t1,t2,...]
