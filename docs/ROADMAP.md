@@ -303,7 +303,7 @@ Phase 10 — Deployment & Security (Planned)
 ## Open Questions
 
 1. **Pillar 4 scope**: Proactive suggestions only, or auto-execution? (Needs design discussion)
-2. **Cross-workspace search**: #156 — privacy implications of searching across all workspaces?
+2. **Cross-workspace search**: #156 — privacy implications of searching across all workspaces? With auth on, `all` expands to the caller's granted workspaces only; see the cross-workspace read paths in [ROADMAP-ENTERPRISE.md](ROADMAP-ENTERPRISE.md) (E2).
 3. **Memory consolidation**: #154 — Thompson Sampling for relevance ranking — need benchmarks first?
 4. **Ruby limitations**: No `before_action`/`after_action`, no ActiveRecord dynamic methods, no metaprogramming — worth implementing?
 5. **Benchmark accuracy**: How to improve P@5 from 0.749 to 0.9+ — better embedding models, HyDE, or reranking?
