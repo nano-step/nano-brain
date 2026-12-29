@@ -67,8 +67,14 @@ func main() {
 	flag.Usage = func() { printUsage(os.Stderr) }
 	flag.Parse()
 
+	// Subcommand parsers are hand-rolled and, for several commands, only
+	// recognise the separated form "--flag value". Rewrite "--flag=value"
+	// into that form once, before help resolution and dispatch, so the
+	// documented "--flag=value" invocations work everywhere (#717).
+	cliArgs := splitSubcommandEquals(flag.Args())
+
 	// Help is answered before config loading, logging or any handler.
-	if name, ok := resolveHelp(flag.Args()); ok {
+	if name, ok := resolveHelp(cliArgs); ok {
 		topic, known := helpTopics[name]
 		if !known {
 			fmt.Fprintf(os.Stderr, "Unknown help topic: %s\n\n", name)
@@ -90,7 +96,7 @@ func main() {
 		return
 	}
 
-	if args := flag.Args(); len(args) > 0 {
+	if args := cliArgs; len(args) > 0 {
 		switch args[0] {
 		case "serve":
 			runServeCmd(args[1:], configPath)
