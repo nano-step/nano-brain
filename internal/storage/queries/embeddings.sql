@@ -119,24 +119,30 @@ LIMIT $1;
 DELETE FROM embeddings WHERE workspace_id = resolve_workspace_short_id($1);
 
 -- name: VectorSearch :many
-SELECT e.id, e.chunk_id, c.workspace_hash,
-       cb.content, c.metadata, c.document_id,
-       d.source_path, d.title, d.collection, d.tags,
-       d.created_at, d.updated_at,
-       CAST(1 - (ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)) AS double precision) AS score
-FROM embeddings e
-JOIN embedding_vectors ev ON ev.id = e.vector_id
-JOIN chunks c ON e.chunk_id = c.id
-JOIN content_blobs cb ON cb.id = c.blob_id
-JOIN documents d ON c.document_id = d.id
-WHERE e.workspace_id = resolve_workspace_short_id(sqlc.arg(workspace_hash))
-  AND (sqlc.narg('chunk_type')::text IS NULL OR c.chunk_type = sqlc.narg('chunk_type'))
-  AND (sqlc.narg('updated_after')::timestamptz IS NULL OR d.updated_at >= sqlc.narg('updated_after'))
-  AND (sqlc.narg('updated_before')::timestamptz IS NULL OR d.updated_at <= sqlc.narg('updated_before'))
-  AND (sqlc.narg('created_after')::timestamptz IS NULL OR d.created_at >= sqlc.narg('created_after'))
-  AND (sqlc.narg('created_before')::timestamptz IS NULL OR d.created_at <= sqlc.narg('created_before'))
-ORDER BY ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)
-LIMIT sqlc.arg(max_results);
+-- hnsw.iterative_scan = relaxed_order (see NewPool) can return rows slightly out of
+-- order, so each index-backed vector query sorts its rows again. A zero vector has no
+-- cosine distance (NaN), which JSON cannot encode; the index skips it, a plain scan does not.
+WITH nearest AS MATERIALIZED (
+    SELECT e.id, e.chunk_id, c.workspace_hash,
+           cb.content, c.metadata, c.document_id,
+           d.source_path, d.title, d.collection, d.tags,
+           d.created_at, d.updated_at,
+           CAST(1 - (ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)) AS double precision) AS score
+    FROM embeddings e
+    JOIN embedding_vectors ev ON ev.id = e.vector_id
+    JOIN chunks c ON e.chunk_id = c.id
+    JOIN content_blobs cb ON cb.id = c.blob_id
+    JOIN documents d ON c.document_id = d.id
+    WHERE e.workspace_id = resolve_workspace_short_id(sqlc.arg(workspace_hash))
+      AND (sqlc.narg('chunk_type')::text IS NULL OR c.chunk_type = sqlc.narg('chunk_type'))
+      AND (sqlc.narg('updated_after')::timestamptz IS NULL OR d.updated_at >= sqlc.narg('updated_after'))
+      AND (sqlc.narg('updated_before')::timestamptz IS NULL OR d.updated_at <= sqlc.narg('updated_before'))
+      AND (sqlc.narg('created_after')::timestamptz IS NULL OR d.created_at >= sqlc.narg('created_after'))
+      AND (sqlc.narg('created_before')::timestamptz IS NULL OR d.created_at <= sqlc.narg('created_before'))
+    ORDER BY ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)
+    LIMIT sqlc.arg(max_results)
+)
+SELECT * FROM nearest WHERE score <> 'NaN' ORDER BY score DESC, chunk_id;
 
 -- name: ResetEmbedStatusByCollection :execrows
 UPDATE chunks
@@ -156,64 +162,159 @@ WHERE chunks.document_id = documents.id
 RETURNING chunks.id;
 
 -- name: VectorSearchAll :many
-SELECT e.id, e.chunk_id, c.workspace_hash,
-       cb.content, c.metadata, c.document_id,
-       d.source_path, d.title, d.collection, d.tags,
-       d.created_at, d.updated_at,
-       CAST(1 - (ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)) AS double precision) AS score
-FROM embeddings e
-JOIN embedding_vectors ev ON ev.id = e.vector_id
-JOIN chunks c ON e.chunk_id = c.id
-JOIN content_blobs cb ON cb.id = c.blob_id
-JOIN documents d ON c.document_id = d.id
-WHERE (sqlc.narg('chunk_type')::text IS NULL OR c.chunk_type = sqlc.narg('chunk_type'))
-  AND (sqlc.narg('updated_after')::timestamptz IS NULL OR d.updated_at >= sqlc.narg('updated_after'))
-  AND (sqlc.narg('updated_before')::timestamptz IS NULL OR d.updated_at <= sqlc.narg('updated_before'))
-  AND (sqlc.narg('created_after')::timestamptz IS NULL OR d.created_at >= sqlc.narg('created_after'))
-  AND (sqlc.narg('created_before')::timestamptz IS NULL OR d.created_at <= sqlc.narg('created_before'))
-ORDER BY ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)
-LIMIT sqlc.arg(max_results);
+WITH nearest AS MATERIALIZED (
+    SELECT e.id, e.chunk_id, c.workspace_hash,
+           cb.content, c.metadata, c.document_id,
+           d.source_path, d.title, d.collection, d.tags,
+           d.created_at, d.updated_at,
+           CAST(1 - (ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)) AS double precision) AS score
+    FROM embeddings e
+    JOIN embedding_vectors ev ON ev.id = e.vector_id
+    JOIN chunks c ON e.chunk_id = c.id
+    JOIN content_blobs cb ON cb.id = c.blob_id
+    JOIN documents d ON c.document_id = d.id
+    WHERE (sqlc.narg('chunk_type')::text IS NULL OR c.chunk_type = sqlc.narg('chunk_type'))
+      AND (sqlc.narg('updated_after')::timestamptz IS NULL OR d.updated_at >= sqlc.narg('updated_after'))
+      AND (sqlc.narg('updated_before')::timestamptz IS NULL OR d.updated_at <= sqlc.narg('updated_before'))
+      AND (sqlc.narg('created_after')::timestamptz IS NULL OR d.created_at >= sqlc.narg('created_after'))
+      AND (sqlc.narg('created_before')::timestamptz IS NULL OR d.created_at <= sqlc.narg('created_before'))
+    ORDER BY ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)
+    LIMIT sqlc.arg(max_results)
+)
+SELECT * FROM nearest WHERE score <> 'NaN' ORDER BY score DESC, chunk_id;
 
 -- name: VectorSearchWithTags :many
-SELECT e.id, e.chunk_id, c.workspace_hash,
-       cb.content, c.metadata, c.document_id,
-       d.source_path, d.title, d.collection, d.tags,
-       d.created_at, d.updated_at,
-       CAST(1 - (ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)) AS double precision) AS score
-FROM embeddings e
-JOIN embedding_vectors ev ON ev.id = e.vector_id
-JOIN chunks c ON e.chunk_id = c.id
-JOIN content_blobs cb ON cb.id = c.blob_id
-JOIN documents d ON c.document_id = d.id
-WHERE e.workspace_id = resolve_workspace_short_id(sqlc.arg(workspace_hash))
-  AND d.tags && sqlc.arg(tags)::text[]
-  AND (sqlc.narg('chunk_type')::text IS NULL OR c.chunk_type = sqlc.narg('chunk_type'))
-  AND (sqlc.narg('updated_after')::timestamptz IS NULL OR d.updated_at >= sqlc.narg('updated_after'))
-  AND (sqlc.narg('updated_before')::timestamptz IS NULL OR d.updated_at <= sqlc.narg('updated_before'))
-  AND (sqlc.narg('created_after')::timestamptz IS NULL OR d.created_at >= sqlc.narg('created_after'))
-  AND (sqlc.narg('created_before')::timestamptz IS NULL OR d.created_at <= sqlc.narg('created_before'))
-ORDER BY ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)
-LIMIT sqlc.arg(max_results);
+WITH nearest AS MATERIALIZED (
+    SELECT e.id, e.chunk_id, c.workspace_hash,
+           cb.content, c.metadata, c.document_id,
+           d.source_path, d.title, d.collection, d.tags,
+           d.created_at, d.updated_at,
+           CAST(1 - (ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)) AS double precision) AS score
+    FROM embeddings e
+    JOIN embedding_vectors ev ON ev.id = e.vector_id
+    JOIN chunks c ON e.chunk_id = c.id
+    JOIN content_blobs cb ON cb.id = c.blob_id
+    JOIN documents d ON c.document_id = d.id
+    WHERE e.workspace_id = resolve_workspace_short_id(sqlc.arg(workspace_hash))
+      AND d.tags && sqlc.arg(tags)::text[]
+      AND (sqlc.narg('chunk_type')::text IS NULL OR c.chunk_type = sqlc.narg('chunk_type'))
+      AND (sqlc.narg('updated_after')::timestamptz IS NULL OR d.updated_at >= sqlc.narg('updated_after'))
+      AND (sqlc.narg('updated_before')::timestamptz IS NULL OR d.updated_at <= sqlc.narg('updated_before'))
+      AND (sqlc.narg('created_after')::timestamptz IS NULL OR d.created_at >= sqlc.narg('created_after'))
+      AND (sqlc.narg('created_before')::timestamptz IS NULL OR d.created_at <= sqlc.narg('created_before'))
+    ORDER BY ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)
+    LIMIT sqlc.arg(max_results)
+)
+SELECT * FROM nearest WHERE score <> 'NaN' ORDER BY score DESC, chunk_id;
 
 -- name: VectorSearchAllWithTags :many
-SELECT e.id, e.chunk_id, c.workspace_hash,
-       cb.content, c.metadata, c.document_id,
-       d.source_path, d.title, d.collection, d.tags,
-       d.created_at, d.updated_at,
-       CAST(1 - (ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)) AS double precision) AS score
-FROM embeddings e
-JOIN embedding_vectors ev ON ev.id = e.vector_id
-JOIN chunks c ON e.chunk_id = c.id
-JOIN content_blobs cb ON cb.id = c.blob_id
-JOIN documents d ON c.document_id = d.id
-WHERE d.tags && sqlc.arg(tags)::text[]
-  AND (sqlc.narg('chunk_type')::text IS NULL OR c.chunk_type = sqlc.narg('chunk_type'))
-  AND (sqlc.narg('updated_after')::timestamptz IS NULL OR d.updated_at >= sqlc.narg('updated_after'))
-  AND (sqlc.narg('updated_before')::timestamptz IS NULL OR d.updated_at <= sqlc.narg('updated_before'))
-  AND (sqlc.narg('created_after')::timestamptz IS NULL OR d.created_at >= sqlc.narg('created_after'))
-  AND (sqlc.narg('created_before')::timestamptz IS NULL OR d.created_at <= sqlc.narg('created_before'))
-ORDER BY ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)
-LIMIT sqlc.arg(max_results);
+WITH nearest AS MATERIALIZED (
+    SELECT e.id, e.chunk_id, c.workspace_hash,
+           cb.content, c.metadata, c.document_id,
+           d.source_path, d.title, d.collection, d.tags,
+           d.created_at, d.updated_at,
+           CAST(1 - (ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)) AS double precision) AS score
+    FROM embeddings e
+    JOIN embedding_vectors ev ON ev.id = e.vector_id
+    JOIN chunks c ON e.chunk_id = c.id
+    JOIN content_blobs cb ON cb.id = c.blob_id
+    JOIN documents d ON c.document_id = d.id
+    WHERE d.tags && sqlc.arg(tags)::text[]
+      AND (sqlc.narg('chunk_type')::text IS NULL OR c.chunk_type = sqlc.narg('chunk_type'))
+      AND (sqlc.narg('updated_after')::timestamptz IS NULL OR d.updated_at >= sqlc.narg('updated_after'))
+      AND (sqlc.narg('updated_before')::timestamptz IS NULL OR d.updated_at <= sqlc.narg('updated_before'))
+      AND (sqlc.narg('created_after')::timestamptz IS NULL OR d.created_at >= sqlc.narg('created_after'))
+      AND (sqlc.narg('created_before')::timestamptz IS NULL OR d.created_at <= sqlc.narg('created_before'))
+    ORDER BY ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)
+    LIMIT sqlc.arg(max_results)
+)
+SELECT * FROM nearest WHERE score <> 'NaN' ORDER BY score DESC, chunk_id;
 
 -- name: CountEmbeddingsByWorkspace :one
 SELECT count(*) FROM embeddings WHERE workspace_id = resolve_workspace_short_id($1);
+
+-- name: HasAtMostEmbeddings :one
+SELECT count(*) <= sqlc.arg(max_rows)::bigint
+FROM (
+    SELECT 1 FROM embeddings
+    WHERE workspace_id = resolve_workspace_short_id(sqlc.arg(workspace_hash))
+    LIMIT sqlc.arg(max_rows)::bigint + 1
+) s;
+
+-- name: VectorSearchExact :many
+-- Scans one workspace without the shared HNSW index. The correlated subquery and the
+-- LATERAL ... LIMIT 1 keep the planner on key lookups: with plain joins it misjudges
+-- the workspace size and reads the whole chunks table.
+SELECT n.id, n.chunk_id, m.workspace_hash,
+       cb.content, m.metadata, m.document_id,
+       m.source_path, m.title, m.collection, m.tags,
+       m.created_at, m.updated_at,
+       CAST(1 - n.distance AS double precision) AS score
+FROM (
+    SELECT s.id, s.chunk_id, s.distance
+    FROM (
+        SELECT e.id, e.chunk_id,
+               (SELECT ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)
+                FROM embedding_vectors ev WHERE ev.id = e.vector_id) AS distance
+        FROM embeddings e
+        WHERE e.workspace_id = resolve_workspace_short_id(sqlc.arg(workspace_hash))
+        OFFSET 0
+    ) s
+    WHERE s.distance <> 'NaN'
+    ORDER BY s.distance, s.chunk_id
+) n
+CROSS JOIN LATERAL (
+    SELECT c.workspace_hash, c.blob_id, c.metadata, c.document_id,
+           d.source_path, d.title, d.collection, d.tags,
+           d.created_at, d.updated_at
+    FROM chunks c
+    JOIN documents d ON d.id = c.document_id
+    WHERE c.id = n.chunk_id
+      AND (sqlc.narg('chunk_type')::text IS NULL OR c.chunk_type = sqlc.narg('chunk_type'))
+      AND (sqlc.narg('updated_after')::timestamptz IS NULL OR d.updated_at >= sqlc.narg('updated_after'))
+      AND (sqlc.narg('updated_before')::timestamptz IS NULL OR d.updated_at <= sqlc.narg('updated_before'))
+      AND (sqlc.narg('created_after')::timestamptz IS NULL OR d.created_at >= sqlc.narg('created_after'))
+      AND (sqlc.narg('created_before')::timestamptz IS NULL OR d.created_at <= sqlc.narg('created_before'))
+    LIMIT 1
+) m
+JOIN content_blobs cb ON cb.id = m.blob_id
+ORDER BY n.distance, n.chunk_id
+LIMIT sqlc.arg(max_results);
+
+-- name: VectorSearchExactWithTags :many
+SELECT n.id, n.chunk_id, m.workspace_hash,
+       cb.content, m.metadata, m.document_id,
+       m.source_path, m.title, m.collection, m.tags,
+       m.created_at, m.updated_at,
+       CAST(1 - n.distance AS double precision) AS score
+FROM (
+    SELECT s.id, s.chunk_id, s.distance
+    FROM (
+        SELECT e.id, e.chunk_id,
+               (SELECT ev.embedding <=> sqlc.arg(query_embedding)::vector::halfvec(768)
+                FROM embedding_vectors ev WHERE ev.id = e.vector_id) AS distance
+        FROM embeddings e
+        WHERE e.workspace_id = resolve_workspace_short_id(sqlc.arg(workspace_hash))
+        OFFSET 0
+    ) s
+    WHERE s.distance <> 'NaN'
+    ORDER BY s.distance, s.chunk_id
+) n
+CROSS JOIN LATERAL (
+    SELECT c.workspace_hash, c.blob_id, c.metadata, c.document_id,
+           d.source_path, d.title, d.collection, d.tags,
+           d.created_at, d.updated_at
+    FROM chunks c
+    JOIN documents d ON d.id = c.document_id
+    WHERE c.id = n.chunk_id
+      AND d.tags && sqlc.arg(tags)::text[]
+      AND (sqlc.narg('chunk_type')::text IS NULL OR c.chunk_type = sqlc.narg('chunk_type'))
+      AND (sqlc.narg('updated_after')::timestamptz IS NULL OR d.updated_at >= sqlc.narg('updated_after'))
+      AND (sqlc.narg('updated_before')::timestamptz IS NULL OR d.updated_at <= sqlc.narg('updated_before'))
+      AND (sqlc.narg('created_after')::timestamptz IS NULL OR d.created_at >= sqlc.narg('created_after'))
+      AND (sqlc.narg('created_before')::timestamptz IS NULL OR d.created_at <= sqlc.narg('created_before'))
+    LIMIT 1
+) m
+JOIN content_blobs cb ON cb.id = m.blob_id
+ORDER BY n.distance, n.chunk_id
+LIMIT sqlc.arg(max_results);

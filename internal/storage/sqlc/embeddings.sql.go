@@ -260,6 +260,27 @@ func (q *Queries) GetPendingChunksAllWorkspaces(ctx context.Context, arg GetPend
 	return items, nil
 }
 
+const hasAtMostEmbeddings = `-- name: HasAtMostEmbeddings :one
+SELECT count(*) <= $1::bigint
+FROM (
+    SELECT 1 FROM embeddings
+    WHERE workspace_id = resolve_workspace_short_id($2)
+    LIMIT $1::bigint + 1
+) s
+`
+
+type HasAtMostEmbeddingsParams struct {
+	MaxRows       int64
+	WorkspaceHash string
+}
+
+func (q *Queries) HasAtMostEmbeddings(ctx context.Context, arg HasAtMostEmbeddingsParams) (bool, error) {
+	row := q.db.QueryRowContext(ctx, hasAtMostEmbeddings, arg.MaxRows, arg.WorkspaceHash)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const insertEmbedding = `-- name: InsertEmbedding :one
 WITH live_chunk AS (
     SELECT c.id, c.blob_id, wi.short_id AS workspace_id
@@ -472,24 +493,27 @@ func (q *Queries) ReuseEmbeddingIfCached(ctx context.Context, arg ReuseEmbedding
 }
 
 const vectorSearch = `-- name: VectorSearch :many
-SELECT e.id, e.chunk_id, c.workspace_hash,
-       cb.content, c.metadata, c.document_id,
-       d.source_path, d.title, d.collection, d.tags,
-       d.created_at, d.updated_at,
-       CAST(1 - (ev.embedding <=> $1::vector::halfvec(768)) AS double precision) AS score
-FROM embeddings e
-JOIN embedding_vectors ev ON ev.id = e.vector_id
-JOIN chunks c ON e.chunk_id = c.id
-JOIN content_blobs cb ON cb.id = c.blob_id
-JOIN documents d ON c.document_id = d.id
-WHERE e.workspace_id = resolve_workspace_short_id($2)
-  AND ($3::text IS NULL OR c.chunk_type = $3)
-  AND ($4::timestamptz IS NULL OR d.updated_at >= $4)
-  AND ($5::timestamptz IS NULL OR d.updated_at <= $5)
-  AND ($6::timestamptz IS NULL OR d.created_at >= $6)
-  AND ($7::timestamptz IS NULL OR d.created_at <= $7)
-ORDER BY ev.embedding <=> $1::vector::halfvec(768)
-LIMIT $8
+WITH nearest AS MATERIALIZED (
+    SELECT e.id, e.chunk_id, c.workspace_hash,
+           cb.content, c.metadata, c.document_id,
+           d.source_path, d.title, d.collection, d.tags,
+           d.created_at, d.updated_at,
+           CAST(1 - (ev.embedding <=> $1::vector::halfvec(768)) AS double precision) AS score
+    FROM embeddings e
+    JOIN embedding_vectors ev ON ev.id = e.vector_id
+    JOIN chunks c ON e.chunk_id = c.id
+    JOIN content_blobs cb ON cb.id = c.blob_id
+    JOIN documents d ON c.document_id = d.id
+    WHERE e.workspace_id = resolve_workspace_short_id($2)
+      AND ($3::text IS NULL OR c.chunk_type = $3)
+      AND ($4::timestamptz IS NULL OR d.updated_at >= $4)
+      AND ($5::timestamptz IS NULL OR d.updated_at <= $5)
+      AND ($6::timestamptz IS NULL OR d.created_at >= $6)
+      AND ($7::timestamptz IS NULL OR d.created_at <= $7)
+    ORDER BY ev.embedding <=> $1::vector::halfvec(768)
+    LIMIT $8
+)
+SELECT id, chunk_id, workspace_hash, content, metadata, document_id, source_path, title, collection, tags, created_at, updated_at, score FROM nearest WHERE score <> 'NaN' ORDER BY score DESC, chunk_id
 `
 
 type VectorSearchParams struct {
@@ -519,6 +543,9 @@ type VectorSearchRow struct {
 	Score         float64
 }
 
+// hnsw.iterative_scan = relaxed_order (see NewPool) can return rows slightly out of
+// order, so each index-backed vector query sorts its rows again. A zero vector has no
+// cosine distance (NaN), which JSON cannot encode; the index skips it, a plain scan does not.
 func (q *Queries) VectorSearch(ctx context.Context, arg VectorSearchParams) ([]VectorSearchRow, error) {
 	rows, err := q.db.QueryContext(ctx, vectorSearch,
 		arg.QueryEmbedding,
@@ -566,23 +593,26 @@ func (q *Queries) VectorSearch(ctx context.Context, arg VectorSearchParams) ([]V
 }
 
 const vectorSearchAll = `-- name: VectorSearchAll :many
-SELECT e.id, e.chunk_id, c.workspace_hash,
-       cb.content, c.metadata, c.document_id,
-       d.source_path, d.title, d.collection, d.tags,
-       d.created_at, d.updated_at,
-       CAST(1 - (ev.embedding <=> $1::vector::halfvec(768)) AS double precision) AS score
-FROM embeddings e
-JOIN embedding_vectors ev ON ev.id = e.vector_id
-JOIN chunks c ON e.chunk_id = c.id
-JOIN content_blobs cb ON cb.id = c.blob_id
-JOIN documents d ON c.document_id = d.id
-WHERE ($2::text IS NULL OR c.chunk_type = $2)
-  AND ($3::timestamptz IS NULL OR d.updated_at >= $3)
-  AND ($4::timestamptz IS NULL OR d.updated_at <= $4)
-  AND ($5::timestamptz IS NULL OR d.created_at >= $5)
-  AND ($6::timestamptz IS NULL OR d.created_at <= $6)
-ORDER BY ev.embedding <=> $1::vector::halfvec(768)
-LIMIT $7
+WITH nearest AS MATERIALIZED (
+    SELECT e.id, e.chunk_id, c.workspace_hash,
+           cb.content, c.metadata, c.document_id,
+           d.source_path, d.title, d.collection, d.tags,
+           d.created_at, d.updated_at,
+           CAST(1 - (ev.embedding <=> $1::vector::halfvec(768)) AS double precision) AS score
+    FROM embeddings e
+    JOIN embedding_vectors ev ON ev.id = e.vector_id
+    JOIN chunks c ON e.chunk_id = c.id
+    JOIN content_blobs cb ON cb.id = c.blob_id
+    JOIN documents d ON c.document_id = d.id
+    WHERE ($2::text IS NULL OR c.chunk_type = $2)
+      AND ($3::timestamptz IS NULL OR d.updated_at >= $3)
+      AND ($4::timestamptz IS NULL OR d.updated_at <= $4)
+      AND ($5::timestamptz IS NULL OR d.created_at >= $5)
+      AND ($6::timestamptz IS NULL OR d.created_at <= $6)
+    ORDER BY ev.embedding <=> $1::vector::halfvec(768)
+    LIMIT $7
+)
+SELECT id, chunk_id, workspace_hash, content, metadata, document_id, source_path, title, collection, tags, created_at, updated_at, score FROM nearest WHERE score <> 'NaN' ORDER BY score DESC, chunk_id
 `
 
 type VectorSearchAllParams struct {
@@ -657,24 +687,27 @@ func (q *Queries) VectorSearchAll(ctx context.Context, arg VectorSearchAllParams
 }
 
 const vectorSearchAllWithTags = `-- name: VectorSearchAllWithTags :many
-SELECT e.id, e.chunk_id, c.workspace_hash,
-       cb.content, c.metadata, c.document_id,
-       d.source_path, d.title, d.collection, d.tags,
-       d.created_at, d.updated_at,
-       CAST(1 - (ev.embedding <=> $1::vector::halfvec(768)) AS double precision) AS score
-FROM embeddings e
-JOIN embedding_vectors ev ON ev.id = e.vector_id
-JOIN chunks c ON e.chunk_id = c.id
-JOIN content_blobs cb ON cb.id = c.blob_id
-JOIN documents d ON c.document_id = d.id
-WHERE d.tags && $2::text[]
-  AND ($3::text IS NULL OR c.chunk_type = $3)
-  AND ($4::timestamptz IS NULL OR d.updated_at >= $4)
-  AND ($5::timestamptz IS NULL OR d.updated_at <= $5)
-  AND ($6::timestamptz IS NULL OR d.created_at >= $6)
-  AND ($7::timestamptz IS NULL OR d.created_at <= $7)
-ORDER BY ev.embedding <=> $1::vector::halfvec(768)
-LIMIT $8
+WITH nearest AS MATERIALIZED (
+    SELECT e.id, e.chunk_id, c.workspace_hash,
+           cb.content, c.metadata, c.document_id,
+           d.source_path, d.title, d.collection, d.tags,
+           d.created_at, d.updated_at,
+           CAST(1 - (ev.embedding <=> $1::vector::halfvec(768)) AS double precision) AS score
+    FROM embeddings e
+    JOIN embedding_vectors ev ON ev.id = e.vector_id
+    JOIN chunks c ON e.chunk_id = c.id
+    JOIN content_blobs cb ON cb.id = c.blob_id
+    JOIN documents d ON c.document_id = d.id
+    WHERE d.tags && $2::text[]
+      AND ($3::text IS NULL OR c.chunk_type = $3)
+      AND ($4::timestamptz IS NULL OR d.updated_at >= $4)
+      AND ($5::timestamptz IS NULL OR d.updated_at <= $5)
+      AND ($6::timestamptz IS NULL OR d.created_at >= $6)
+      AND ($7::timestamptz IS NULL OR d.created_at <= $7)
+    ORDER BY ev.embedding <=> $1::vector::halfvec(768)
+    LIMIT $8
+)
+SELECT id, chunk_id, workspace_hash, content, metadata, document_id, source_path, title, collection, tags, created_at, updated_at, score FROM nearest WHERE score <> 'NaN' ORDER BY score DESC, chunk_id
 `
 
 type VectorSearchAllWithTagsParams struct {
@@ -750,26 +783,257 @@ func (q *Queries) VectorSearchAllWithTags(ctx context.Context, arg VectorSearchA
 	return items, nil
 }
 
-const vectorSearchWithTags = `-- name: VectorSearchWithTags :many
-SELECT e.id, e.chunk_id, c.workspace_hash,
-       cb.content, c.metadata, c.document_id,
-       d.source_path, d.title, d.collection, d.tags,
-       d.created_at, d.updated_at,
-       CAST(1 - (ev.embedding <=> $1::vector::halfvec(768)) AS double precision) AS score
-FROM embeddings e
-JOIN embedding_vectors ev ON ev.id = e.vector_id
-JOIN chunks c ON e.chunk_id = c.id
-JOIN content_blobs cb ON cb.id = c.blob_id
-JOIN documents d ON c.document_id = d.id
-WHERE e.workspace_id = resolve_workspace_short_id($2)
-  AND d.tags && $3::text[]
-  AND ($4::text IS NULL OR c.chunk_type = $4)
-  AND ($5::timestamptz IS NULL OR d.updated_at >= $5)
-  AND ($6::timestamptz IS NULL OR d.updated_at <= $6)
-  AND ($7::timestamptz IS NULL OR d.created_at >= $7)
-  AND ($8::timestamptz IS NULL OR d.created_at <= $8)
-ORDER BY ev.embedding <=> $1::vector::halfvec(768)
+const vectorSearchExact = `-- name: VectorSearchExact :many
+SELECT n.id, n.chunk_id, m.workspace_hash,
+       cb.content, m.metadata, m.document_id,
+       m.source_path, m.title, m.collection, m.tags,
+       m.created_at, m.updated_at,
+       CAST(1 - n.distance AS double precision) AS score
+FROM (
+    SELECT s.id, s.chunk_id, s.distance
+    FROM (
+        SELECT e.id, e.chunk_id,
+               (SELECT ev.embedding <=> $1::vector::halfvec(768)
+                FROM embedding_vectors ev WHERE ev.id = e.vector_id) AS distance
+        FROM embeddings e
+        WHERE e.workspace_id = resolve_workspace_short_id($2)
+        OFFSET 0
+    ) s
+    WHERE s.distance <> 'NaN'
+    ORDER BY s.distance, s.chunk_id
+) n
+CROSS JOIN LATERAL (
+    SELECT c.workspace_hash, c.blob_id, c.metadata, c.document_id,
+           d.source_path, d.title, d.collection, d.tags,
+           d.created_at, d.updated_at
+    FROM chunks c
+    JOIN documents d ON d.id = c.document_id
+    WHERE c.id = n.chunk_id
+      AND ($3::text IS NULL OR c.chunk_type = $3)
+      AND ($4::timestamptz IS NULL OR d.updated_at >= $4)
+      AND ($5::timestamptz IS NULL OR d.updated_at <= $5)
+      AND ($6::timestamptz IS NULL OR d.created_at >= $6)
+      AND ($7::timestamptz IS NULL OR d.created_at <= $7)
+    LIMIT 1
+) m
+JOIN content_blobs cb ON cb.id = m.blob_id
+ORDER BY n.distance, n.chunk_id
+LIMIT $8
+`
+
+type VectorSearchExactParams struct {
+	QueryEmbedding pgvector_go.Vector
+	WorkspaceHash  string
+	ChunkType      sql.NullString
+	UpdatedAfter   sql.NullTime
+	UpdatedBefore  sql.NullTime
+	CreatedAfter   sql.NullTime
+	CreatedBefore  sql.NullTime
+	MaxResults     int32
+}
+
+type VectorSearchExactRow struct {
+	ID            uuid.UUID
+	ChunkID       uuid.UUID
+	WorkspaceHash string
+	Content       string
+	Metadata      pqtype.NullRawMessage
+	DocumentID    uuid.UUID
+	SourcePath    string
+	Title         string
+	Collection    string
+	Tags          []string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	Score         float64
+}
+
+// Scans one workspace without the shared HNSW index. The correlated subquery and the
+// LATERAL ... LIMIT 1 keep the planner on key lookups: with plain joins it misjudges
+// the workspace size and reads the whole chunks table.
+func (q *Queries) VectorSearchExact(ctx context.Context, arg VectorSearchExactParams) ([]VectorSearchExactRow, error) {
+	rows, err := q.db.QueryContext(ctx, vectorSearchExact,
+		arg.QueryEmbedding,
+		arg.WorkspaceHash,
+		arg.ChunkType,
+		arg.UpdatedAfter,
+		arg.UpdatedBefore,
+		arg.CreatedAfter,
+		arg.CreatedBefore,
+		arg.MaxResults,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []VectorSearchExactRow
+	for rows.Next() {
+		var i VectorSearchExactRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ChunkID,
+			&i.WorkspaceHash,
+			&i.Content,
+			&i.Metadata,
+			&i.DocumentID,
+			&i.SourcePath,
+			&i.Title,
+			&i.Collection,
+			pq.Array(&i.Tags),
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Score,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const vectorSearchExactWithTags = `-- name: VectorSearchExactWithTags :many
+SELECT n.id, n.chunk_id, m.workspace_hash,
+       cb.content, m.metadata, m.document_id,
+       m.source_path, m.title, m.collection, m.tags,
+       m.created_at, m.updated_at,
+       CAST(1 - n.distance AS double precision) AS score
+FROM (
+    SELECT s.id, s.chunk_id, s.distance
+    FROM (
+        SELECT e.id, e.chunk_id,
+               (SELECT ev.embedding <=> $1::vector::halfvec(768)
+                FROM embedding_vectors ev WHERE ev.id = e.vector_id) AS distance
+        FROM embeddings e
+        WHERE e.workspace_id = resolve_workspace_short_id($2)
+        OFFSET 0
+    ) s
+    WHERE s.distance <> 'NaN'
+    ORDER BY s.distance, s.chunk_id
+) n
+CROSS JOIN LATERAL (
+    SELECT c.workspace_hash, c.blob_id, c.metadata, c.document_id,
+           d.source_path, d.title, d.collection, d.tags,
+           d.created_at, d.updated_at
+    FROM chunks c
+    JOIN documents d ON d.id = c.document_id
+    WHERE c.id = n.chunk_id
+      AND d.tags && $3::text[]
+      AND ($4::text IS NULL OR c.chunk_type = $4)
+      AND ($5::timestamptz IS NULL OR d.updated_at >= $5)
+      AND ($6::timestamptz IS NULL OR d.updated_at <= $6)
+      AND ($7::timestamptz IS NULL OR d.created_at >= $7)
+      AND ($8::timestamptz IS NULL OR d.created_at <= $8)
+    LIMIT 1
+) m
+JOIN content_blobs cb ON cb.id = m.blob_id
+ORDER BY n.distance, n.chunk_id
 LIMIT $9
+`
+
+type VectorSearchExactWithTagsParams struct {
+	QueryEmbedding pgvector_go.Vector
+	WorkspaceHash  string
+	Tags           []string
+	ChunkType      sql.NullString
+	UpdatedAfter   sql.NullTime
+	UpdatedBefore  sql.NullTime
+	CreatedAfter   sql.NullTime
+	CreatedBefore  sql.NullTime
+	MaxResults     int32
+}
+
+type VectorSearchExactWithTagsRow struct {
+	ID            uuid.UUID
+	ChunkID       uuid.UUID
+	WorkspaceHash string
+	Content       string
+	Metadata      pqtype.NullRawMessage
+	DocumentID    uuid.UUID
+	SourcePath    string
+	Title         string
+	Collection    string
+	Tags          []string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	Score         float64
+}
+
+func (q *Queries) VectorSearchExactWithTags(ctx context.Context, arg VectorSearchExactWithTagsParams) ([]VectorSearchExactWithTagsRow, error) {
+	rows, err := q.db.QueryContext(ctx, vectorSearchExactWithTags,
+		arg.QueryEmbedding,
+		arg.WorkspaceHash,
+		pq.Array(arg.Tags),
+		arg.ChunkType,
+		arg.UpdatedAfter,
+		arg.UpdatedBefore,
+		arg.CreatedAfter,
+		arg.CreatedBefore,
+		arg.MaxResults,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []VectorSearchExactWithTagsRow
+	for rows.Next() {
+		var i VectorSearchExactWithTagsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ChunkID,
+			&i.WorkspaceHash,
+			&i.Content,
+			&i.Metadata,
+			&i.DocumentID,
+			&i.SourcePath,
+			&i.Title,
+			&i.Collection,
+			pq.Array(&i.Tags),
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Score,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const vectorSearchWithTags = `-- name: VectorSearchWithTags :many
+WITH nearest AS MATERIALIZED (
+    SELECT e.id, e.chunk_id, c.workspace_hash,
+           cb.content, c.metadata, c.document_id,
+           d.source_path, d.title, d.collection, d.tags,
+           d.created_at, d.updated_at,
+           CAST(1 - (ev.embedding <=> $1::vector::halfvec(768)) AS double precision) AS score
+    FROM embeddings e
+    JOIN embedding_vectors ev ON ev.id = e.vector_id
+    JOIN chunks c ON e.chunk_id = c.id
+    JOIN content_blobs cb ON cb.id = c.blob_id
+    JOIN documents d ON c.document_id = d.id
+    WHERE e.workspace_id = resolve_workspace_short_id($2)
+      AND d.tags && $3::text[]
+      AND ($4::text IS NULL OR c.chunk_type = $4)
+      AND ($5::timestamptz IS NULL OR d.updated_at >= $5)
+      AND ($6::timestamptz IS NULL OR d.updated_at <= $6)
+      AND ($7::timestamptz IS NULL OR d.created_at >= $7)
+      AND ($8::timestamptz IS NULL OR d.created_at <= $8)
+    ORDER BY ev.embedding <=> $1::vector::halfvec(768)
+    LIMIT $9
+)
+SELECT id, chunk_id, workspace_hash, content, metadata, document_id, source_path, title, collection, tags, created_at, updated_at, score FROM nearest WHERE score <> 'NaN' ORDER BY score DESC, chunk_id
 `
 
 type VectorSearchWithTagsParams struct {

@@ -7,6 +7,7 @@ import (
 	"github.com/nano-brain/nano-brain/internal/mcp"
 	"github.com/nano-brain/nano-brain/internal/server/handlers"
 	"github.com/nano-brain/nano-brain/internal/server/middleware"
+	"github.com/nano-brain/nano-brain/internal/storage"
 )
 
 func registerRoutes(s *Server) {
@@ -98,7 +99,7 @@ func registerRoutes(s *Server) {
 	data.GET("/graph/flow/endpoints", handlers.ListFlowEndpoints(s.queries, s.logger))
 	write.POST("/flow/materialize", handlers.FlowMaterialize(s.getFlowMaterializer, s.currentConfig().Flow, s.logger))
 
-	data.POST("/vsearch", handlers.VectorSearch(s.queries, s.embedder, s.logger, s.recorder))
+	data.POST("/vsearch", handlers.VectorSearch(storage.SearchQueries{Queries: s.queries}, s.embedder, s.logger, s.recorder))
 	data.POST("/search", handlers.BM25Search(s.queries, s.logger, s.recorder))
 
 	if s.searchService != nil {

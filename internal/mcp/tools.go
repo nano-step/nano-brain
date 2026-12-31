@@ -1082,7 +1082,7 @@ func registerMemoryVSearch(server *mcpsdk.Server, a *Adapter) {
 					})
 				}
 			} else {
-				rows, err := a.queries.VectorSearch(ctx, sqlc.VectorSearchParams{
+				rows, err := storage.SearchQueries{Queries: a.queries}.VectorSearch(ctx, sqlc.VectorSearchParams{
 					QueryEmbedding: pgvector_go.NewVector(vec),
 					WorkspaceHash:  ws,
 					MaxResults:     fetchLimit,
