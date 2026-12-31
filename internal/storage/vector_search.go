@@ -11,6 +11,9 @@ import (
 // found only 28% of the right rows in the worst small workspace.
 const maxExactVectors = 30000
 
+// allWorkspaces is the workspace name that callers pass to search every workspace.
+const allWorkspaces = "all"
+
 // SearchQueries sends vector searches in small workspaces to an exact scan and
 // everything else to the shared HNSW index.
 type SearchQueries struct {
@@ -18,6 +21,21 @@ type SearchQueries struct {
 }
 
 func (q SearchQueries) VectorSearch(ctx context.Context, arg sqlc.VectorSearchParams) ([]sqlc.VectorSearchRow, error) {
+	if arg.WorkspaceHash == allWorkspaces {
+		all, err := q.VectorSearchAll(ctx, sqlc.VectorSearchAllParams{
+			QueryEmbedding: arg.QueryEmbedding, ChunkType: arg.ChunkType, MaxResults: arg.MaxResults,
+			UpdatedAfter: arg.UpdatedAfter, UpdatedBefore: arg.UpdatedBefore,
+			CreatedAfter: arg.CreatedAfter, CreatedBefore: arg.CreatedBefore,
+		})
+		if err != nil {
+			return nil, err
+		}
+		rows := make([]sqlc.VectorSearchRow, len(all))
+		for i, r := range all {
+			rows[i] = sqlc.VectorSearchRow(r)
+		}
+		return rows, nil
+	}
 	small, err := q.isSmall(ctx, arg.WorkspaceHash)
 	if err != nil {
 		return nil, err
@@ -37,6 +55,21 @@ func (q SearchQueries) VectorSearch(ctx context.Context, arg sqlc.VectorSearchPa
 }
 
 func (q SearchQueries) VectorSearchWithTags(ctx context.Context, arg sqlc.VectorSearchWithTagsParams) ([]sqlc.VectorSearchWithTagsRow, error) {
+	if arg.WorkspaceHash == allWorkspaces {
+		all, err := q.VectorSearchAllWithTags(ctx, sqlc.VectorSearchAllWithTagsParams{
+			QueryEmbedding: arg.QueryEmbedding, Tags: arg.Tags, ChunkType: arg.ChunkType, MaxResults: arg.MaxResults,
+			UpdatedAfter: arg.UpdatedAfter, UpdatedBefore: arg.UpdatedBefore,
+			CreatedAfter: arg.CreatedAfter, CreatedBefore: arg.CreatedBefore,
+		})
+		if err != nil {
+			return nil, err
+		}
+		rows := make([]sqlc.VectorSearchWithTagsRow, len(all))
+		for i, r := range all {
+			rows[i] = sqlc.VectorSearchWithTagsRow(r)
+		}
+		return rows, nil
+	}
 	small, err := q.isSmall(ctx, arg.WorkspaceHash)
 	if err != nil {
 		return nil, err

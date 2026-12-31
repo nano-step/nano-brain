@@ -161,6 +161,77 @@ func TestVectorSearch_CrowdedOutWorkspace(t *testing.T) {
 	}
 }
 
+func TestSearchQueries_AllWorkspaces(t *testing.T) {
+	ctx := context.Background()
+	db := stdlib.OpenDBFromPool(testutil.SetupTestDB(t))
+	t.Cleanup(func() { _ = db.Close() })
+	seedAngles(t, sqlc.New(db), "one", 3, 0)
+	seedAngles(t, sqlc.New(db), "two", 3, 1)
+	q := storage.SearchQueries{Queries: sqlc.New(db)}
+	past := sql.NullTime{Time: time.Now().Add(-time.Hour), Valid: true}
+	future := sql.NullTime{Time: time.Now().Add(time.Hour), Valid: true}
+
+	count := func(plain sqlc.VectorSearchParams, tags ...string) map[string]int {
+		t.Helper()
+		plain.QueryEmbedding, plain.WorkspaceHash = atAngle(0), "all"
+		found := map[string]int{}
+		if len(tags) == 0 {
+			rows, err := q.VectorSearch(ctx, plain)
+			if err != nil {
+				t.Fatalf("VectorSearch: %v", err)
+			}
+			for _, r := range rows {
+				found[r.WorkspaceHash]++
+			}
+			return found
+		}
+		rows, err := q.VectorSearchWithTags(ctx, sqlc.VectorSearchWithTagsParams{
+			QueryEmbedding: plain.QueryEmbedding, WorkspaceHash: "all", Tags: tags,
+			ChunkType: plain.ChunkType, MaxResults: plain.MaxResults,
+			UpdatedAfter: plain.UpdatedAfter, UpdatedBefore: plain.UpdatedBefore,
+			CreatedAfter: plain.CreatedAfter, CreatedBefore: plain.CreatedBefore,
+		})
+		if err != nil {
+			t.Fatalf("VectorSearchWithTags: %v", err)
+		}
+		for _, r := range rows {
+			found[r.WorkspaceHash]++
+		}
+		return found
+	}
+
+	for name, tc := range map[string]struct {
+		params sqlc.VectorSearchParams
+		tags   []string
+		one    int
+		two    int
+	}{
+		"both workspaces": {params: sqlc.VectorSearchParams{MaxResults: 10}, one: 3, two: 3},
+		"both with tags":  {params: sqlc.VectorSearchParams{MaxResults: 10}, tags: []string{"keep"}, one: 3, two: 3},
+		"unknown tag":     {params: sqlc.VectorSearchParams{MaxResults: 10}, tags: []string{"none"}},
+		"limit":           {params: sqlc.VectorSearchParams{MaxResults: 2}, one: 2},
+		"wide time range": {params: sqlc.VectorSearchParams{MaxResults: 10, CreatedAfter: past, CreatedBefore: future, UpdatedAfter: past, UpdatedBefore: future}, one: 3, two: 3},
+	} {
+		if got := count(tc.params, tc.tags...); got["one"] != tc.one || got["two"] != tc.two {
+			t.Errorf("%s: got %v, want one=%d two=%d", name, got, tc.one, tc.two)
+		}
+	}
+	for name, params := range map[string]sqlc.VectorSearchParams{
+		"created after":  {MaxResults: 10, CreatedAfter: future},
+		"created before": {MaxResults: 10, CreatedBefore: past},
+		"updated after":  {MaxResults: 10, UpdatedAfter: future},
+		"updated before": {MaxResults: 10, UpdatedBefore: past},
+		"chunk type":     {MaxResults: 10, ChunkType: sql.NullString{String: "none", Valid: true}},
+	} {
+		if got := count(params); len(got) != 0 {
+			t.Errorf("%s: got %v, want nothing", name, got)
+		}
+		if got := count(params, "keep"); len(got) != 0 {
+			t.Errorf("%s, with tags: got %v, want nothing", name, got)
+		}
+	}
+}
+
 func TestVectorSearch_LeavesOutZeroVector(t *testing.T) {
 	ctx := context.Background()
 	db := stdlib.OpenDBFromPool(testutil.SetupTestDB(t))
