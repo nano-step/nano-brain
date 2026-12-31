@@ -13,4 +13,4 @@
 ## 3. Gates
 
 - [x] 3.1 Unit and integration tests, `smoke:e2e`, independent review
-- [ ] 3.2 `openspec archive fix-workspace-vector-recall`
+- [x] 3.2 `openspec archive fix-workspace-vector-recall`
