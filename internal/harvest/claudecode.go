@@ -1111,9 +1111,9 @@ func (h *ClaudeCodeHarvester) writeRawFallbackTx(
 		chunkIDs = append(chunkIDs, chunkID)
 	}
 
-	// Nothing collects content_blobs, so a session that is followed as it grows
-	// would leave a full copy of its text behind per append.
-	// A blob with a vector stays: deleting it cascades into a scan of embeddings.
+	// A session that is followed as it grows would leave a full copy of its text
+	// behind per append until someone runs cleanup-orphan-storage.
+	// A blob with a vector stays: deleting it would cascade to that vector.
 	if replacedBlob.Valid {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM content_blobs b WHERE b.id = $1
 			AND NOT EXISTS (SELECT 1 FROM documents WHERE blob_id = b.id)
