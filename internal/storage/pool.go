@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nano-brain/nano-brain/internal/config"
@@ -24,6 +25,14 @@ func parsePoolConfig(url string, logger zerolog.Logger) (*pgxpool.Config, error)
 		if n.Severity == "NOTICE" && strings.HasPrefix(n.Message, "00030: ") {
 			logger.Info().Msg(n.Message)
 		}
+	}
+	// All workspaces share one HNSW index. Without iterative scans pgvector stops after
+	// ef_search candidates, and the workspace filter can then drop every one of them.
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		if _, err := conn.Exec(ctx, "SET hnsw.iterative_scan = 'relaxed_order'"); err != nil {
+			logger.Warn().Err(err).Msg("could not enable iterative vector scan; vector search may miss results")
+		}
+		return nil
 	}
 	return cfg, nil
 }

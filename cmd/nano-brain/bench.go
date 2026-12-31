@@ -13,7 +13,7 @@ import (
 	"syscall"
 
 	"github.com/google/uuid"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/nano-brain/nano-brain/internal/bench"
 	"github.com/nano-brain/nano-brain/internal/config"
 	"github.com/nano-brain/nano-brain/internal/embed"
@@ -266,17 +266,15 @@ func runBenchRun(args []string, configPath string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	db, err := sql.Open("pgx", cfg.Database.URL)
+	logger := zerolog.New(os.Stderr).With().Timestamp().Logger()
+	pool, err := storage.NewPool(ctx, cfg.Database, logger)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to open database: %s\n", storage.RedactError(err))
-		os.Exit(1)
-	}
-	defer db.Close()
-
-	if err := db.PingContext(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to connect to database: %s\n", storage.RedactError(err))
 		os.Exit(1)
 	}
+	defer pool.Close()
+	db := stdlib.OpenDBFromPool(pool)
+	defer db.Close()
 
 	embedder, err := embed.NewFromConfig(cfg.Embedding)
 	if err != nil {
@@ -285,8 +283,7 @@ func runBenchRun(args []string, configPath string) {
 	}
 
 	queries := sqlc.New(db)
-	logger := zerolog.New(os.Stderr).With().Timestamp().Logger()
-	svc := search.NewSearchService(queries, embedder, cfg.Search, logger)
+	svc := search.NewSearchService(storage.SearchQueries{Queries: queries}, embedder, cfg.Search, logger)
 	svc.SetPageRankLoader(search.NewSQLPageRankLoader(queries))
 	svc.SetEntityQuerier(queries)
 	if cfg.Search.QueryPreprocessing.Enabled {

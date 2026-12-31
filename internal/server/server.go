@@ -23,6 +23,7 @@ import (
 	"github.com/nano-brain/nano-brain/internal/search/preprocess"
 	"github.com/nano-brain/nano-brain/internal/search/reranking"
 	"github.com/nano-brain/nano-brain/internal/server/handlers"
+	"github.com/nano-brain/nano-brain/internal/storage"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/nano-brain/nano-brain/internal/telemetry"
 	"github.com/nano-brain/nano-brain/internal/watcher"
@@ -102,7 +103,7 @@ func New(fullCfg *config.Config, configPath string, pool PoolChecker, db *sql.DB
 
 	var ss *search.SearchService
 	if queries != nil {
-		ss = search.NewSearchService(queries, embedder, fullCfg.Search, logger)
+		ss = search.NewSearchService(storage.SearchQueries{Queries: queries}, embedder, fullCfg.Search, logger)
 		ss.SetPageRankLoader(search.NewSQLPageRankLoader(queries))
 		ss.SetEntityQuerier(queries)
 		// Create and inject preprocessor if enabled
