@@ -167,6 +167,9 @@ func main() {
 		case "cleanup-stale-raw":
 			runCleanupStaleRawCmd(args[1:], configPath)
 			return
+		case "cleanup-orphan-storage":
+			runCleanupOrphanStorageCmd(args[1:], configPath)
+			return
 		case "cleanup-orphan-workspaces":
 			runCleanupOrphanWorkspacesCmd(args[1:], configPath)
 			return

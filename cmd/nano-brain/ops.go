@@ -592,6 +592,7 @@ Commands:
   reset-embeddings   Clear embeddings to force re-embedding  [--workspace=<hash>] [--dry-run]
   backfill-summaries Export DB summaries to disk as .md      [--dry-run]
   cleanup-stale-raw  Delete superseded raw session docs      [--dry-run]
+  cleanup-orphan-storage  Delete text and vectors nothing uses  [--dry-run]
   cleanup-orphan-workspaces  Delete docs/chunks with no matching workspace [--dry-run]
   prune-missing      Delete documents of files missing on disk --workspace <hash> [--dry-run]
   help [command]     Show help (also: <command> -h, --help)

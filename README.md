@@ -96,6 +96,40 @@ When upgrading an existing pre-`v30` database to the normalized storage schema (
    nano-brain serve -d
    ```
 
+### Upgrading to migration 36
+
+There's nothing to prepare. The server applies migration `00036` on start. It adds an index on `embeddings.vector_id` and replaces one database function, and it changes no stored data. In a test, the index took under a second on 1.1M rows. It waits for open transactions first, so if the start seems stuck, look for a long-running query or backup on the same Postgres server.
+
+To check it, run `curl -s localhost:3100/api/version` and look for `"migration_version":36`.
+
+To go back, install the version you had before. It runs on the migrated database, so you don't need to undo the migration.
+
+### Freeing unused text and vectors
+
+From migration 36 on, `nano-brain cleanup-orphan-storage` deletes stored text and vectors that nothing uses any more. Upgrading never runs it for you.
+
+1. **Count first.** This deletes nothing:
+   ```bash
+   nano-brain cleanup-orphan-storage --dry-run
+   ```
+2. **Back up.** The cleanup can't be undone:
+   ```bash
+   pg_dump -Fc "$DATABASE_URL" -f nano-brain-before-cleanup.dump
+   ```
+3. **Delete.** The server can keep running. If you stop the command, run it again to continue:
+   ```bash
+   nano-brain cleanup-orphan-storage
+   ```
+4. **After a large cleanup, rebuild the vector index** in one `psql` session. That's usually faster than letting vacuum repair it. Lower `2GB` if Postgres has less memory to spare:
+   ```sql
+   SET maintenance_work_mem = '2GB';
+   SET max_parallel_maintenance_workers = 0;
+   REINDEX INDEX CONCURRENTLY idx_embedding_vectors_hnsw;
+   ```
+   If it fails, drop `idx_embedding_vectors_hnsw_ccnew` before you try again.
+
+Postgres reuses the freed space, but the files on disk don't shrink.
+
 ---
 
 ## The agent workflow
