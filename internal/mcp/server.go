@@ -26,9 +26,9 @@ const AgentsSnippet = "## nano-brain\n" +
 	"\n" +
 	"nano-brain is this project's memory and code index. Use it through its MCP tools.\n" +
 	"\n" +
-	"- Before you search or read files for a task, call `memory_query` with the topic. For an exact name or error, call `memory_search`.\n" +
+	"- Before you start a task, call `memory_query` with the topic to find past work and decisions. For an exact name or error, call `memory_search`.\n" +
 	"- Most tools need a `workspace`. Unless the connection sets one, call `memory_workspaces_resolve` with the project root as `path` and pass `covered_by.workspace_hash` if present, else `workspace_hash`.\n" +
-	"- Before you change a function or type, call `memory_impact` to see what depends on it.\n" +
+	"- Before you change a function or type, call `memory_impact` to see what depends on it. If this project's rules name another tool for questions about code, use that one instead.\n" +
 	"- When you finish, save decisions and the reasons for them with `memory_write`.\n" +
 	"- If the tools aren't available, say so once and carry on without them."
 
