@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 	"github.com/nano-brain/nano-brain/internal/config"
+	"github.com/nano-brain/nano-brain/internal/mcp"
 	"github.com/nano-brain/nano-brain/internal/server/handlers"
 	"github.com/nano-brain/nano-brain/internal/storage"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
@@ -123,8 +124,8 @@ func TestInitWorkspaceHandler(t *testing.T) {
 	if _, ok := resp["root_path"]; !ok {
 		t.Error("missing root_path in response")
 	}
-	if _, ok := resp["agents_snippet"]; !ok {
-		t.Error("missing agents_snippet in response")
+	if resp["agents_snippet"] != mcp.AgentsSnippet {
+		t.Errorf("agents_snippet = %v, want mcp.AgentsSnippet", resp["agents_snippet"])
 	}
 	if resp["name"] != "test-project" {
 		t.Errorf("expected name %q, got %v", "test-project", resp["name"])

@@ -267,16 +267,14 @@ func shouldPromptMCPConfig(jsonFlag, tty bool) bool {
 	return !jsonFlag && tty
 }
 
-// isAffirmative reports whether a promptWithDefault-style answer means
-// "yes", mirroring the existing "n"/"N" == no convention used throughout
-// init.go (any other non-empty, non-"n" answer, or the "Y" default itself,
-// means yes).
+// isAffirmative reports whether the answer is a clear yes. These prompts guard
+// file writes and starting services, so anything else means no.
 func isAffirmative(answer string) bool {
-	return answer != "n" && answer != "N"
+	return strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")
 }
 
 // promptMCPClientConfig is the D-01/D-07 orchestrator: for each supported
-// client (Claude Code, OpenCode, Codex CLI, Windsurf/Devin) it asks a Y/N
+// client (Claude Code, OpenCode, Codex CLI, Windsurf/Devin, Pi, omp) it asks a Y/N
 // prompt via the injected scanner, and on "yes" reads-modifies-writes that
 // client's config bound to workspaceName. Before overwriting an existing
 // nano-brain entry whose url differs from the one about to be written, it
@@ -315,6 +313,36 @@ func promptMCPClientConfig(scanner *bufio.Scanner, projectRoot, workspaceName st
 			return peekExistingJSONURL(configPath, "mcpServers"), ""
 		}, func() (bool, string, string, error) {
 			changed, oldURL, err := mergeJSONMCPEntry(configPath, "mcpServers", map[string]any{"serverUrl": baseURL})
+			return changed, oldURL, configPath, err
+		})
+	}
+
+	// Pi and omp also keep one file for every project, so they get the bare URL too.
+	home := userHomeDir()
+	for _, client := range []struct{ label, dir string }{{"Pi", ".pi"}, {"omp", ".omp"}} {
+		agentDir := filepath.Join(home, client.dir, "agent")
+		if info, err := os.Stat(agentDir); !filepath.IsAbs(home) || err != nil || !info.IsDir() {
+			continue
+		}
+		configPath := filepath.Join(agentDir, "mcp.json")
+		promptAndWrite(scanner, client.label, baseURL, func() (string, string) {
+			oldURL := peekExistingJSONURL(configPath, "mcpServers")
+			if oldURL == "" && peekExistingJSONEntry(configPath, "mcpServers") != nil {
+				oldURL = "an entry without a url"
+			}
+			return oldURL, ""
+		}, func() (bool, string, string, error) {
+			entry := peekExistingJSONEntry(configPath, "mcpServers")
+			if entry["url"] == nil {
+				entry = map[string]any{}
+			}
+			entry["type"] = "http"
+			entry["url"] = baseURL
+			if client.label == "Pi" && entry["exposure"] == nil {
+				// Without this Pi's model has to search for the tools before it can call one.
+				entry["exposure"] = "direct"
+			}
+			changed, oldURL, err := mergeJSONMCPEntry(configPath, "mcpServers", entry)
 			return changed, oldURL, configPath, err
 		})
 	}
@@ -404,27 +432,28 @@ type peekFunc func() (oldURL, caveat string)
 // "" if the file/section/entry doesn't exist. Used to drive the D-06
 // overwrite confirmation BEFORE any write happens.
 func peekExistingJSONURL(configPath, sectionKey string) string {
-	data, err := os.ReadFile(configPath)
-	if err != nil || len(data) == 0 {
-		return ""
-	}
-	raw := map[string]any{}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return ""
-	}
-	section, ok := raw[sectionKey].(map[string]any)
-	if !ok {
-		return ""
-	}
-	nb, ok := section["nano-brain"].(map[string]any)
-	if !ok {
-		return ""
-	}
+	nb := peekExistingJSONEntry(configPath, sectionKey)
 	u, _ := nb["url"].(string)
 	if u == "" {
 		u, _ = nb["serverUrl"].(string) // Windsurf/Devin key
 	}
 	return u
+}
+
+// peekExistingJSONEntry returns the raw[sectionKey]["nano-brain"] entry of
+// configPath, or nil when there is none.
+func peekExistingJSONEntry(configPath, sectionKey string) map[string]any {
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil
+	}
+	raw := map[string]any{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil
+	}
+	section, _ := raw[sectionKey].(map[string]any)
+	nb, _ := section["nano-brain"].(map[string]any)
+	return nb
 }
 
 // peekExistingCodexURL is peekExistingJSONURL's TOML equivalent for the

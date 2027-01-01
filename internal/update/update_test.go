@@ -149,6 +149,16 @@ func TestCheckerNotice(t *testing.T) {
 		}
 	}
 
+	first, _, _ := strings.Cut(c.Notice(), "\n\n")
+	if len(first) > 250 {
+		t.Errorf("first paragraph is %d characters, want at most 250", len(first))
+	}
+	for _, want := range []string{"2026.12.2401", "2026.12.101", "update --check", "without a yes", "subagent"} {
+		if !strings.Contains(first, want) {
+			t.Errorf("first paragraph %q lacks %q", first, want)
+		}
+	}
+
 	for skipped, wantNotice := range map[string]bool{"2026.12.2401\n": false, "2026.12.2301\n": true, "garbage": true} {
 		if err := os.WriteFile(skipFile, []byte(skipped), 0o600); err != nil {
 			t.Fatal(err)
