@@ -234,6 +234,10 @@ type SearchConfig struct {
 	Reranking             RerankingConfig          `koanf:"reranking" json:"reranking"`
 }
 
+// DefaultLLMLatencyMs is how long a search waits for the whole chat model answer
+// that HyDE and query preprocessing need. The first token alone can take seconds.
+const DefaultLLMLatencyMs = 10000
+
 // HyDEConfig holds HyDE (Hypothetical Document Embedding) configuration.
 type HyDEConfig struct {
 	Enabled      bool              `koanf:"enabled" json:"enabled"`

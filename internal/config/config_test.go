@@ -318,6 +318,16 @@ func TestVoyageAPIKeyFromEnv(t *testing.T) {
 	}
 }
 
+func TestQueryPreprocessingLatencyDefault(t *testing.T) {
+	cfg, err := Load(filepath.Join(t.TempDir(), "nonexistent.yml"))
+	if err != nil {
+		t.Fatalf("Load() failed: %v", err)
+	}
+	if got := cfg.Search.QueryPreprocessing.MaxLatencyMs; got != 10000 {
+		t.Errorf("max_latency_ms = %d, want 10000", got)
+	}
+}
+
 func TestDatabaseURLFromEnv(t *testing.T) {
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "nonexistent.yml")

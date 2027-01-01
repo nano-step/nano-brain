@@ -36,7 +36,7 @@ func (g *Generator) SetContextHints(hints map[string]string) {
 func NewGenerator(cfg config.HyDEConfig, logger zerolog.Logger) *Generator {
 	timeout := time.Duration(cfg.MaxLatencyMs) * time.Millisecond
 	if timeout <= 0 {
-		timeout = 500 * time.Millisecond
+		timeout = config.DefaultLLMLatencyMs * time.Millisecond
 	}
 	return &Generator{
 		httpClient:  &http.Client{Timeout: timeout},

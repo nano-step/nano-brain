@@ -220,6 +220,21 @@ func TestProcess_FallbackOnTimeout(t *testing.T) {
 	}
 }
 
+func TestProcess_DefaultWaitsForSlowLLM(t *testing.T) {
+	srv := newMockServer(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(700 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(chatResponseJSON(`{"language":"vi","english_query":"rewritten","intent":"keyword","expansions":[],"time_filter":null}`))
+	})
+	defer srv.Close()
+
+	p := preprocess.NewPreprocessor(config.QueryPreprocessingConfig{Enabled: true, ProviderURL: srv.URL, Model: "test-model"}, newTestLogger())
+
+	if got := p.Process(context.Background(), "câu hỏi").EnglishQuery; got != "rewritten" {
+		t.Errorf("EnglishQuery = %q, want the LLM answer", got)
+	}
+}
+
 func TestProcess_FallbackOnEmptyConfig(t *testing.T) {
 	cfg := config.QueryPreprocessingConfig{
 		Enabled:      true,

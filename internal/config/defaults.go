@@ -70,7 +70,7 @@ func getDefaults() *Config {
 				ProviderURL:  "",
 				APIKey:       "",
 				Model:        "",
-				MaxLatencyMs: 500,
+				MaxLatencyMs: DefaultLLMLatencyMs,
 			},
 		},
 		Storage: StorageConfig{
