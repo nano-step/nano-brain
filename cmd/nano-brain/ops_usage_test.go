@@ -11,7 +11,7 @@ import (
 // printUsage() previously drifted out of sync with that switch (8 live
 // commands were undocumented) — see issue #527.
 var dispatchedCommands = []string{
-	"serve", "stop", "restart", "collection", "init", "write", "query",
+	"serve", "stop", "restart", "collection", "init", "install", "uninstall", "write", "query",
 	"search", "vsearch", "workspaces", "harvest", "reindex", "bench",
 	"db:migrate", "logs", "docker", "status", "config", "doctor", "context",
 	"code-impact", "detect-changes", "reset-embeddings", "backfill-summaries",

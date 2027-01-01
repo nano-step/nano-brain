@@ -44,10 +44,15 @@ Prefer to read the installer first? `curl -fsSL -o install.sh https://raw.github
 ## Start
 
 ```bash
-# One command — the interactive wizard provisions PostgreSQL (Docker or remote URL),
-# configures embeddings, starts the server, registers this project, and wires up your MCP client.
+# The interactive wizard provisions PostgreSQL (Docker or remote URL), configures
+# embeddings, starts the server, registers this project, and wires up your MCP client.
 nano-brain init
+
+# Add the skill and MCP server for Claude Code, Codex, Pi and omp
+nano-brain install
 ```
+
+`nano-brain install` works once for all your projects. It shows what it will change and asks first; `--yes` skips the question. `nano-brain uninstall` removes it again, plus the rules block in the current project.
 
 Manual, per-step setup (VPS / team / no Docker / Windows): [docs/SETUP_AGENT.md](docs/SETUP_AGENT.md).
 

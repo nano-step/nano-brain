@@ -562,6 +562,8 @@ Commands:
   stop               Stop background server
   restart            Restart background server
   init               Zero-config setup wizard (--yes for non-interactive, --root <path> to register workspace)
+  install            Add the nano-brain skill and MCP server to your agents [--yes]
+  uninstall          Remove them again                          [--yes]
   doctor             Check prerequisites (PostgreSQL, pgvector, embedding provider)
   status             Show server status
   version            Show version

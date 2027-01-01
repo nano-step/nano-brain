@@ -90,6 +90,8 @@ func TestCLIHelp_Subprocess(t *testing.T) {
 		{"init help command", []string{"help", "init"}, 0, initUsage, ""},
 		{"init after agent", []string{"init", "--", "opencode", "--help"}, 0, initUsage, ""},
 		{"init after global flag", []string{"--config", "missing.yml", "init", "--yes", "-h"}, 0, initUsage, ""},
+		{"install", []string{"install", "--help"}, 0, "Usage: nano-brain install", ""},
+		{"uninstall", []string{"help", "uninstall"}, 0, "Usage: nano-brain uninstall", ""},
 		{"nested", []string{"help", "collection", "add"}, 0, "Usage: nano-brain collection add", ""},
 		{"bench", []string{"bench", "--help"}, 0, "Usage: nano-brain bench <command>", ""},
 		{"bare help", []string{"help"}, 0, rootUsage, ""},

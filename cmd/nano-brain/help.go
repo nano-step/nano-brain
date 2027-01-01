@@ -99,6 +99,22 @@ Flags:
   --force              Reset the workspace before registering it
   --json               Output raw JSON response
   -- <agent>           Install the agent bootstrap in the current directory (opencode)`)},
+		"install": {print: helpText(`Usage: nano-brain install [--yes]
+
+Add the nano-brain skill and MCP server for the agents on this machine (Claude
+Code, Codex, Pi, omp). Shows the changes and asks first.
+
+Flags:
+  --yes   Apply without asking`)},
+		"uninstall": {print: helpText(`Usage: nano-brain uninstall [--yes]
+
+Remove the nano-brain skill and MCP server from your agents, and the rules block
+from AGENTS.md and CLAUDE.md in the current directory. Shows the changes and asks
+first. A skill you changed is moved to ~/.nano-brain/backup/skills instead of
+deleted. The database, the nano-brain config and the server are left as they are.
+
+Flags:
+  --yes   Apply without asking`)},
 		"doctor": {print: helpText(`Usage: nano-brain doctor [--json] [--online]
 
 Check prerequisites (PostgreSQL, pgvector, embedding provider).
