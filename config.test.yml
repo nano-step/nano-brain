@@ -18,7 +18,6 @@ code_summarization:
   provider_url: "https://ai-proxy.thnkandgrow.com/v1"
   model: "nano-brain"
   batch_size: 20
-  concurrency: 2
   max_symbol_lines: 500
   request_timeout: 600
 

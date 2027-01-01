@@ -12,10 +12,6 @@ func NewFixedChunker() *FixedChunker {
 	return &FixedChunker{overlap: 600}
 }
 
-func NewFixedChunkerWithOverlap(overlap int) *FixedChunker {
-	return &FixedChunker{overlap: overlap}
-}
-
 func (f *FixedChunker) Chunk(content string, sourcePath string) []Chunk {
 	cfg := chunk.DefaultConfig()
 	cfg.Overlap = f.overlap

@@ -6,7 +6,7 @@
 // Usage:
 //
 //	go run ./tools/edgecheck -ws <workspace_hash>
-//	DATABASE_URL="postgres://nanobrain:nanobrain@host.docker.internal:5432/nanobrain_dev" \
+//	NANO_BRAIN_DATABASE_URL="postgres://nanobrain:nanobrain@host.docker.internal:5432/nanobrain_dev" \
 //	  go run ./tools/edgecheck -ws d1915ee1...
 package main
 
@@ -27,7 +27,7 @@ var noisePatterns = []string{".output", "_nuxt", "node_modules", ".worktrees", "
 
 func main() {
 	ws := flag.String("ws", "", "workspace hash (required)")
-	dsn := flag.String("dsn", envOr("DATABASE_URL", defaultDSN), "postgres DSN")
+	dsn := flag.String("dsn", envOr("NANO_BRAIN_DATABASE_URL", envOr("DATABASE_URL", defaultDSN)), "postgres DSN")
 	top := flag.Int("top", 20, "number of top source_file rows to list")
 	flag.Parse()
 	if *ws == "" {

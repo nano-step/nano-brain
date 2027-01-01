@@ -16,12 +16,11 @@ import (
 )
 
 type LLMProvider struct {
-	httpClient      *http.Client
-	providerURL     string
-	apiKey          string
-	model           string
-	maxOutputTokens int
-	logger          zerolog.Logger
+	httpClient  *http.Client
+	providerURL string
+	apiKey      string
+	model       string
+	logger      zerolog.Logger
 }
 
 func NewLLMProvider(cfg config.CodeSummarizationConfig, logger zerolog.Logger) *LLMProvider {
@@ -33,11 +32,10 @@ func NewLLMProvider(cfg config.CodeSummarizationConfig, logger zerolog.Logger) *
 		httpClient: &http.Client{
 			Timeout: timeout,
 		},
-		providerURL:     strings.TrimRight(cfg.ProviderURL, "/"),
-		apiKey:          cfg.APIKey,
-		model:           cfg.Model,
-		maxOutputTokens: cfg.MaxOutputTokens,
-		logger:          logger,
+		providerURL: strings.TrimRight(cfg.ProviderURL, "/"),
+		apiKey:      cfg.APIKey,
+		model:       cfg.Model,
+		logger:      logger,
 	}
 }
 

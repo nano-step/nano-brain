@@ -55,11 +55,9 @@ func TestWarmFileCache(t *testing.T) {
 		Watcher: config.WatcherConfig{
 			DebounceMs:      0,
 			ReindexInterval: 3600,
-			ChunkOverlap:    0,
 		},
 		Storage: config.StorageConfig{
 			MaxFileSize: 10 * 1024 * 1024,
-			MaxSize:     100 * 1024 * 1024,
 		},
 	}
 	logger := zerolog.Nop()

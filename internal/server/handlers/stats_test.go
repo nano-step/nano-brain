@@ -60,7 +60,7 @@ func newTestStatsHandler(q handlers.StatsQuerier) *handlers.StatsHandler {
 		q, nopLogger(),
 		"v1.2.3",
 		time.Now().Add(-300*time.Second),
-		config.EmbeddingConfig{Provider: "ollama", Model: "nomic-embed-text", Dimension: 768},
+		config.EmbeddingConfig{Provider: "ollama", Model: "nomic-embed-text"},
 		12,
 		getCfg,
 		config.WatcherConfig{DebounceMs: 2000},
@@ -100,6 +100,10 @@ func TestStats_ResponseShape(t *testing.T) {
 		if _, ok := resp[k]; !ok {
 			t.Errorf("missing required field %q", k)
 		}
+	}
+
+	if embedding, ok := resp["embedding"].(map[string]interface{}); !ok || embedding["dim"] != float64(768) {
+		t.Errorf("embedding = %v, want dim 768", resp["embedding"])
 	}
 
 	for _, legacy := range []string{"chunks", "graph_edges", "top_tags", "recent_queries"} {
@@ -184,7 +188,7 @@ func TestStats_EmptyWorkspace(t *testing.T) {
 		&emptyStatsQuerier{}, nopLogger(),
 		"v0.0.0",
 		time.Now(),
-		config.EmbeddingConfig{Provider: "ollama", Model: "nomic-embed-text", Dimension: 768},
+		config.EmbeddingConfig{Provider: "ollama", Model: "nomic-embed-text"},
 		0,
 		nil,
 		config.WatcherConfig{},

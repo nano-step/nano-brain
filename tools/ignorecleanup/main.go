@@ -68,7 +68,7 @@ var vendorContains = []string{
 func main() {
 	ws := flag.String("ws", "", "workspace hash (single workspace)")
 	all := flag.Bool("all", false, "process every workspace in the database")
-	dsn := flag.String("dsn", envOr("DATABASE_URL", defaultDSN), "postgres DSN")
+	dsn := flag.String("dsn", envOr("NANO_BRAIN_DATABASE_URL", envOr("DATABASE_URL", defaultDSN)), "postgres DSN")
 	extra := flag.String("extra", "", "comma-separated extra directory names to match")
 	doDelete := flag.Bool("delete", false, "actually delete (default: dry-run)")
 	flag.Parse()

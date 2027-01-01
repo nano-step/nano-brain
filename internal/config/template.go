@@ -54,8 +54,8 @@ func RenderConfig(opts RenderOpts) string {
 //
 // Advanced/tunable sections (summarization, code_summarization, search.hyde,
 // search.reranking, search.query_preprocessing, search.entity_boost,
-// search.pagerank, flow, bench, intelligence, storage, telemetry,
-// watcher.exclude_patterns, bm25_language) are present but commented or
+// search.pagerank, flow, bench, storage, telemetry,
+// watcher.exclude_patterns) are present but commented or
 // enabled: false (D-07) — the user or an LLM agent edits this file later to
 // turn them on. context_hints (D-06) is shown commented with a "written
 // later per workspace" note; it is never prompted.
@@ -91,8 +91,8 @@ server:
 
 database:
   # Probed automatically by "nano-brain init" (Postgres reachable, or
-  # auto-provisioned via Docker). Override with NANO_BRAIN_DATABASE_URL or
-  # DATABASE_URL.
+  # auto-provisioned via Docker). Override with NANO_BRAIN_DATABASE_URL, or
+  # DATABASE_URL when that one is not set.
   url: "{{.DatabaseURL}}"
 
 {{.EmbeddingBlock}}
@@ -119,12 +119,9 @@ harvester:
     #   - ~/.claude/projects
     #   - ~/.ccs/instances/*/projects
     #   - /path/to/custom-ccs/instances/*/projects  # manual CCS --config-dir root
-    # ticket_patterns: []  # custom regexes for ticket-ID extraction
   pi:
     enabled: false
     session_dir: ""
-  git:
-    enabled: false
 
 intervals:
   # How often (seconds) to poll harvester sources for new sessions.
@@ -135,7 +132,6 @@ watcher:
   debounce_ms: 2000
   # Full re-scan interval (seconds).
   reindex_interval: 300
-  chunk_overlap: 600
   # exclude_patterns: []       # glob patterns to skip when indexing
   # allowed_extensions: []     # empty = all extensions allowed
   # workspaces: {}             # per-workspace overrides, keyed by dir
@@ -187,12 +183,10 @@ search:
     top_k: 0
     max_latency_ms: 0
     min_score: 0
-  bm25_language: english
 
 storage:
-  # 300MB max per file, 10GB max total collection storage.
+  # 300MB max per file.
   max_file_size: 314572800
-  max_size: 10737418240
 
 telemetry:
   retention_days: 90
@@ -229,29 +223,15 @@ code_summarization:
   api_key: ""
   model: ""
   batch_size: 30
-  max_output_tokens: 8000
-  concurrency: 2
   max_requests_per_day: 0
   max_symbol_lines: 500
   poll_interval_seconds: 60
   max_summaries_per_cycle: 300
-  fallback_model: ""
   max_batch_tokens: 100000
   max_retries: 3
   retry_backoff_seconds: 1
   workers: 0
   request_timeout: 600
-
-intelligence:
-  # Memory consolidation / LLM categorization. Set api_key via provider's
-  # standard env var convention, never here.
-  enabled: false
-  provider_url: ""
-  api_key: ""
-  model: claude-sonnet-4-5
-  max_tokens: 8000
-  concurrency: 3
-  consolidation_age: 7
 
 flow:
   # Execution-flow visualization (route/middleware graph extraction).

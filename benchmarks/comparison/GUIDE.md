@@ -70,7 +70,7 @@ CGO_ENABLED=0 go build -o nano-brain ./cmd/nano-brain
 # Start test server on port 3199
 NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1 \
 NANO_BRAIN_SERVER_PORT=3199 \
-DATABASE_URL="postgres://nanobrain:nanobrain@localhost:5432/nanobrain_test?sslmode=disable" \
+NANO_BRAIN_DATABASE_URL="postgres://nanobrain:nanobrain@localhost:5432/nanobrain_test?sslmode=disable" \
 ./nano-brain serve &
 
 # Wait for health

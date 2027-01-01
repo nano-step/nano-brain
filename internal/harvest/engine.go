@@ -31,7 +31,7 @@ type Engine struct {
 }
 
 // NewEngine constructs an Engine with ticket extraction using default patterns.
-// Use NewEngineWithTicketPatterns to supply custom patterns from config.
+// Use NewEngineWithTicketPatterns to supply custom patterns.
 func NewEngine(source SessionSource, pgDB *sql.DB, summarizer SessionSummarizer, logger zerolog.Logger) *Engine {
 	te, _ := NewTicketExtractor(nil) // default patterns; error impossible with nil input
 	return &Engine{

@@ -119,6 +119,10 @@ func runConfigCheck(configPath string, jsonFlag bool) {
 	if jsonFlag {
 		args = append(args, "--json")
 	}
+	path, _ := config.ResolveConfigPathStrict(configPath)
+	for _, warning := range config.RemovedKeyWarnings(path) {
+		fmt.Fprintln(os.Stderr, "Warning: "+warning)
+	}
 	runDoctorCmd(args, configPath)
 }
 

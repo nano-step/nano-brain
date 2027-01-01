@@ -16,7 +16,6 @@ var SecretFieldPaths = []string{
 	"embedding.voyage_api_key",
 	"summarization.api_key",
 	"code_summarization.api_key",
-	"intelligence.api_key",
 	"bench.api_key",
 	"search.hyde.api_key",
 	"search.reranking.api_key",
@@ -44,7 +43,6 @@ func RedactSecrets(cfg *Config) *Config {
 	cp.Embedding.VoyageAPIKey = "<redacted>"
 	cp.Summarization.APIKey = "<redacted>"
 	cp.CodeSummarization.APIKey = "<redacted>"
-	cp.Intelligence.APIKey = "<redacted>"
 	cp.Bench.APIKey = "<redacted>"
 	cp.Search.HyDE.APIKey = "<redacted>"
 	cp.Search.Reranking.APIKey = "<redacted>"
@@ -55,7 +53,6 @@ func RedactSecrets(cfg *Config) *Config {
 	cp.Embedding.URL = RedactURLCredentials(cp.Embedding.URL)
 	cp.Summarization.ProviderURL = RedactURLCredentials(cp.Summarization.ProviderURL)
 	cp.CodeSummarization.ProviderURL = RedactURLCredentials(cp.CodeSummarization.ProviderURL)
-	cp.Intelligence.ProviderURL = RedactURLCredentials(cp.Intelligence.ProviderURL)
 	cp.Bench.ProviderURL = RedactURLCredentials(cp.Bench.ProviderURL)
 	cp.Search.HyDE.ProviderURL = RedactURLCredentials(cp.Search.HyDE.ProviderURL)
 	cp.Search.Reranking.ProviderURL = RedactURLCredentials(cp.Search.Reranking.ProviderURL)
@@ -64,7 +61,6 @@ func RedactSecrets(cfg *Config) *Config {
 	cp.Server.AllowedHosts = slices.Clone(cfg.Server.AllowedHosts)
 	cp.Server.Auth.BypassPaths = slices.Clone(cfg.Server.Auth.BypassPaths)
 	cp.Harvester.ClaudeCode.SessionDirs = slices.Clone(cfg.Harvester.ClaudeCode.SessionDirs)
-	cp.Harvester.ClaudeCode.TicketPatterns = slices.Clone(cfg.Harvester.ClaudeCode.TicketPatterns)
 	cp.Watcher.ExcludePatterns = slices.Clone(cfg.Watcher.ExcludePatterns)
 	cp.Watcher.AllowedExtensions = slices.Clone(cfg.Watcher.AllowedExtensions)
 	cp.Watcher.Workspaces = maps.Clone(cfg.Watcher.Workspaces)

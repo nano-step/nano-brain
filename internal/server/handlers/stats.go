@@ -21,6 +21,10 @@ type StatsQuerier interface {
 	CountEmbeddingsByWorkspace(ctx context.Context, workspaceHash string) (int64, error)
 }
 
+// embeddingDim is the width of the stored vector column
+// (migrations/00030_storage_normalization.sql).
+const embeddingDim = 768
+
 type embeddingInfo struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
@@ -195,7 +199,7 @@ func (h *StatsHandler) Handle(c echo.Context) error {
 		Embedding: embeddingInfo{
 			Provider: h.embedCfg.Provider,
 			Model:    h.embedCfg.Model,
-			Dim:      h.embedCfg.Dimension,
+			Dim:      embeddingDim,
 		},
 		GraphEdgesByType: make(map[string]int64, len(edges)),
 		Collections:      make([]collectionItem, 0, len(cols)),

@@ -90,7 +90,7 @@ func TestRedactSecrets_CoversEveryCredentialField(t *testing.T) {
 	if len(credentialPaths) < 7 {
 		t.Fatalf("found only %d credential fields %v; the struct walk is broken", len(credentialPaths), credentialPaths)
 	}
-	if len(urlPaths) < 9 {
+	if len(urlPaths) < 8 {
 		t.Fatalf("found only %d URL fields %v; the struct walk is broken", len(urlPaths), urlPaths)
 	}
 
@@ -233,7 +233,6 @@ func TestRedactSecrets_MutatingTheCopyLeavesTheOriginal(t *testing.T) {
 	cfg := getDefaults()
 	cfg.Server.AllowedHosts = []string{"brain.example"}
 	cfg.Server.Auth.BypassPaths = []string{"/health"}
-	cfg.Harvester.ClaudeCode.TicketPatterns = []string{`[A-Z]+-\d+`}
 	cfg.Watcher.ExcludePatterns = []string{"node_modules"}
 	cfg.Watcher.AllowedExtensions = []string{".go"}
 	cfg.Watcher.Workspaces = map[string]WorkspaceFilterConfig{
@@ -253,7 +252,6 @@ func TestRedactSecrets_MutatingTheCopyLeavesTheOriginal(t *testing.T) {
 	}{
 		{"server.allowed_hosts", func() { redacted.Server.AllowedHosts[0] = "evil.example" }},
 		{"server.auth.bypass_paths", func() { redacted.Server.Auth.BypassPaths[0] = "/" }},
-		{"harvester.claudecode.ticket_patterns", func() { redacted.Harvester.ClaudeCode.TicketPatterns[0] = ".*" }},
 		{"watcher.exclude_patterns", func() { redacted.Watcher.ExcludePatterns[0] = "x" }},
 		{"watcher.allowed_extensions", func() { redacted.Watcher.AllowedExtensions[0] = "x" }},
 		{"watcher.workspaces entry", func() { redacted.Watcher.Workspaces["/data/workspaces/next-app"] = WorkspaceFilterConfig{} }},

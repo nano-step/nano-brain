@@ -11,10 +11,10 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/knadh/koanf/v2"
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/file"
 	"github.com/knadh/koanf/providers/structs"
+	"github.com/knadh/koanf/v2"
 	"github.com/rs/zerolog"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -38,22 +38,21 @@ func expandTildeForConfig(p string) (string, error) {
 
 // Config holds all application configuration.
 type Config struct {
-	Server         ServerConfig         `koanf:"server" json:"server"`
-	Database       DatabaseConfig       `koanf:"database" json:"database"`
-	Embedding      EmbeddingConfig      `koanf:"embedding" json:"embedding"`
-	Harvester      HarvesterConfig      `koanf:"harvester" json:"harvester"`
-	Intervals      IntervalsConfig      `koanf:"intervals" json:"intervals"`
-	Watcher        WatcherConfig        `koanf:"watcher" json:"watcher"`
-	Search         SearchConfig         `koanf:"search" json:"search"`
-	Storage             StorageConfig             `koanf:"storage" json:"storage"`
-	Telemetry           TelemetryConfig           `koanf:"telemetry" json:"telemetry"`
-	Logging             LoggingConfig             `koanf:"logging" json:"logging"`
-	Summarization       SummarizationConfig       `koanf:"summarization" json:"summarization"`
-	CodeSummarization   CodeSummarizationConfig   `koanf:"code_summarization" json:"code_summarization"`
-	Intelligence        IntelligenceConfig        `koanf:"intelligence" json:"intelligence"`
-	Bench               BenchConfig               `koanf:"bench" json:"bench"`
-	Flow                FlowConfig                `koanf:"flow" json:"flow"`
-	Updates             UpdatesConfig             `koanf:"updates" json:"updates"`
+	Server            ServerConfig            `koanf:"server" json:"server"`
+	Database          DatabaseConfig          `koanf:"database" json:"database"`
+	Embedding         EmbeddingConfig         `koanf:"embedding" json:"embedding"`
+	Harvester         HarvesterConfig         `koanf:"harvester" json:"harvester"`
+	Intervals         IntervalsConfig         `koanf:"intervals" json:"intervals"`
+	Watcher           WatcherConfig           `koanf:"watcher" json:"watcher"`
+	Search            SearchConfig            `koanf:"search" json:"search"`
+	Storage           StorageConfig           `koanf:"storage" json:"storage"`
+	Telemetry         TelemetryConfig         `koanf:"telemetry" json:"telemetry"`
+	Logging           LoggingConfig           `koanf:"logging" json:"logging"`
+	Summarization     SummarizationConfig     `koanf:"summarization" json:"summarization"`
+	CodeSummarization CodeSummarizationConfig `koanf:"code_summarization" json:"code_summarization"`
+	Bench             BenchConfig             `koanf:"bench" json:"bench"`
+	Flow              FlowConfig              `koanf:"flow" json:"flow"`
+	Updates           UpdatesConfig           `koanf:"updates" json:"updates"`
 }
 
 // ServerConfig holds server configuration.
@@ -107,7 +106,6 @@ type EmbeddingConfig struct {
 	Provider     string `koanf:"provider" json:"provider"`
 	URL          string `koanf:"url" json:"url"`
 	Model        string `koanf:"model" json:"model"`
-	Dimension    int    `koanf:"dimension" json:"dimension"`
 	Concurrency  int    `koanf:"concurrency" json:"concurrency"`
 	MaxChars     int    `koanf:"max_chars" json:"max_chars"`
 	VoyageAPIKey string `koanf:"voyage_api_key" json:"voyage_api_key"`
@@ -118,7 +116,6 @@ type HarvesterConfig struct {
 	OpenCode   OpenCodeHarvesterConfig   `koanf:"opencode" json:"opencode"`
 	ClaudeCode ClaudeCodeHarvesterConfig `koanf:"claudecode" json:"claudecode"`
 	Pi         PiHarvesterConfig         `koanf:"pi" json:"pi"`
-	Git        GitHarvesterConfig        `koanf:"git" json:"git"`
 }
 
 // OpenCodeHarvesterConfig holds OpenCode harvester configuration.
@@ -146,10 +143,6 @@ type ClaudeCodeHarvesterConfig struct {
 	// ~/.ccs/instances/*/projects). SessionDir keeps working and is
 	// treated as one more entry.
 	SessionDirs []string `koanf:"session_dirs" json:"session_dirs"`
-	// TicketPatterns is a slice of Go regex strings used by the ticket extractor
-	// to identify ticket IDs in session content and branch names. Zero value
-	// means the extractor uses its built-in defaults ([A-Z]+-\d+ and #\d+).
-	TicketPatterns []string `koanf:"ticket_patterns" json:"ticket_patterns"`
 }
 
 // SessionDirsResolved expands SessionDirs plus the legacy single SessionDir
@@ -202,17 +195,9 @@ func (c ClaudeCodeHarvesterConfig) SessionDirsResolved() []string {
 // no default and no tilde-expansion — matching ClaudeCodeHarvesterConfig's
 // actual behavior exactly (operator sets an absolute path, e.g.
 // "$HOME/.pi/agent/sessions", expanded by the shell/config value itself).
-// TicketPatterns is deliberately omitted: it is dead configuration on the
-// existing ClaudeCodeHarvesterConfig too (read by no production code), so it
-// is not propagated to a third harvester.
 type PiHarvesterConfig struct {
 	Enabled    bool   `koanf:"enabled" json:"enabled"`
 	SessionDir string `koanf:"session_dir" json:"session_dir"`
-}
-
-// GitHarvesterConfig holds Git history harvesting configuration.
-type GitHarvesterConfig struct {
-	Enabled bool `koanf:"enabled" json:"enabled"`
 }
 
 // IntervalsConfig holds interval configuration.
@@ -226,12 +211,11 @@ type WorkspaceFilterConfig struct {
 }
 
 type WatcherConfig struct {
-	DebounceMs        int                               `koanf:"debounce_ms" json:"debounce_ms"`
-	ReindexInterval   int                               `koanf:"reindex_interval" json:"reindex_interval"`
-	ChunkOverlap      int                               `koanf:"chunk_overlap" json:"chunk_overlap"`
-	ExcludePatterns   []string                          `koanf:"exclude_patterns" json:"exclude_patterns"`
-	AllowedExtensions []string                          `koanf:"allowed_extensions" json:"allowed_extensions"`
-	Workspaces        map[string]WorkspaceFilterConfig  `koanf:"workspaces" json:"workspaces"`
+	DebounceMs        int                              `koanf:"debounce_ms" json:"debounce_ms"`
+	ReindexInterval   int                              `koanf:"reindex_interval" json:"reindex_interval"`
+	ExcludePatterns   []string                         `koanf:"exclude_patterns" json:"exclude_patterns"`
+	AllowedExtensions []string                         `koanf:"allowed_extensions" json:"allowed_extensions"`
+	Workspaces        map[string]WorkspaceFilterConfig `koanf:"workspaces" json:"workspaces"`
 }
 
 // SearchConfig holds search configuration.
@@ -248,7 +232,6 @@ type SearchConfig struct {
 	QueryPreprocessing    QueryPreprocessingConfig `koanf:"query_preprocessing" json:"query_preprocessing"`
 	HyDE                  HyDEConfig               `koanf:"hyde" json:"hyde"`
 	Reranking             RerankingConfig          `koanf:"reranking" json:"reranking"`
-	BM25Language          string                   `koanf:"bm25_language" json:"bm25_language"`
 }
 
 // HyDEConfig holds HyDE (Hypothetical Document Embedding) configuration.
@@ -285,7 +268,6 @@ type QueryPreprocessingConfig struct {
 // StorageConfig holds storage configuration.
 type StorageConfig struct {
 	MaxFileSize int64 `koanf:"max_file_size" json:"max_file_size"`
-	MaxSize     int64 `koanf:"max_size" json:"max_size"`
 }
 
 type TelemetryConfig struct {
@@ -330,43 +312,29 @@ func (s SummarizationConfig) IsWriteToDiskEnabled() bool {
 // is not registered, no http/middleware edges are produced, and flow
 // materialization is skipped.
 type FlowConfig struct {
-	Enabled         bool  `koanf:"enabled" json:"enabled"`
-	MaxDepth        int   `koanf:"max_depth" json:"max_depth"`
-	MaxFanout       int   `koanf:"max_fanout" json:"max_fanout"`
-	SummaryEnabled  bool  `koanf:"summary_enabled" json:"summary_enabled"`
-	SummaryTimeout  int64 `koanf:"summary_timeout" json:"summary_timeout"` // seconds; 0 = 10min default
+	Enabled        bool  `koanf:"enabled" json:"enabled"`
+	MaxDepth       int   `koanf:"max_depth" json:"max_depth"`
+	MaxFanout      int   `koanf:"max_fanout" json:"max_fanout"`
+	SummaryEnabled bool  `koanf:"summary_enabled" json:"summary_enabled"`
+	SummaryTimeout int64 `koanf:"summary_timeout" json:"summary_timeout"` // seconds; 0 = 10min default
 }
 
 // CodeSummarizationConfig holds code symbol summarization configuration.
 type CodeSummarizationConfig struct {
-	Enabled               bool   `koanf:"enabled" json:"enabled"`
-	ProviderURL           string `koanf:"provider_url" json:"provider_url"`
-	APIKey                string `koanf:"api_key" json:"api_key"`
-	Model                 string `koanf:"model" json:"model"`
-	BatchSize             int    `koanf:"batch_size" json:"batch_size"`
-	MaxOutputTokens       int    `koanf:"max_output_tokens" json:"max_output_tokens"`
-	Concurrency           int    `koanf:"concurrency" json:"concurrency"`
-	MaxRequestsPerDay     int    `koanf:"max_requests_per_day" json:"max_requests_per_day"`
-	MaxSymbolLines        int    `koanf:"max_symbol_lines" json:"max_symbol_lines"`
-	PollIntervalSeconds   int    `koanf:"poll_interval_seconds" json:"poll_interval_seconds"`
-	MaxSummariesPerCycle  int    `koanf:"max_summaries_per_cycle" json:"max_summaries_per_cycle"`
-	FallbackModel         string `koanf:"fallback_model" json:"fallback_model"`
-	MaxBatchTokens        int    `koanf:"max_batch_tokens" json:"max_batch_tokens"`
-	MaxRetries            int    `koanf:"max_retries" json:"max_retries"`
-	RetryBackoffSeconds   int    `koanf:"retry_backoff_seconds" json:"retry_backoff_seconds"`
-	Workers               int    `koanf:"workers" json:"workers"`
-	RequestTimeout        int    `koanf:"request_timeout" json:"request_timeout"`
-}
-
-// IntelligenceConfig holds memory consolidation and LLM categorization configuration.
-type IntelligenceConfig struct {
-	Enabled          bool   `koanf:"enabled" json:"enabled"`
-	ProviderURL      string `koanf:"provider_url" json:"provider_url"`
-	APIKey           string `koanf:"api_key" json:"api_key"`
-	Model            string `koanf:"model" json:"model"`
-	MaxTokens        int    `koanf:"max_tokens" json:"max_tokens"`
-	Concurrency      int    `koanf:"concurrency" json:"concurrency"`
-	ConsolidationAge int    `koanf:"consolidation_age" json:"consolidation_age"`
+	Enabled              bool   `koanf:"enabled" json:"enabled"`
+	ProviderURL          string `koanf:"provider_url" json:"provider_url"`
+	APIKey               string `koanf:"api_key" json:"api_key"`
+	Model                string `koanf:"model" json:"model"`
+	BatchSize            int    `koanf:"batch_size" json:"batch_size"`
+	MaxRequestsPerDay    int    `koanf:"max_requests_per_day" json:"max_requests_per_day"`
+	MaxSymbolLines       int    `koanf:"max_symbol_lines" json:"max_symbol_lines"`
+	PollIntervalSeconds  int    `koanf:"poll_interval_seconds" json:"poll_interval_seconds"`
+	MaxSummariesPerCycle int    `koanf:"max_summaries_per_cycle" json:"max_summaries_per_cycle"`
+	MaxBatchTokens       int    `koanf:"max_batch_tokens" json:"max_batch_tokens"`
+	MaxRetries           int    `koanf:"max_retries" json:"max_retries"`
+	RetryBackoffSeconds  int    `koanf:"retry_backoff_seconds" json:"retry_backoff_seconds"`
+	Workers              int    `koanf:"workers" json:"workers"`
+	RequestTimeout       int    `koanf:"request_timeout" json:"request_timeout"`
 }
 
 // BenchConfig holds benchmark configuration.
@@ -440,21 +408,25 @@ func Load(configPath string) (*Config, error) {
 
 	// Special non-prefixed env vars
 	specialEnvVars := map[string]string{
-		"VOYAGE_API_KEY":                     "embedding.voyage_api_key",
-		"DATABASE_URL":                       "database.url",
-		"OPENCODE_STORAGE_DIR":               "harvester.opencode.session_dir",
-		"OPENCODE_DB_PATH":                   "harvester.opencode.db_path",
-		"OPENCODE_DB_ROOT":                   "harvester.opencode.db_root",
-		"NANO_BRAIN_EMBED_MAX_CHARS":         "embedding.max_chars",
-		"NANO_BRAIN_SUMMARIZE_API_KEY":       "summarization.api_key",
-		"NANO_BRAIN_CODE_SUMMARIZE_API_KEY":  "code_summarization.api_key",
-		"NANO_BRAIN_AUTH_ENABLED":            "server.auth.enabled",
-		"NANO_BRAIN_AUTH_REALM":              "server.auth.realm",
+		"VOYAGE_API_KEY":                    "embedding.voyage_api_key",
+		"OPENCODE_STORAGE_DIR":              "harvester.opencode.session_dir",
+		"OPENCODE_DB_PATH":                  "harvester.opencode.db_path",
+		"OPENCODE_DB_ROOT":                  "harvester.opencode.db_root",
+		"NANO_BRAIN_EMBED_MAX_CHARS":        "embedding.max_chars",
+		"NANO_BRAIN_SUMMARIZE_API_KEY":      "summarization.api_key",
+		"NANO_BRAIN_CODE_SUMMARIZE_API_KEY": "code_summarization.api_key",
+		"NANO_BRAIN_AUTH_ENABLED":           "server.auth.enabled",
+		"NANO_BRAIN_AUTH_REALM":             "server.auth.realm",
 	}
 	for envVar, key := range specialEnvVars {
 		if value, exists := os.LookupEnv(envVar); exists {
 			_ = k.Set(key, value)
 		}
+	}
+	// DATABASE_URL is a fallback: it beats the file, but not nano-brain's own
+	// variable, which other projects in the same shell do not set.
+	if value, exists := os.LookupEnv("DATABASE_URL"); exists && os.Getenv("NANO_BRAIN_DATABASE_URL") == "" {
+		_ = k.Set("database.url", value)
 	}
 	if value, exists := os.LookupEnv("NANO_BRAIN_AUTH_TOKENS"); exists {
 		_ = k.Set("server.auth.tokens", splitCommaList(value))
@@ -581,12 +553,6 @@ func validate(cfg *Config) error {
 	// Validate Storage
 	if cfg.Storage.MaxFileSize < 1 {
 		errs = append(errs, errors.New("storage.max_file_size must be >= 1"))
-	}
-	if cfg.Storage.MaxSize < 1 {
-		errs = append(errs, errors.New("storage.max_size must be >= 1"))
-	}
-	if cfg.Storage.MaxFileSize > cfg.Storage.MaxSize {
-		errs = append(errs, errors.New("storage.max_file_size must not exceed storage.max_size"))
 	}
 
 	// Validate Intervals

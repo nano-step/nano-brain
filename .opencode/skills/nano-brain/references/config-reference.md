@@ -23,7 +23,7 @@ server:
 # Storage
 database:
   url: postgres://nanobrain:nanobrain@localhost:5432/nanobrain_dev
-  # also accepts DATABASE_URL env var (no NANO_BRAIN_ prefix needed)
+  # env: NANO_BRAIN_DATABASE_URL, or DATABASE_URL as a fallback
 
 # Embedding pipeline
 embedding:
@@ -64,7 +64,6 @@ search:
 # Storage budgets
 storage:
   max_file_size: 314572800  # 300 MB; bigger files are skipped at chunk time
-  max_size: 10737418240     # 10 GB total; harvester back-off at threshold
 
 # Summarization (optional, off by default — LLM credits required)
 summarization:
@@ -97,7 +96,7 @@ koanf maps env vars by **converting the first underscore after the `NANO_BRAIN_`
 | `NANO_BRAIN_HARVESTER_OPENCODE_SESSION_DIR` | `harvester.opencode_session_dir` ❌ — DOES NOT WORK |
 
 For deeply nested keys use the special non-prefixed env vars or set them in YAML:
-- `DATABASE_URL` → `database.url`
+- `DATABASE_URL` → `database.url` (ignored while `NANO_BRAIN_DATABASE_URL` is set)
 - `VOYAGE_API_KEY` → `embedding.voyage_api_key`
 - `OPENCODE_STORAGE_DIR` → `harvester.opencode.session_dir`
 - `NANO_BRAIN_SUMMARIZE_API_KEY` → `summarization.api_key`
@@ -115,7 +114,7 @@ The daemon refuses to start if config violates:
 | `search.recency_weight` ∈ [0, 1] | config.go:321 |
 | `search.recency_half_life_days` ≥ 1 | config.go:324 |
 | `search.limit` ≥ 1 | config.go:327 |
-| `storage.max_file_size` ≤ `storage.max_size`, both ≥ 1 | config.go:332-340 |
+| `storage.max_file_size` ≥ 1 | config.go |
 | `intervals.session_poll` ≥ 1 | config.go:343 |
 | `watcher.debounce_ms` ≥ 1 | config.go:348 |
 | `watcher.reindex_interval` ≥ 1 | config.go:351 |

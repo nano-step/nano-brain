@@ -120,7 +120,6 @@ func testConfig(debounceMs, pollSec int) config.Config {
 		},
 		Storage: config.StorageConfig{
 			MaxFileSize: 1024,
-			MaxSize:     10240,
 		},
 	}
 }

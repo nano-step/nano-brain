@@ -49,7 +49,7 @@ browser ── http://localhost:4321 ──► npx dashboard server ──► pr
 docker compose up -d postgres      # or: docker compose -f docker/docker-compose.yml up -d
 # build + run the API
 CGO_ENABLED=0 go build -o ./bin/nano-brain ./cmd/nano-brain
-DATABASE_URL="postgres://nanobrain:nanobrain@localhost:5432/nanobrain_dev" ./bin/nano-brain
+NANO_BRAIN_DATABASE_URL="postgres://nanobrain:nanobrain@localhost:5432/nanobrain_dev" ./bin/nano-brain
 curl -s localhost:3100/api/status          # expect JSON
 ```
 ✅ **Accept:** `/api/status` returns JSON with `pg_status: healthy`.

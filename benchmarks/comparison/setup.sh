@@ -50,7 +50,7 @@ else
   fi
 
   NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1 NANO_BRAIN_SERVER_PORT=3199 \
-    DATABASE_URL="$TEST_DB" "$ROOT/nano-brain" serve > /tmp/nb-comparison-bench.log 2>&1 &
+    NANO_BRAIN_DATABASE_URL="$TEST_DB" "$ROOT/nano-brain" serve > /tmp/nb-comparison-bench.log 2>&1 &
   echo $! > /tmp/nb-comparison-bench.pid
   echo "    Started pid $(cat /tmp/nb-comparison-bench.pid)"
 

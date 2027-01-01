@@ -101,7 +101,6 @@ type Watcher struct {
 	debounceMs        int
 	pollInterval      int
 	maxFileSize       int64
-	chunkOverlap      int
 	symbolRegistry    *symbol.Registry
 	graphRegistry     *graph.Registry
 	frameworkDetector *graph.FrameworkDetector
@@ -211,7 +210,6 @@ func New(db *sql.DB, queries WatcherQuerier, logger zerolog.Logger, cfg config.C
 		debounceMs:          cfg.Watcher.DebounceMs,
 		pollInterval:        cfg.Watcher.ReindexInterval,
 		maxFileSize:         cfg.Storage.MaxFileSize,
-		chunkOverlap:        cfg.Watcher.ChunkOverlap,
 		collections:         make(map[collectionKey]watchedCollection),
 		dirty:               make(map[collectionKey]bool),
 		rubyCurrent:         make(map[collectionKey]bool),
@@ -2846,7 +2844,7 @@ func (w *Watcher) chunkContent(content string, filePath string) []chunker.Chunk 
 	if w.dispatcher != nil {
 		return w.dispatcher.Chunk(content, filePath)
 	}
-	fixed := chunker.NewFixedChunkerWithOverlap(w.chunkOverlap)
+	fixed := chunker.NewFixedChunker()
 	return fixed.Chunk(content, filePath)
 }
 

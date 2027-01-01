@@ -30,7 +30,7 @@ func makeTestConfig() *config.Config {
 		},
 		Search:        config.SearchConfig{RrfK: 60, RecencyWeight: 0.3, RecencyHalfLifeDays: 180, Limit: 20},
 		Watcher:       config.WatcherConfig{DebounceMs: 2000, ReindexInterval: 300},
-		Storage:       config.StorageConfig{MaxFileSize: 300 * 1024 * 1024, MaxSize: 10 * 1024 * 1024 * 1024},
+		Storage:       config.StorageConfig{MaxFileSize: 300 * 1024 * 1024},
 		Telemetry:     config.TelemetryConfig{RetentionDays: 90},
 		Logging:       config.LoggingConfig{Level: "info"},
 		Intervals:     config.IntervalsConfig{SessionPoll: 120},

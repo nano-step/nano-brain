@@ -132,6 +132,7 @@ func TestDoctor_MissingExplicitConfigFailsAndWarns(t *testing.T) {
 			"HOME":                          dir,
 			"NANO_BRAIN_CONFIG":             missing,
 			"DATABASE_URL":                  "",
+			"NANO_BRAIN_DATABASE_URL":       "",
 			"NANO_BRAIN_EMBEDDING_PROVIDER": "",
 		}, "doctor", "--json")
 
@@ -158,6 +159,7 @@ func TestDoctor_MissingExplicitConfigFailsAndWarns(t *testing.T) {
 			"HOME":                          dir,
 			"NANO_BRAIN_CONFIG":             "",
 			"DATABASE_URL":                  "",
+			"NANO_BRAIN_DATABASE_URL":       "",
 			"NANO_BRAIN_EMBEDDING_PROVIDER": "",
 		}, "--config", missing, "doctor")
 
@@ -179,6 +181,7 @@ func TestDoctor_MissingExplicitConfigFailsAndWarns(t *testing.T) {
 			"HOME":                          dir,
 			"NANO_BRAIN_CONFIG":             "",
 			"DATABASE_URL":                  "",
+			"NANO_BRAIN_DATABASE_URL":       "",
 			"NANO_BRAIN_EMBEDDING_PROVIDER": "",
 		}, "doctor", "--json")
 
@@ -200,9 +203,10 @@ func TestDoctor_TrimsConfigFlagWhitespace(t *testing.T) {
 	}
 
 	stdout, stderr, _ := invokeCLI(t, map[string]string{
-		"HOME":              dir,
-		"NANO_BRAIN_CONFIG": "",
-		"DATABASE_URL":      "",
+		"HOME":                    dir,
+		"NANO_BRAIN_CONFIG":       "",
+		"DATABASE_URL":            "",
+		"NANO_BRAIN_DATABASE_URL": "",
 	}, "--config", "  "+cfgPath+"  ", "doctor", "--json")
 
 	if stderr != "" {

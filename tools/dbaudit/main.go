@@ -6,7 +6,7 @@
 // Usage:
 //
 //	go run ./tools/dbaudit
-//	DATABASE_URL="postgres://nanobrain:nanobrain@host.docker.internal:5432/nanobrain_dev" go run ./tools/dbaudit
+//	NANO_BRAIN_DATABASE_URL="postgres://nanobrain:nanobrain@host.docker.internal:5432/nanobrain_dev" go run ./tools/dbaudit
 package main
 
 import (
@@ -34,6 +34,9 @@ func main() {
 	flag.Parse()
 	dsn := defaultDSN
 	if v := os.Getenv("DATABASE_URL"); v != "" {
+		dsn = v
+	}
+	if v := os.Getenv("NANO_BRAIN_DATABASE_URL"); v != "" {
 		dsn = v
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -67,7 +70,10 @@ func main() {
 	if err != nil {
 		fail("ws", err)
 	}
-	type wsRow struct{ hash, name string; docs, chunks int64 }
+	type wsRow struct {
+		hash, name   string
+		docs, chunks int64
+	}
 	var wss []wsRow
 	for rows.Next() {
 		var r wsRow
