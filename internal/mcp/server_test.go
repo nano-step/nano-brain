@@ -83,7 +83,7 @@ func TestAddNotice(t *testing.T) {
 		notice = text
 		want := mcp.ServerInstructions
 		if text != "" {
-			want += "\n\n" + text
+			want = text + "\n\n" + want
 		}
 		if got := instructions(); got != want {
 			t.Errorf("notice %q: instructions = %q", text, got)
@@ -102,7 +102,7 @@ func TestAddNotice(t *testing.T) {
 	}
 }
 
-func TestServerInstructionsNameRegisteredTools(t *testing.T) {
+func TestAgentTextNamesRegisteredTools(t *testing.T) {
 	session, ctx := setupTestClient(t)
 	tools, err := session.ListTools(ctx, nil)
 	if err != nil {
@@ -112,9 +112,9 @@ func TestServerInstructionsNameRegisteredTools(t *testing.T) {
 	for _, tool := range tools.Tools {
 		registered[tool.Name] = true
 	}
-	for _, name := range regexp.MustCompile(`memory_[a-z_]+`).FindAllString(mcp.ServerInstructions, -1) {
+	for _, name := range regexp.MustCompile(`memory_[a-z_]+`).FindAllString(mcp.ServerInstructions+mcp.AgentsSnippet, -1) {
 		if !registered[name] {
-			t.Errorf("ServerInstructions names %q, which is not a registered tool", name)
+			t.Errorf("the agent text names %q, which is not a registered tool", name)
 		}
 	}
 }

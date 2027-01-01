@@ -11,6 +11,7 @@ import (
 
 	"github.com/labstack/echo/v4"
 	"github.com/nano-brain/nano-brain/internal/config"
+	"github.com/nano-brain/nano-brain/internal/mcp"
 	"github.com/nano-brain/nano-brain/internal/storage"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/nano-brain/nano-brain/internal/watcher"
@@ -172,9 +173,6 @@ func InitWorkspace(q WorkspaceQuerier, db *sql.DB, fw *watcher.Watcher, watcherC
 			}
 		}
 
-		snippet := "## nano-brain Access\n\nnano-brain workspace: " + ws.Hash + "\n" +
-			"nano-brain is accessed via CLI: `npx nano-brain <command>`."
-
 		reqLog := LoggerFromCtx(c, logger)
 		reqLog.Info().
 			Str("workspace_hash", ws.Hash).
@@ -185,7 +183,7 @@ func InitWorkspace(q WorkspaceQuerier, db *sql.DB, fw *watcher.Watcher, watcherC
 			WorkspaceHash: ws.Hash,
 			RootPath:      ws.Path,
 			Name:          ws.Name,
-			AgentsSnippet: snippet,
+			AgentsSnippet: mcp.AgentsSnippet,
 		})
 	}
 }

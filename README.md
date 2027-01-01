@@ -65,13 +65,15 @@ Add to your MCP client config:
 
 Bind a default workspace by appending `?workspace=<name-or-hash>` to the URL (e.g. `…/mcp?workspace=my-project`) so tool calls can omit the `workspace` argument. An explicit `workspace` argument always overrides it; the value must be a name or full hash (not `"all"`). Run `nano-brain workspaces list` to see registered names/hashes.
 
+`nano-brain init` writes this config for you: Claude Code, OpenCode, Codex, Windsurf / Devin, Pi and omp. It also offers to add a short block of rules to `AGENTS.md` and `CLAUDE.md`, because most agents connect but rarely call a tool without them. To remove the rules, delete everything from `<!-- nano-brain:start -->` to `<!-- nano-brain:end -->`.
+
 For OpenCode, you can bootstrap the current workspace with `npx @nano-step/nano-brain init -- opencode`. It installs a `/nano-brain` slash command that keeps the workspace config local at `.nanobrain/config.yml`.
 
 ## Upgrading
 
 `nano-brain update` shows the changelog since your version, asks, and installs the new version. It installs only copies from `npm install -g`; for others it says how to update them. It restarts a server that launchd runs. Restart any other server yourself, with the flags you started it with.
 
-The server also asks npm once a day for a newer version. When there is one, your agent offers it at the start of a session and shows the changelog. It installs nothing without your yes, and a version you decline is not offered again. This needs a client that shows MCP server instructions to its model: Claude Code does, Codex does not. Set `updates.check: false` to turn this off.
+The server also asks npm once a day for a newer version. When there is one, your agent offers it at the start of a session and shows the changelog. It installs nothing without your yes, and a version you decline is not offered again. This needs a client that shows MCP server instructions to its model. Claude Code shows all of them and Codex the first 250 characters, so the offer comes first. Pi doesn't show them. Set `updates.check: false` to turn this off.
 
 Schema migrations run automatically when `nano-brain serve` starts, or explicitly via `nano-brain db:migrate`.
 

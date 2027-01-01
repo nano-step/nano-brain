@@ -129,6 +129,23 @@ func TestUpdate_InstallsOnlyAfterYes(t *testing.T) {
 	}
 }
 
+func TestUpdate_CheckNamesTheNextCommands(t *testing.T) {
+	for exe, canInstall := range map[string]bool{npmExe: true, "/usr/local/bin/nano-brain": false} {
+		newUpdateFixture(t)
+		updateExecutable = func() string { return exe }
+		var out strings.Builder
+		if err := updateCmd([]string{"--check"}, nil, &out); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(out.String(), "update --yes 2026.12.2401"); got != canInstall {
+			t.Errorf("%s: install command shown = %v, want %v", exe, got, canInstall)
+		}
+		if !strings.Contains(out.String(), "update --skip 2026.12.2401") {
+			t.Errorf("%s: no skip command in %q", exe, out.String())
+		}
+	}
+}
+
 func TestUpdate_BrokenInstallKeepsServer(t *testing.T) {
 	for name, breakIt := range map[string]func(*updateFixture){
 		"npm fails":             func(f *updateFixture) { f.installErr = errors.New("EACCES") },
@@ -200,6 +217,10 @@ func TestUpdate_Restart(t *testing.T) {
 	t.Run("server runs another copy", func(t *testing.T) {
 		f := newUpdateFixture(t)
 		f.executable = "/other/nano-brain"
+		var out strings.Builder
+		if err := updateCmd([]string{"--check"}, nil, &out); err == nil || !strings.Contains(out.String(), "--skip 2026.12.2401") {
+			t.Errorf("check: err = %v, output %q, want an error and the skip command", err, out.String())
+		}
 		if err := updateCmd([]string{"--yes"}, nil, &strings.Builder{}); err == nil || len(f.commands) != 0 {
 			t.Errorf("err = %v, commands = %q", err, f.commands)
 		}

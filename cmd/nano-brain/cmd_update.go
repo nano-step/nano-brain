@@ -160,6 +160,9 @@ func updateCmd(args []string, in io.Reader, out io.Writer) error {
 	if wanted != nil && *wanted != latest {
 		return fmt.Errorf("the latest version is now %s, not %s; nothing was installed, ask again", latest, *wanted)
 	}
+	if mode == "--check" {
+		fmt.Fprintf(out, "To stop agents from asking about it: nano-brain update --skip %s\n\n", latest)
+	}
 	needsInstall := latest.Newer(installed)
 	if needsInstall && !isNpm {
 		fmt.Fprintln(out, manualUpdateHint(exe))
@@ -172,6 +175,7 @@ func updateCmd(args []string, in io.Reader, out io.Writer) error {
 		return fmt.Errorf("the server runs another copy of nano-brain, %s; this command would update %s, so nothing was installed", server.executable, exe)
 	}
 	if mode == "--check" {
+		fmt.Fprintf(out, "To install it: nano-brain update --yes %s\n", latest)
 		return nil
 	}
 	if mode == "" {

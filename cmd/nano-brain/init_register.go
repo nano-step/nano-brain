@@ -53,6 +53,8 @@ func registerWorkspace(root, workspace string, jsonFlag bool) (initResult, error
 	fmt.Printf("Workspace registered: %s\n", result.WorkspaceHash)
 	fmt.Printf("Root path: %s\n", result.RootPath)
 	fmt.Println()
+	fmt.Println("Rules for your agents:")
+	fmt.Println()
 	fmt.Println(result.AgentsSnippet)
 
 	if shouldPromptMCPConfig(jsonFlag, isTTYFn()) {
@@ -63,7 +65,9 @@ func registerWorkspace(root, workspace string, jsonFlag bool) (initResult, error
 			// broken binding in every accepted client's config.
 			fmt.Println("Warning: server did not return a workspace name (server may need restarting) — skipping MCP client auto-configuration.")
 		} else {
-			promptMCPClientConfig(bufio.NewScanner(os.Stdin), result.RootPath, result.Name)
+			scanner := bufio.NewScanner(os.Stdin)
+			promptMCPClientConfig(scanner, result.RootPath, result.Name)
+			promptAgentRules(scanner, result.RootPath)
 		}
 	}
 

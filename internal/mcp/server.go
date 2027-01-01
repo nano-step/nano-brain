@@ -15,12 +15,26 @@ const KeepAliveInterval = 30 * time.Second
 // ServerInstructions is the server-wide guidance every MCP client receives in
 // the initialize result (go-sdk ServerOptions.Instructions). Codex hosts,
 // including the ChatGPT desktop app, read it as usage instructions; the first
-// paragraph stands alone within 512 characters. Tool names in the text are
-// pinned by TestServerInstructionsNameRegisteredTools.
+// paragraph stands alone within 512 characters. AddNotice pushes it down while
+// an update is pending. Tool names in the text are
+// pinned by TestAgentTextNamesRegisteredTools.
 const ServerInstructions = "nano-brain is memory and code intelligence for agents. Most tools need a workspace. Unless the connection binds one, call memory_workspaces_resolve with the project root as path and pass covered_by.workspace_hash if present, else workspace_hash, as workspace; with no known path, take a workspace_hash from memory_workspaces_list. If registered is false with no covered_by, it is not indexed: ask the user to run nano-brain init there. Start with memory_query; use memory_search for exact names or errors.\n\nAt the start of a session, memory_wake_up returns recent decisions and summaries. Before editing code, memory_impact shows what depends on a symbol; memory_graph, memory_trace and memory_symbols answer callers, call chains and symbol lookups. Use memory_get to read one result in full. At the end of a session, save decisions with memory_write."
 
-// AddNotice appends the current notice to the instructions of each client that
-// connects. It leaves them alone while notice returns "".
+// AgentsSnippet is the rule text for a project's AGENTS.md or CLAUDE.md. It
+// carries no workspace hash, because those files are often committed.
+const AgentsSnippet = "## nano-brain\n" +
+	"\n" +
+	"nano-brain is this project's memory and code index. Use it through its MCP tools.\n" +
+	"\n" +
+	"- Before you search or read files for a task, call `memory_query` with the topic. For an exact name or error, call `memory_search`.\n" +
+	"- Most tools need a `workspace`. Unless the connection sets one, call `memory_workspaces_resolve` with the project root as `path` and pass `covered_by.workspace_hash` if present, else `workspace_hash`.\n" +
+	"- Before you change a function or type, call `memory_impact` to see what depends on it.\n" +
+	"- When you finish, save decisions and the reasons for them with `memory_write`.\n" +
+	"- If the tools aren't available, say so once and carry on without them."
+
+// AddNotice puts the current notice before the instructions of each client that
+// connects, because some clients cut the end off. It leaves them alone while
+// notice returns "".
 func AddNotice(server *mcpsdk.Server, notice func() string) {
 	server.AddReceivingMiddleware(func(next mcpsdk.MethodHandler) mcpsdk.MethodHandler {
 		return func(ctx context.Context, method string, req mcpsdk.Request) (mcpsdk.Result, error) {
@@ -31,11 +45,11 @@ func AddNotice(server *mcpsdk.Server, notice func() string) {
 			switch r := res.(type) {
 			case *mcpsdk.InitializeResult:
 				if text := notice(); text != "" {
-					r.Instructions += "\n\n" + text
+					r.Instructions = text + "\n\n" + r.Instructions
 				}
 			case *mcpsdk.DiscoverResult:
 				if text := notice(); text != "" {
-					r.Instructions += "\n\n" + text
+					r.Instructions = text + "\n\n" + r.Instructions
 				}
 			}
 			return res, nil

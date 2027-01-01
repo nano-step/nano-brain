@@ -968,6 +968,65 @@ func TestPromptMCPClientConfig_MultipleWindsurfClients(t *testing.T) {
 	}
 }
 
+func TestPromptMCPClientConfig_PiAndOmp(t *testing.T) {
+	isolateHome(t)
+	home := os.Getenv("HOME")
+	t.Setenv("OPENCODE_CONFIG", "")
+	t.Setenv("CODEX_HOME", t.TempDir())
+	entry := func(client string) map[string]any {
+		t.Helper()
+		return peekExistingJSONEntry(filepath.Join(home, client, "agent", "mcp.json"), "mcpServers")
+	}
+	run := func(answers string) {
+		t.Helper()
+		// n for Claude Code, OpenCode, Codex.
+		promptMCPClientConfig(bufio.NewScanner(strings.NewReader("n\nn\nn\n"+answers)), t.TempDir(), "my-workspace")
+	}
+
+	run("y\ny\n")
+	if _, err := os.Stat(filepath.Join(home, ".pi")); !os.IsNotExist(err) {
+		t.Errorf("config written for a client that isn't installed: %v", err)
+	}
+
+	for _, client := range []string{".pi", ".omp"} {
+		if err := os.MkdirAll(filepath.Join(home, client, "agent"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("y\ny\n")
+	want := resolveMCPURL("/.dockerenv")
+	if got := entry(".pi"); !mapsEqual(got, map[string]any{"type": "http", "url": want, "exposure": "direct"}) {
+		t.Errorf("Pi entry = %v", got)
+	}
+	if got := entry(".omp"); !mapsEqual(got, map[string]any{"type": "http", "url": want}) {
+		t.Errorf("omp entry = %v", got)
+	}
+
+	piConfig := filepath.Join(home, ".pi", "agent", "mcp.json")
+	if err := os.WriteFile(piConfig, []byte(`{"mcpServers":{"other":{"command":"x"},"nano-brain":{"url":"http://old:1/mcp","exposure":"deferred","timeout":9}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run("y\ny\nn\n")
+	if got := entry(".pi"); !mapsEqual(got, map[string]any{"type": "http", "url": want, "exposure": "deferred", "timeout": 9}) {
+		t.Errorf("Pi entry after an overwrite = %v, want its other settings kept", got)
+	}
+	if data, _ := os.ReadFile(piConfig); !strings.Contains(string(data), `"other"`) {
+		t.Errorf("unrelated server dropped: %s", data)
+	}
+
+	if err := os.WriteFile(piConfig, []byte(`{"mcpServers":{"nano-brain":{"command":"x","args":["y"]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run("y\nn\nn\n")
+	if got := entry(".pi"); got["command"] != "x" {
+		t.Errorf("command server replaced without a yes: %v", got)
+	}
+	run("y\ny\nn\n")
+	if got := entry(".pi"); !mapsEqual(got, map[string]any{"type": "http", "url": want, "exposure": "direct"}) {
+		t.Errorf("Pi entry after replacing a command server = %v", got)
+	}
+}
+
 func TestPromptAndWriteCodex_NamesChatGPTDesktopApp(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)

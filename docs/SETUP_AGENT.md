@@ -41,10 +41,11 @@ Run with no arguments, in an interactive terminal. This single command:
 5. Writes the config file and runs `doctor` to verify the stack.
 6. Starts the server.
 7. Offers to register the current directory as a workspace.
-8. Configures the MCP client(s) the user selects (Claude Code, OpenCode, Codex CLI / ChatGPT desktop app, Windsurf / Devin Desktop). Claude Code and OpenCode are written **project-local** (`.mcp.json` / `opencode.json` in the project root), each bound to this project's `?workspace=`. Codex CLI asks a scope: **global** (`~/.codex/config.toml`, shared by every project) writes a bare URL with **no** `?workspace=` — so registering another project can't override this one's binding, and the agent passes a workspace per call; **project** (`<project>/.codex/config.toml`) writes a workspace-bound URL but requires trusting the directory in Codex. Windsurf / Devin Desktop is offered once per installed client (`~/.codeium/windsurf`, `~/.codeium/windsurf-next`, `~/.config/devin`); its `mcp_config.json` is global, so it gets the bare URL with **no** `?workspace=`, same as global Codex.
-9. Prints a summary — server URL, workspace name/hash — ending with: **restart your AI client** to pick up the new MCP configuration.
+8. Configures the MCP client(s) the user selects (Claude Code, OpenCode, Codex CLI / ChatGPT desktop app, Windsurf / Devin Desktop, Pi, omp). Claude Code and OpenCode are written **project-local** (`.mcp.json` / `opencode.json` in the project root), each bound to this project's `?workspace=`. Codex CLI asks a scope: **global** (`~/.codex/config.toml`, shared by every project) writes a bare URL with **no** `?workspace=` — so registering another project can't override this one's binding, and the agent passes a workspace per call; **project** (`<project>/.codex/config.toml`) writes a workspace-bound URL but requires trusting the directory in Codex. Windsurf / Devin Desktop is offered once per installed client (`~/.codeium/windsurf`, `~/.codeium/windsurf-next`, `~/.config/devin`); its `mcp_config.json` is global, so it gets the bare URL with **no** `?workspace=`, same as global Codex. Pi (`~/.pi/agent/mcp.json`) and omp (`~/.omp/agent/mcp.json`) are offered when their directory exists and get the bare URL too.
+9. Offers to write a short block of nano-brain rules to `AGENTS.md` (Codex, Pi, omp, OpenCode) and `CLAUDE.md` (Claude Code) in the project root. It changes nothing outside its markers, and running `init` again updates the block.
+10. Prints a summary — server URL, workspace name/hash — ending with: **restart your AI client** to pick up the new MCP configuration.
 
-The happy path is a handful of prompts (at most six consequential questions: overwrite/keep, database, embeddings, start server, register, per-MCP-client) — not the ~20-question flow of older versions. For per-step manual control instead of the wizard, see the appendix below.
+The happy path is a handful of prompts (overwrite/keep, database, embeddings, start server, register, one per MCP client, one per rule file) — not the ~20-question flow of older versions. For per-step manual control instead of the wizard, see the appendix below.
 
 > **Windows note:** the wizard's automatic server auto-start is not available yet on Windows. `nano-brain init` will print a manual `nano-brain serve` instruction instead of starting the server itself — see [Step 7 — Start the server](#step-7--start-the-server) in the manual appendix.
 
@@ -298,6 +299,25 @@ If you need the manual config shape instead, add to OpenCode config:
 }
 ```
 Press refresh in Cascade's MCP menu after editing. Session harvest is **not** supported: Cascade transcripts (`~/.codeium/windsurf/cascade/*.pb`) are AES-GCM-sealed protobuf with a key embedded in the vendor binary, so a reader would break on every release. Use `memory_write` at the end of a session for cross-session recall.
+
+#### Pi and omp
+`nano-brain init` writes this for you. Manual shape for Pi, in `~/.pi/agent/mcp.json`:
+```json
+{
+  "mcpServers": {
+    "nano-brain": {
+      "type": "http",
+      "url": "http://localhost:3100/mcp",
+      "exposure": "direct"
+    }
+  }
+}
+```
+Keep `"exposure": "direct"`. Without it Pi's model has to search for the tools before it can call one. Pi ignores `directTools` in this file, including with `pi-mcp-adapter`. This needs Pi 0.99 or later. `init` doesn't read `PI_CODING_AGENT_DIR`, so if you set it, add the entry there yourself.
+
+omp uses the same shape without `exposure`, in `~/.omp/agent/mcp.json`.
+
+If the project also has a `.mcp.json`, `pi-mcp-adapter` uses that entry and asks you to approve it once.
 
 #### ChatGPT desktop app
 The ChatGPT desktop app shares the Codex CLI's MCP configuration at `~/.codex/config.toml`, so answering yes to the Codex prompt in `nano-brain init` already covers the app: the entry it writes is the one the app reads.
