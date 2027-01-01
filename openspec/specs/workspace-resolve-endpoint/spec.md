@@ -98,23 +98,11 @@ The MCP server SHALL expose a tool named `memory_workspaces_resolve` with the sa
 - **THEN** the tool returns an error indicating `path is required`
 
 ### Requirement: Skill documentation phase-based structure
-The agent-facing documentation in `skills/nano-brain/SKILL.md` SHALL follow a 4-phase structure: DISCOVER → SELECT → EXECUTE → RECOVER. The bootstrap section SHALL document the one-liner `eval "$(npx nano-brain workspaces current --export)"`.
+The CLI and HTTP documentation in `skills/nano-brain/references/cli-and-http.md` SHALL follow a 4-phase structure: DISCOVER → SELECT → EXECUTE → RECOVER. The bootstrap section SHALL document the one-liner `eval "$(npx nano-brain workspaces current --export)"`.
 
-#### Scenario: SKILL.md contains all four phases
-- **WHEN** an agent reads `skills/nano-brain/SKILL.md`
+#### Scenario: cli-and-http.md contains all four phases
+- **WHEN** an agent reads `skills/nano-brain/references/cli-and-http.md`
 - **THEN** the file contains headers matching `## Phase 1 — DISCOVER`, `## Phase 2 — SELECT`, `## Phase 3 — EXECUTE`, `## Phase 4 — RECOVER`
 - **AND** the DISCOVER section contains the bootstrap one-liner using `nano-brain workspaces current --export`
 - **AND** the RECOVER section contains an error table with at least the entries: `workspace_required`, `workspace_not_registered`, `connection refused`
-
-#### Scenario: AGENTS_SNIPPET.md bootstrap example
-- **WHEN** an agent reads `skills/nano-brain/AGENTS_SNIPPET.md`
-- **THEN** the file contains the literal bootstrap line `eval "$(npx nano-brain workspaces current --export)"`
-- **AND** all curl examples use endpoint path prefix `/api/v1/` (not `/api/`)
-- **AND** all curl POST examples include a `workspace` field in their request body OR reference `$NANO_BRAIN_WORKSPACE`
-
-#### Scenario: Project AGENTS.md sync
-- **WHEN** an agent reads the `<!-- OPENCODE-MEMORY:START -->` block in the project root `AGENTS.md`
-- **THEN** the block matches the content of `skills/nano-brain/AGENTS_SNIPPET.md`
-- **AND** no `curl` example uses the wrong path `/api/query`
-- **AND** every API example shows the workspace handling
 

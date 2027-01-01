@@ -564,16 +564,14 @@ The `/agents-viewer/` static asset directory hosts agent-readable HTML reports.
 Two integration artifacts auto-loaded by MCP-aware agents:
 
 #### `SKILL.md` (skill registration)
-- Routing rules: when to use BM25 vs vector vs hybrid.
-- Trigger phrases: "search memory", "what did we", "who calls this", etc.
-- Slash commands: `/nano-brain-init`, `/nano-brain-status`, `/nano-brain-reindex`.
-- Full CLI + MCP tool reference.
+- Short rules for when to call each MCP tool, and how to set up a project.
+- CLI, HTTP and code intelligence details in `references/`, read on demand.
+- Written by `nano-brain install`; removed by `nano-brain uninstall`.
 
-#### `AGENTS_SNIPPET.md` (project-level managed block)
-- Injected into project's `AGENTS.md` via `<!-- OPENCODE-MEMORY:START -->` block.
-- HTTP API quick reference, session start / end patterns.
-- Container setup notes for SQLite isolation.
-- Installed via `npx nano-brain init --root=<project>`.
+#### Agent rules (project-level managed block)
+- A short block in the project's `AGENTS.md` and `CLAUDE.md`, between `<!-- nano-brain:start -->` and `<!-- nano-brain:end -->`.
+- Says when to call the MCP tools.
+- Written by `nano-brain init` after asking; removed by `nano-brain uninstall`.
 
 ### 6.16 Benchmarking suite
 

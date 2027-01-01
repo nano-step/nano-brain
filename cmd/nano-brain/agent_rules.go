@@ -67,17 +67,48 @@ func promptAndWriteRules(scanner *bufio.Scanner, root *os.Root, name, clients st
 // changes nothing outside them.
 func withRules(content string) (string, error) {
 	block := rulesStart + "\n" + mcp.AgentsSnippet + "\n" + rulesEnd
-	start, end := strings.Index(content, rulesStart), strings.Index(content, rulesEnd)
+	start, end, err := rulesSpan(content)
 	switch {
-	case start < 0 && end < 0:
+	case err != nil:
+		return "", err
+	case start < 0:
 		if content != "" {
 			content = strings.TrimSuffix(content, "\n") + "\n\n"
 		}
 		return content + block + "\n", nil
-	case end < start || strings.Count(content, rulesStart) != 1 || strings.Count(content, rulesEnd) != 1:
-		return "", fmt.Errorf("it needs one %s and then one %s; fix or remove them and try again", rulesStart, rulesEnd)
 	}
-	return content[:start] + block + content[end+len(rulesEnd):], nil
+	return content[:start] + block + content[end:], nil
+}
+
+// withoutRules returns content without the marked block and the blank line
+// that separated it.
+func withoutRules(content string) (string, error) {
+	start, end, err := rulesSpan(content)
+	if err != nil || start < 0 {
+		return content, err
+	}
+	before, after := content[:start], strings.TrimPrefix(content[end:], "\n")
+	if before == "" || strings.HasSuffix(before, "\n\n") {
+		if after == "" {
+			before = strings.TrimSuffix(before, "\n")
+		} else {
+			after = strings.TrimPrefix(after, "\n")
+		}
+	}
+	return before + after, nil
+}
+
+// rulesSpan returns where the marked block starts and ends, or -1, -1 when
+// content has no markers.
+func rulesSpan(content string) (int, int, error) {
+	start, end := strings.Index(content, rulesStart), strings.Index(content, rulesEnd)
+	switch {
+	case start < 0 && end < 0:
+		return -1, -1, nil
+	case end < start || start < 0 || strings.Count(content, rulesStart) != 1 || strings.Count(content, rulesEnd) != 1:
+		return -1, -1, fmt.Errorf("it needs one %s and then one %s; fix or remove them and try again", rulesStart, rulesEnd)
+	}
+	return start, end + len(rulesEnd), nil
 }
 
 // importsAgentsRules reports whether CLAUDE.md pulls in an AGENTS.md that has

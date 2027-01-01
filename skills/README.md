@@ -6,14 +6,15 @@ This directory contains [skills](https://docs.claude.com/en/docs/claude-code/ski
 
 | Skill | Purpose |
 |---|---|
-| [`nano-brain/`](./nano-brain/SKILL.md) | When + how to call nano-brain (MCP, CLI, HTTP) with best-practice recipes |
+| [`nano-brain/`](./nano-brain/SKILL.md) | When to call the nano-brain MCP tools and how to set up a project. CLI and HTTP recipes are in `references/` |
 
 ## Install
 
-Each skill is a self-contained directory. Copy it into your agent's skills root — see the individual `SKILL.md` for per-agent install instructions.
+`nano-brain install` copies the `nano-brain` skill for Claude Code, Codex, Pi and omp. `nano-brain uninstall` removes it. The folder is built into the binary by `skills.go`.
+
+For other agents, copy the folder into the agent's skills folder:
 
 ```bash
-# Example: install the nano-brain skill into OpenCode (user-level)
 cp -r skills/nano-brain ~/.config/opencode/skills/
 ```
 
@@ -23,7 +24,6 @@ To add a new skill or update an existing one:
 
 1. Branch off `master`
 2. Edit `skills/<name>/SKILL.md` (and `references/*.md` if multi-file)
-3. Bump `metadata.version` in the YAML frontmatter following semver
-4. Open a PR — CI will verify YAML frontmatter parses
+3. Open a PR
 
 Skills follow the `name + description + body` contract — frontmatter `description` is the trigger string an agent matches against to decide when to load the skill, so keep it specific and discoverable.

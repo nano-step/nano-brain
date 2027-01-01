@@ -101,6 +101,12 @@ func main() {
 		case "restart":
 			runRestartCmd(args[1:], configPath)
 			return
+		case "install":
+			runInstallCmd(args[1:])
+			return
+		case "uninstall":
+			runUninstallCmd(args[1:])
+			return
 		case "collection":
 			runCollectionCmd(args[1:])
 			return

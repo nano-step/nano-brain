@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -44,49 +46,80 @@ func buildWorkspaceURL(base, name string) string {
 // can drive the D-06 overwrite confirmation. changed=false + this being a
 // no-op write is what makes re-running the command idempotent (D-05).
 func mergeJSONMCPEntry(configPath, sectionKey string, entry map[string]any) (changed bool, oldURL string, err error) {
-	raw := map[string]any{}
-	if data, readErr := os.ReadFile(configPath); readErr == nil {
-		if len(data) > 0 {
-			if unmarshalErr := json.Unmarshal(data, &raw); unmarshalErr != nil {
-				return false, "", fmt.Errorf("parse existing config %s: %w", configPath, unmarshalErr)
-			}
-		}
-	} else if !os.IsNotExist(readErr) {
+	data, readErr := os.ReadFile(configPath)
+	if readErr != nil && !os.IsNotExist(readErr) {
 		return false, "", fmt.Errorf("read existing config %s: %w", configPath, readErr)
 	}
 
-	if raw == nil { // file content was JSON null
-		raw = map[string]any{}
-	}
-	section, ok := raw[sectionKey].(map[string]any)
-	if !ok {
-		section = map[string]any{}
-	}
-
-	if existing, ok := section["nano-brain"].(map[string]any); ok {
-		if u, ok := existing["url"].(string); ok {
-			oldURL = u
+	out, editErr := editJSON(data, func(raw map[string]any) {
+		section, ok := raw[sectionKey].(map[string]any)
+		if !ok {
+			section = map[string]any{}
 		}
-		if oldURL == "" {
-			oldURL, _ = existing["serverUrl"].(string)
+
+		if existing, ok := section["nano-brain"].(map[string]any); ok {
+			if u, ok := existing["url"].(string); ok {
+				oldURL = u
+			}
+			if oldURL == "" {
+				oldURL, _ = existing["serverUrl"].(string)
+			}
+			changed = !mapsEqual(existing, entry)
+		} else {
+			changed = true
 		}
-		changed = !mapsEqual(existing, entry)
-	} else {
-		changed = true
-	}
 
-	section["nano-brain"] = entry
-	raw[sectionKey] = section
-
-	out, marshalErr := json.MarshalIndent(raw, "", "  ")
-	if marshalErr != nil {
-		return false, "", fmt.Errorf("marshal config: %w", marshalErr)
+		section["nano-brain"] = entry
+		raw[sectionKey] = section
+	})
+	if editErr != nil {
+		return false, "", fmt.Errorf("parse existing config %s: %w", configPath, editErr)
 	}
 
 	if err := writeMCPConfigFile(configPath, out, entry); err != nil {
 		return false, "", err
 	}
 	return changed, oldURL, nil
+}
+
+// decodeJSONObject reads one JSON object, keeping numbers as they are written.
+// Empty input and null give an empty object.
+func decodeJSONObject(data []byte) (map[string]any, error) {
+	raw := map[string]any{}
+	if len(data) == 0 {
+		return raw, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&raw); err != nil {
+		return nil, err
+	}
+	// A rewrite would drop whatever follows the object.
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("there is text after the JSON object")
+	}
+	if raw == nil {
+		raw = map[string]any{}
+	}
+	return raw, nil
+}
+
+// editJSON applies edit to a JSON object and returns it indented, without
+// changing how the other numbers and strings read.
+func editJSON(data []byte, edit func(map[string]any)) ([]byte, error) {
+	raw, err := decodeJSONObject(data)
+	if err != nil {
+		return nil, err
+	}
+	edit(raw)
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(raw); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
 }
 
 // writeMCPConfigFile writes data to configPath, creating the parent dir 0700.
@@ -447,8 +480,8 @@ func peekExistingJSONEntry(configPath, sectionKey string) map[string]any {
 	if err != nil {
 		return nil
 	}
-	raw := map[string]any{}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	raw, err := decodeJSONObject(data)
+	if err != nil {
 		return nil
 	}
 	section, _ := raw[sectionKey].(map[string]any)

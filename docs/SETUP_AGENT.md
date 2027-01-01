@@ -49,7 +49,19 @@ The happy path is a handful of prompts (overwrite/keep, database, embeddings, st
 
 > **Windows note:** the wizard's automatic server auto-start is not available yet on Windows. `nano-brain init` will print a manual `nano-brain serve` instruction instead of starting the server itself — see [Step 7 — Start the server](#step-7--start-the-server) in the manual appendix.
 
-### 4. Verify
+### 4. Add the skill for your agents
+
+```bash
+nano-brain install
+```
+
+Run this once per machine. It finds Claude Code, Codex, Pi and omp, shows what it will change and asks once. It adds the `nano-brain` skill and the MCP server to each agent's user settings. An agent that already has a `nano-brain` server keeps its URL. A `nano-brain` skill folder that differs from the one it ships, whether you wrote it, edited it or it's from an older version, is moved to `~/.nano-brain/backup/skills/` first.
+
+Without a terminal it only shows the changes. Show them to the user, and run `nano-brain install --yes` once they agree.
+
+Call the skill with `/nano-brain` in Claude Code, `$nano-brain` in Codex, and `/skill:nano-brain` in Pi and omp. `nano-brain uninstall` removes the skill, the MCP entries and the rules block in the current project. A skill folder you edited or added files to is moved to the backup folder instead of deleted, and one it didn't install stays where it is. It doesn't touch the database, the nano-brain config or the server.
+
+### 5. Verify
 
 After restarting your AI client, confirm the MCP tools respond:
 
