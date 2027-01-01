@@ -95,9 +95,9 @@ psql "postgres://nanobrain:nanobrain@localhost:5432/postgres" -c "CREATE DATABAS
 psql "postgres://nanobrain:nanobrain@localhost:5432/nanobrain_test" -c "CREATE EXTENSION IF NOT EXISTS vector;"
 
 # 2. Migrate + start the isolated flow-enabled server on 3199
-DATABASE_URL="postgres://nanobrain:nanobrain@localhost:5432/nanobrain_test" ./nano-brain db:migrate
+NANO_BRAIN_DATABASE_URL="postgres://nanobrain:nanobrain@localhost:5432/nanobrain_test" ./nano-brain db:migrate
 NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1 NANO_BRAIN_SERVER_PORT=3199 NANO_BRAIN_FLOW_ENABLED=true \
-  DATABASE_URL="postgres://nanobrain:nanobrain@localhost:5432/nanobrain_test" ./nano-brain serve &
+  NANO_BRAIN_DATABASE_URL="postgres://nanobrain:nanobrain@localhost:5432/nanobrain_test" ./nano-brain serve &
 
 # 3. Index ONLY the nano-brain repo into the isolated DB, wait for the scan to reach routes.go
 curl -s -X POST http://localhost:3199/api/v1/init -H 'Content-Type: application/json' \

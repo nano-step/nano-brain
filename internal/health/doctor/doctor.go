@@ -65,7 +65,7 @@ func CheckConfig(path string, err error) Check {
 
 func CheckPostgreSQL(dbURL string) (Check, *pgx.Conn) {
 	if dbURL == "" {
-		return Check{Name: "PostgreSQL", Status: "fail", Detail: "no URL configured", Hint: "Set database.url in config or DATABASE_URL env"}, nil
+		return Check{Name: "PostgreSQL", Status: "fail", Detail: "no URL configured", Hint: "Set database.url in config or NANO_BRAIN_DATABASE_URL env"}, nil
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

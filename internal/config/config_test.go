@@ -322,6 +322,7 @@ func TestDatabaseURLFromEnv(t *testing.T) {
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "nonexistent.yml")
 
+	t.Setenv("NANO_BRAIN_DATABASE_URL", "")
 	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/mydb")
 
 	cfg, err := Load(configPath)
@@ -441,27 +442,6 @@ func TestMultipleEnvVarsOverride(t *testing.T) {
 	}
 	if cfg.Logging.Level != "warn" {
 		t.Errorf("expected Logging.Level=warn, got %q", cfg.Logging.Level)
-	}
-}
-
-func TestStorageValidation(t *testing.T) {
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yml")
-
-	yamlContent := `storage:
-  max_file_size: 5000000
-  max_size: 1000000
-`
-
-	if err := os.WriteFile(configPath, []byte(yamlContent), 0o644); err != nil {
-		t.Fatalf("failed to write config file: %v", err)
-	}
-
-	_, err := Load(configPath)
-	if err == nil {
-		t.Error("expected error when max_file_size > max_size, got nil")
-	} else if !contains(fmt.Sprintf("%v", err), "max_file_size must not exceed storage.max_size") {
-		t.Errorf("unexpected error: %v", err)
 	}
 }
 
@@ -1147,7 +1127,6 @@ func TestConfig_JSONUsesSnakeCase(t *testing.T) {
 		`"recency_half_life_days"`,
 		`"storage"`,
 		`"max_file_size"`,
-		`"max_size"`,
 		`"telemetry"`,
 		`"retention_days"`,
 		`"logging"`,
@@ -1189,7 +1168,6 @@ func TestConfig_JSONUsesSnakeCase(t *testing.T) {
 		`"RecencyHalfLifeDays"`,
 		`"Storage"`,
 		`"MaxFileSize"`,
-		`"MaxSize"`,
 		`"Telemetry"`,
 		`"RetentionDays"`,
 		`"Logging"`,

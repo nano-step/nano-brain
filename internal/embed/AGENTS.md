@@ -18,7 +18,7 @@ Chunks enqueued by ID → buffered channel (cap 10,000) → N goroutine workers 
 
 ## Provider Abstraction
 
-Both providers implement `Embedder`. Ollama is local, no key required. VoyageAI requires `VOYAGE_API_KEY`; constructor returns error if absent. `dimension: 0` uses provider default (768 Ollama, 1024 Voyage).
+Both providers implement `Embedder`. Ollama is local, no key required. VoyageAI requires `VOYAGE_API_KEY`; constructor returns error if absent. A `dimension` argument of 0 uses the provider default (768 Ollama, 1024 Voyage).
 
 **Egress redaction (#660):** every `Embed` implementation scrubs credential-shaped substrings via `internal/redact.Scrub` before sending text to the provider — stored content stays intact; only provider-bound input is masked. Any new provider must do the same.
 
@@ -37,7 +37,6 @@ Both providers implement `Embedder`. Ollama is local, no key required. VoyageAI 
 | `provider` | `ollama` | `ollama` or `voyageai` |
 | `url` | `http://localhost:11434` | Base URL for Ollama; full endpoint for Voyage |
 | `model` | `nomic-embed-text` | Provider-specific model |
-| `dimension` | `0` | 0 = use provider default |
 | `concurrency` | `4` | Parallel worker count |
 
 ## Key Types

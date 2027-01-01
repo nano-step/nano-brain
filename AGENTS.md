@@ -179,7 +179,7 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 - **Run a standalone test/bench server** alongside the running dev server with:
   ```bash
   NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1 NANO_BRAIN_SERVER_PORT=3199 NANO_BRAIN_FLOW_ENABLED=true \
-    DATABASE_URL="postgres://nanobrain:nanobrain@localhost:5432/nanobrain_test" ./nano-brain serve
+    NANO_BRAIN_DATABASE_URL="postgres://nanobrain:nanobrain@localhost:5432/nanobrain_test" ./nano-brain serve
   ```
   (`NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1` bypasses the single-instance guard so it coexists with `:3100`.)
 - The capability benchmark bootstraps this automatically: `benchmarks/capability/setup.sh` (clean `nanobrain_test` → migrate → :3199 server → index only this repo). The harness defaults to `http://localhost:3199`.

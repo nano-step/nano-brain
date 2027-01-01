@@ -78,7 +78,7 @@ func (m *mockReindexQuerier) ResetAndReturnChunkIDsByCollection(_ context.Contex
 func newTestWatcherForHandler() *watcher.Watcher {
 	cfg := config.Config{
 		Watcher: config.WatcherConfig{DebounceMs: 2000, ReindexInterval: 300},
-		Storage: config.StorageConfig{MaxFileSize: 1024, MaxSize: 10240},
+		Storage: config.StorageConfig{MaxFileSize: 1024},
 	}
 	return watcher.New(nil, nil, zerolog.Nop(), cfg)
 }

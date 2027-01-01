@@ -17,7 +17,7 @@ func NewFromConfig(cfg config.EmbeddingConfig) (Embedder, error) {
 		if model == "" {
 			model = "nomic-embed-text"
 		}
-		return NewOllamaEmbedder(url, model, cfg.Dimension), nil
+		return NewOllamaEmbedder(url, model, 0), nil
 
 	case "voyageai":
 		apiKey := cfg.VoyageAPIKey
@@ -25,7 +25,7 @@ func NewFromConfig(cfg config.EmbeddingConfig) (Embedder, error) {
 		if model == "" {
 			model = "voyage-3"
 		}
-		return NewVoyageAIEmbedder(apiKey, model, cfg.URL, cfg.Dimension)
+		return NewVoyageAIEmbedder(apiKey, model, cfg.URL, 0)
 
 	default:
 		return nil, fmt.Errorf("unknown embedding provider: %q (supported: ollama, voyageai)", cfg.Provider)

@@ -20,7 +20,6 @@ All configuration options for nano-brain. Config file: `~/.nano-brain/config.yml
 - [logging](#logging)
 - [summarization](#summarization)
 - [code_summarization](#code_summarization)
-- [intelligence](#intelligence)
 - [bench](#bench)
 - [flow](#flow)
 - [Validation Rules](#validation-rules)
@@ -48,7 +47,7 @@ Format: `NANO_BRAIN_<SECTION>_<KEY>` → maps to `<section>.<key>`
 
 ```bash
 NANO_BRAIN_SERVER_PORT=3200        # server.port
-NANO_BRAIN_DATABASE_URL=...       # database.url (alias)
+NANO_BRAIN_DATABASE_URL=...       # database.url (beats DATABASE_URL)
 NANO_BRAIN_LOGGING_LEVEL=debug    # logging.level
 ```
 
@@ -56,7 +55,7 @@ NANO_BRAIN_LOGGING_LEVEL=debug    # logging.level
 
 | Env Var | Maps To | Description |
 |---------|---------|-------------|
-| `DATABASE_URL` | `database.url` | PostgreSQL connection string |
+| `DATABASE_URL` | `database.url` | PostgreSQL connection string. Beats the file; ignored while `NANO_BRAIN_DATABASE_URL` is set |
 | `VOYAGE_API_KEY` | `embedding.voyage_api_key` | Voyage AI API key |
 | `OPENCODE_STORAGE_DIR` | `harvester.opencode.session_dir` | OpenCode session directory |
 | `OPENCODE_DB_PATH` | `harvester.opencode.db_path` | OpenCode single DB path |
@@ -125,7 +124,6 @@ Embedding provider configuration. Supports Ollama (local) and Voyage AI (cloud).
 | `embedding.provider` | string | `ollama` | Provider: `ollama` or `voyage` |
 | `embedding.url` | string | `http://localhost:11434` | Provider URL (Ollama endpoint) |
 | `embedding.model` | string | `nomic-embed-text` | Model name |
-| `embedding.dimension` | int | `0` | Embedding dimension (0 = auto-detect) |
 | `embedding.concurrency` | int | `3` | Parallel embedding workers |
 | `embedding.max_chars` | int | `3000` | Max chars per embedding call. Keep ≤3000 for nomic-embed-text (2048 token window) |
 | `embedding.voyage_api_key` | string | `""` | Voyage AI API key (required when provider=voyage) |
@@ -191,12 +189,6 @@ Claude's encoded project directory names are lossy. nano-brain therefore uses th
 | `harvester.pi.enabled` | bool | `false` | Enable Pi CLI agent session harvesting |
 | `harvester.pi.session_dir` | string | `""` | Pi JSONL sessions directory (e.g. `$HOME/.pi/agent/sessions`) — set as an absolute path; nano-brain does not expand `~` for this key |
 
-### harvester.git
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `harvester.git.enabled` | bool | `false` | Enable Git history harvesting |
-
 ---
 
 ## intervals
@@ -215,7 +207,6 @@ File system watcher for auto-reindexing.
 |-----|------|---------|-------------|
 | `watcher.debounce_ms` | int | `2000` | Debounce delay in milliseconds |
 | `watcher.reindex_interval` | int | `300` | Full reindex interval in seconds |
-| `watcher.chunk_overlap` | int | `600` | Character overlap between chunks |
 | `watcher.exclude_patterns` | []string | `[]` | Global glob patterns to exclude |
 | `watcher.allowed_extensions` | []string | `[]` | Global allowed file extensions (empty = all) |
 
@@ -283,7 +274,6 @@ Hybrid search pipeline (BM25 + vector + RRF).
 | `search.recency_weight` | float | `0.3` | Recency decay weight (0-1). 0 = no recency boost, 1 = only recency |
 | `search.recency_half_life_days` | int | `180` | Days for recency score to decay by half |
 | `search.limit` | int | `20` | Max results per query |
-| `search.bm25_language` | string | `english` | BM25 language for stemming |
 
 ### search.pagerank
 
@@ -347,7 +337,6 @@ Cross-encoder reranking for higher precision.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `storage.max_file_size` | int | `314572800` | Max file size in bytes (300 MB) |
-| `storage.max_size` | int | `10737418240` | Max total storage in bytes (10 GB) |
 
 ---
 
@@ -404,12 +393,9 @@ Batched LLM code symbol summarization. Generates descriptions for functions, typ
 | `code_summarization.provider_url` | string | `""` | LLM provider URL |
 | `code_summarization.api_key` | string | `""` | LLM API key |
 | `code_summarization.model` | string | `""` | LLM model name (required when enabled) |
-| `code_summarization.fallback_model` | string | `""` | Fallback model if primary fails |
 | `code_summarization.batch_size` | int | `30` | Symbols per batch |
 | `code_summarization.max_batch_tokens` | int | `100000` | Max tokens per batch |
-| `code_summarization.max_output_tokens` | int | `8000` | Max output tokens per symbol |
 | `code_summarization.max_symbol_lines` | int | `500` | Skip symbols longer than this |
-| `code_summarization.concurrency` | int | `2` | Parallel workers |
 | `code_summarization.workers` | int | `0` | Worker count (0 = auto) |
 | `code_summarization.max_requests_per_day` | int | `0` | Daily rate limit (0 = unlimited) |
 | `code_summarization.max_summaries_per_cycle` | int | `300` | Max summaries per poll cycle |
@@ -417,22 +403,6 @@ Batched LLM code symbol summarization. Generates descriptions for functions, typ
 | `code_summarization.max_retries` | int | `3` | Max retries on failure |
 | `code_summarization.retry_backoff_seconds` | int | `1` | Backoff between retries |
 | `code_summarization.request_timeout` | int | `600` | Request timeout in seconds |
-
----
-
-## intelligence
-
-Memory consolidation and LLM categorization.
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `intelligence.enabled` | bool | `false` | Enable intelligence features |
-| `intelligence.provider_url` | string | `""` | LLM provider URL |
-| `intelligence.api_key` | string | `""` | LLM API key |
-| `intelligence.model` | string | `claude-sonnet-4-5` | LLM model name |
-| `intelligence.max_tokens` | int | `8000` | Max output tokens |
-| `intelligence.concurrency` | int | `3` | Parallel workers |
-| `intelligence.consolidation_age` | int | `7` | Days before memories are consolidated |
 
 ---
 
@@ -477,8 +447,6 @@ nano-brain validates config on startup. Invalid config → startup fails with er
 | `search.recency_half_life_days` < 1 | `search.recency_half_life_days must be >= 1` |
 | `search.limit` < 1 | `search.limit must be >= 1` |
 | `storage.max_file_size` < 1 | `storage.max_file_size must be >= 1` |
-| `storage.max_size` < 1 | `storage.max_size must be >= 1` |
-| `storage.max_file_size` > `storage.max_size` | `storage.max_file_size must not exceed storage.max_size` |
 | `intervals.session_poll` < 1 | `intervals.session_poll must be >= 1` |
 | `watcher.debounce_ms` < 1 | `watcher.debounce_ms must be >= 1` |
 | `watcher.reindex_interval` < 1 | `watcher.reindex_interval must be >= 1` |
@@ -527,7 +495,6 @@ embedding:
   provider: ollama
   url: http://localhost:11434
   model: nomic-embed-text
-  dimension: 0
   concurrency: 3
   max_chars: 3000
 
@@ -545,8 +512,6 @@ harvester:
   pi:
     enabled: false
     session_dir: ""
-  git:
-    enabled: false
 
 intervals:
   session_poll: 120
@@ -554,7 +519,6 @@ intervals:
 watcher:
   debounce_ms: 2000
   reindex_interval: 300
-  chunk_overlap: 600
   exclude_patterns: []
   allowed_extensions: []
 
@@ -563,7 +527,6 @@ search:
   recency_weight: 0.3
   recency_half_life_days: 180
   limit: 20
-  bm25_language: english
   pagerank_enabled: false
   pagerank_weight: 0.2
   pagerank_edge_threshold: 100
@@ -578,7 +541,6 @@ search:
 
 storage:
   max_file_size: 314572800    # 300 MB
-  max_size: 10737418240       # 10 GB
 
 telemetry:
   retention_days: 90
@@ -593,9 +555,6 @@ summarization:
   enabled: false
 
 code_summarization:
-  enabled: false
-
-intelligence:
   enabled: false
 
 bench:

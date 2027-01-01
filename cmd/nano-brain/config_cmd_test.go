@@ -439,6 +439,7 @@ func TestConfigShow_WarnsOnMissingExplicitConfig(t *testing.T) {
 			"HOME":                          dir,
 			"NANO_BRAIN_CONFIG":             missing,
 			"DATABASE_URL":                  "",
+			"NANO_BRAIN_DATABASE_URL":       "",
 			"NANO_BRAIN_EMBEDDING_PROVIDER": "",
 		}, "config", "check", "--json")
 		if code == 0 {

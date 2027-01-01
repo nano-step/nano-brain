@@ -32,7 +32,7 @@ func newTestServer(pool *mockPool) *server.Server {
 		Harvester: config.HarvesterConfig{},
 		Intervals: config.IntervalsConfig{SessionPoll: 120},
 		Watcher:   config.WatcherConfig{DebounceMs: 2000, ReindexInterval: 300},
-		Storage:   config.StorageConfig{MaxFileSize: 314572800, MaxSize: 10737418240},
+		Storage:   config.StorageConfig{MaxFileSize: 314572800},
 		Logging:   config.LoggingConfig{Level: "info"},
 	}
 	logger := zerolog.Nop()

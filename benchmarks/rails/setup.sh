@@ -25,19 +25,19 @@ cd "$ROOT"
 DB_EXISTS=$(psql "$PG_SUPER" -tAc "SELECT 1 FROM pg_database WHERE datname='nanobrain_test'" 2>/dev/null || echo "")
 if [ "$DB_EXISTS" = "1" ]; then
   echo "==> nanobrain_test exists, running pending migrations"
-  DATABASE_URL="$TEST_DB" "$BIN" db:migrate 2>/dev/null || true
+  NANO_BRAIN_DATABASE_URL="$TEST_DB" "$BIN" db:migrate 2>/dev/null || true
 else
   echo "==> Creating fresh nanobrain_test"
   psql "$PG_SUPER" -c "CREATE DATABASE nanobrain_test OWNER nanobrain;" 2>/dev/null || true
   psql "$TEST_DB" -c "CREATE EXTENSION IF NOT EXISTS vector;" 2>/dev/null || true
-  DATABASE_URL="$TEST_DB" "$BIN" db:migrate 2>/dev/null || true
+  NANO_BRAIN_DATABASE_URL="$TEST_DB" "$BIN" db:migrate 2>/dev/null || true
 fi
 
 # ---- Start isolated server ----
 echo "==> Starting isolated flow-enabled server on :$PORT"
 NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1 NANO_BRAIN_SERVER_PORT=$PORT NANO_BRAIN_FLOW_ENABLED=true \
   NANO_BRAIN_HYDE_ENABLED=false NANO_BRAIN_QUERY_PREPROCESSING_ENABLED=false \
-  DATABASE_URL="$TEST_DB" "$BIN" serve > /tmp/nb-rails-bench.log 2>&1 &
+  NANO_BRAIN_DATABASE_URL="$TEST_DB" "$BIN" serve > /tmp/nb-rails-bench.log 2>&1 &
 echo $! > /tmp/nb-rails-bench.pid
 echo "    pid $(cat /tmp/nb-rails-bench.pid) (log: /tmp/nb-rails-bench.log)"
 

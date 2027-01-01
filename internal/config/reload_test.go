@@ -161,7 +161,6 @@ func TestReloadPhantomFieldsRequireRestart(t *testing.T) {
   model: "nomic-embed-text"
 storage:
   max_file_size: 500000000
-  max_size: 10737418240
 watcher:
   debounce_ms: 5000
   reindex_interval: 600

@@ -92,9 +92,9 @@ When upgrading an existing pre-`v30` database to the normalized storage schema (
    ```bash
    nano-brain stop
    ```
-3. **(Recommended for multi-GB DBs) Back up & check temporary disk headroom**: Migration `00030` rebuilds tables atomically inside one transaction and temporarily needs ~30% free disk space (for ~1–3 minutes on multi-GB instances) before freeing the old tables:
+3. **(Recommended for multi-GB DBs) Back up & check temporary disk headroom**: Migration `00030` rebuilds tables atomically inside one transaction and temporarily needs ~30% free disk space (for ~1–3 minutes on multi-GB instances) before freeing the old tables. If neither variable below is set, use `database.url` from your config file:
    ```bash
-   pg_dump -Fc "$DATABASE_URL" -f nano-brain-pre-v30.dump
+   pg_dump -Fc "${NANO_BRAIN_DATABASE_URL:-$DATABASE_URL}" -f nano-brain-pre-v30.dump
    ```
 4. **Upgrade binary, run migration, and restart**:
    ```bash
@@ -119,9 +119,9 @@ From migration 36 on, `nano-brain cleanup-orphan-storage` deletes stored text an
    ```bash
    nano-brain cleanup-orphan-storage --dry-run
    ```
-2. **Back up.** The cleanup can't be undone:
+2. **Back up.** The cleanup can't be undone. If neither variable below is set, use `database.url` from your config file:
    ```bash
-   pg_dump -Fc "$DATABASE_URL" -f nano-brain-before-cleanup.dump
+   pg_dump -Fc "${NANO_BRAIN_DATABASE_URL:-$DATABASE_URL}" -f nano-brain-before-cleanup.dump
    ```
 3. **Delete.** The server can keep running. If you stop the command, run it again to continue:
    ```bash

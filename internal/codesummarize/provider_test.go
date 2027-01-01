@@ -163,7 +163,6 @@ func TestLLMProvider_SummarizeBatch(t *testing.T) {
 				ProviderURL: server.URL,
 				APIKey:      "test-key",
 				Model:       "test-model",
-				MaxOutputTokens: 1000,
 			}
 
 			logger := zerolog.Nop()

@@ -299,6 +299,10 @@ func startServer(configPath string) {
 	}
 	cliLog = logger
 
+	for _, warning := range config.RemovedKeyWarnings(configPath) {
+		logger.Warn().Msg(warning)
+	}
+
 	if unsafeNoAuth && !isLoopback(cfg.Server.Host) && !cfg.Server.Auth.Enabled {
 		logger.Warn().Str("host", cfg.Server.Host).Msg("bound to non-loopback without auth (--unsafe-no-auth set)")
 	}

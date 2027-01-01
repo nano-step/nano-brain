@@ -21,18 +21,18 @@ DB_EXISTS=$(psql "$PG_SUPER" -tAc "SELECT 1 FROM pg_database WHERE datname='nano
 
 if [ "$DB_EXISTS" = "1" ]; then
   echo "==> nanobrain_test exists, running pending migrations"
-  DATABASE_URL="$TEST_DB" "$BIN" db:migrate
+  NANO_BRAIN_DATABASE_URL="$TEST_DB" "$BIN" db:migrate
 else
   echo "==> Creating fresh nanobrain_test"
   psql "$PG_SUPER" -c "CREATE DATABASE nanobrain_test OWNER nanobrain;"
   psql "$TEST_DB" -c "CREATE EXTENSION IF NOT EXISTS vector;"
-  DATABASE_URL="$TEST_DB" "$BIN" db:migrate
+  NANO_BRAIN_DATABASE_URL="$TEST_DB" "$BIN" db:migrate
 fi
 
 echo "==> Starting isolated flow-enabled server on :$PORT"
 NANO_BRAIN_ALLOW_DUPLICATE_SERVER=1 NANO_BRAIN_SERVER_PORT=$PORT NANO_BRAIN_FLOW_ENABLED=true \
   NANO_BRAIN_HYDE_ENABLED=false NANO_BRAIN_QUERY_PREPROCESSING_ENABLED=false \
-  DATABASE_URL="$TEST_DB" "$BIN" serve > /tmp/nb-vue-bench.log 2>&1 &
+  NANO_BRAIN_DATABASE_URL="$TEST_DB" "$BIN" serve > /tmp/nb-vue-bench.log 2>&1 &
 echo $! > /tmp/nb-vue-bench.pid
 echo "    pid $(cat /tmp/nb-vue-bench.pid) (log: /tmp/nb-vue-bench.log)"
 

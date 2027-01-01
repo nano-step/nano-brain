@@ -29,7 +29,7 @@ func stepEmbedding(scanner *bufio.Scanner, notes io.Writer, defaultURL, defaultM
 	// Commented defaults so a generated config self-documents the remaining
 	// embedding knobs (D-03) without changing behavior — config.Load fills
 	// these from getDefaults() when absent.
-	const embExtraDefaults = "  # max_chars: 3000    # truncate each chunk to N chars before embedding (tuned for nomic-embed-text)\n  # dimension: 0       # 0 = use the model's native dimension\n"
+	const embExtraDefaults = "  # max_chars: 3000    # truncate each chunk to N chars before embedding (tuned for nomic-embed-text)\n"
 
 	if detectOllamaFn(defaultURL) {
 		fmt.Printf("  ✓ Ollama detected at %s — using %s for embeddings\n", defaultURL, defaultModel)
