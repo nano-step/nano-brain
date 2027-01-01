@@ -28,7 +28,8 @@ const AgentsSnippet = "## nano-brain\n" +
 	"\n" +
 	"- Before you start a task, call `memory_query` with the topic to find past work and decisions. For an exact name or error, call `memory_search`.\n" +
 	"- Most tools need a `workspace`. Unless the connection sets one, call `memory_workspaces_resolve` with the project root as `path` and pass `covered_by.workspace_hash` if present, else `workspace_hash`.\n" +
-	"- Before you change a function or type, call `memory_impact` to see what depends on it. If this project's rules name another tool for questions about code, use that one instead.\n" +
+	"- Before you change a function or type, call `memory_impact` to see what depends on it.\n" +
+	"- If this project's rules name another tool for questions about code, use that one for code and nano-brain for past work and decisions.\n" +
 	"- When you finish, save decisions and the reasons for them with `memory_write`.\n" +
 	"- If the tools aren't available, say so once and carry on without them."
 
