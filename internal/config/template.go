@@ -160,7 +160,7 @@ search:
     provider_url: ""
     api_key: ""
     model: ""
-    max_latency_ms: 500
+    max_latency_ms: 10000
   # HyDE (Hypothetical Document Embedding) — generates a hypothetical answer
   # to embed alongside the query. Disabled by default.
   hyde:
@@ -168,7 +168,7 @@ search:
     provider_url: ""
     api_key: ""
     model: ""
-    max_latency_ms: 0
+    max_latency_ms: 0    # 0 = 10 seconds
     # context_hints: written later, per workspace, by you or an AI agent —
     # short domain hints that steer HyDE's hypothetical-answer generation.
     # context_hints:

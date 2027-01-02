@@ -300,7 +300,7 @@ LLM-based query preprocessing (expand abbreviations, fix typos, add context).
 | `search.query_preprocessing.provider_url` | string | `""` | LLM provider URL |
 | `search.query_preprocessing.api_key` | string | `""` | LLM API key |
 | `search.query_preprocessing.model` | string | `""` | LLM model name |
-| `search.query_preprocessing.max_latency_ms` | int | `500` | Max latency before fallback to raw query |
+| `search.query_preprocessing.max_latency_ms` | int | `10000` | How long to wait for the whole LLM answer before using the raw query |
 
 ### search.hyde
 
@@ -312,7 +312,7 @@ Hypothetical Document Embedding — generates a hypothetical answer, embeds it, 
 | `search.hyde.provider_url` | string | `""` | LLM provider URL |
 | `search.hyde.api_key` | string | `""` | LLM API key |
 | `search.hyde.model` | string | `""` | LLM model name |
-| `search.hyde.max_latency_ms` | int | `500` | Max latency before fallback |
+| `search.hyde.max_latency_ms` | int | `0` | How long to wait for the whole LLM answer before using the raw query. `0` means 10 seconds. With query preprocessing also on, the two waits add up |
 | `search.hyde.context_hints` | map | `{}` | Domain-specific context hints for HyDE generation |
 
 ### search.reranking

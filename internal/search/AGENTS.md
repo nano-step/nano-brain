@@ -50,7 +50,7 @@ both failing returns an error.
 | `hyge.provider_url` | "" | OpenAI-compatible LLM endpoint for HyDE |
 | `hyde.api_key` | "" | API key for HyDE LLM |
 | `hyde.model` | "" | Model name for HyDE |
-| `hyde.max_latency_ms` | 500 | Timeout for HyDE LLM call |
+| `hyde.max_latency_ms` | 0 | Timeout for the whole HyDE LLM call, 0 = 10 s |
 | `reranking.enabled` | false | Enable cross-encoder reranking |
 | `reranking.provider` | "" | Reranker provider (cohere) |
 | `reranking.api_key` | "" | Cohere API key |

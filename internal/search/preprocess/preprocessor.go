@@ -48,7 +48,7 @@ type Preprocessor struct {
 func NewPreprocessor(cfg config.QueryPreprocessingConfig, logger zerolog.Logger) *Preprocessor {
 	timeout := time.Duration(cfg.MaxLatencyMs) * time.Millisecond
 	if timeout <= 0 {
-		timeout = 500 * time.Millisecond
+		timeout = config.DefaultLLMLatencyMs * time.Millisecond
 	}
 	return &Preprocessor{
 		httpClient:  &http.Client{Timeout: timeout},

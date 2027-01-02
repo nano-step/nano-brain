@@ -204,5 +204,5 @@ func TestGenerate_DefaultTimeout(t *testing.T) {
 
 	generator := NewGenerator(cfg, logger)
 
-	assert.Equal(t, 500*time.Millisecond, generator.httpClient.Timeout)
+	assert.Equal(t, 10*time.Second, generator.httpClient.Timeout)
 }
