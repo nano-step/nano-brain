@@ -4,6 +4,7 @@ package harvest
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -40,6 +41,23 @@ func (c *countingPiSummarizer) SummarizeAndPersist(ctx context.Context, content 
 	return err
 }
 
+func (c *countingPiSummarizer) PrepareSummary(context.Context, string, SummaryMeta) (string, error) {
+	c.calls.Add(1)
+	return "# summary\nstored", nil
+}
+
+func (c *countingPiSummarizer) PersistPreparedInTx(ctx context.Context, tx *sql.Tx, summary string, meta SummaryMeta) (func(), error) {
+	_, err := c.db.WithTx(tx).UpsertDocumentBySourcePath(ctx, sqlc.UpsertDocumentBySourcePathParams{
+		WorkspaceHash: meta.WorkspaceHash,
+		ContentHash:   "summary-hash-" + meta.SessionID,
+		Title:         "Summary: " + meta.Title,
+		Content:       summary,
+		SourcePath:    piSourcePath(meta.SessionID),
+		Collection:    "sessions",
+	})
+	return func() {}, err
+}
+
 // TestPiHarvester_PresenceBasedSkip proves that once a Pi session has been
 // summarized, a second harvest cycle skips it (does NOT re-run the
 // summarizer) — mirrors TestClaudeHarvester_PresenceBasedSkip.
@@ -74,7 +92,7 @@ func TestPiHarvester_PresenceBasedSkip(t *testing.T) {
 	}
 
 	sum := &countingPiSummarizer{db: q}
-	h := NewPiHarvester(db, zerolog.Nop(), dir, wsHash).WithSummarizer(sum)
+	h := NewPiHarvester(db, zerolog.Nop(), dir).WithSummarizer(sum)
 
 	// First cycle: no existing doc → summarize once.
 	h.HarvestAll(ctx, nil)
@@ -125,7 +143,7 @@ func TestPiHarvester_NULByteInToolResult(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := NewPiHarvester(db, zerolog.Nop(), dir, wsHash)
+	h := NewPiHarvester(db, zerolog.Nop(), dir)
 	if _, _, errCount := h.HarvestAll(ctx, nil); errCount != 0 {
 		t.Fatalf("HarvestAll errCount = %d, want 0", errCount)
 	}
@@ -180,7 +198,7 @@ func TestPiHarvester_SanitizedIDCollisionKeepsBothSessions(t *testing.T) {
 		}
 	}
 
-	h := NewPiHarvester(db, zerolog.Nop(), dir, wsHash)
+	h := NewPiHarvester(db, zerolog.Nop(), dir)
 	if harvested, _, errCount := h.HarvestAll(ctx, nil); harvested != 2 || errCount != 0 {
 		t.Fatalf("first cycle: harvested=%d errCount=%d, want 2/0", harvested, errCount)
 	}
@@ -245,7 +263,7 @@ func TestPiHarvester_TagsTicketsAtHarvestTime(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := NewPiHarvester(db, zerolog.Nop(), dir, wsHash)
+	h := NewPiHarvester(db, zerolog.Nop(), dir)
 	h.HarvestAll(ctx, nil)
 
 	doc, err := q.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{

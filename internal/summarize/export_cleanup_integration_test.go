@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/nano-brain/nano-brain/internal/harvest"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/nano-brain/nano-brain/internal/testutil"
 	"github.com/rs/zerolog"
@@ -69,7 +70,7 @@ func TestExportCleanupRemovesQueuedFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.QueueInTx(ctx, tx, workspace, "s1", "private"); err != nil {
+	if err := svc.QueueInTx(ctx, tx, claudeMeta(workspace), "private"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -622,7 +623,7 @@ func TestCleanupFindsExportAfterWorkspaceRename(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.QueueInTx(ctx, tx, workspace, "s1", "obsolete"); err != nil {
+	if err := svc.QueueInTx(ctx, tx, claudeMeta(workspace), "obsolete"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -670,7 +671,7 @@ func TestCleanupDefersUnreadableRenamedFolder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := svc.QueueInTx(ctx, tx, workspace, "s1", "obsolete"); err != nil {
+			if err := svc.QueueInTx(ctx, tx, claudeMeta(workspace), "obsolete"); err != nil {
 				t.Fatal(err)
 			}
 			if err := tx.Commit(); err != nil {
@@ -725,10 +726,10 @@ func TestCleanupDefersAmbiguousWorkspaceHashPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.QueueInTx(ctx, tx, workspace, "s1", "obsolete"); err != nil {
+	if err := svc.QueueInTx(ctx, tx, claudeMeta(workspace), "obsolete"); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.QueueInTx(ctx, tx, "0123456789ab-other", "s1", "obsolete"); err != nil {
+	if err := svc.QueueInTx(ctx, tx, claudeMeta("0123456789ab-other"), "obsolete"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -767,7 +768,7 @@ func TestCleanupFindsSymlinkedRenamedFolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.QueueInTx(ctx, tx, workspace, "s1", "obsolete"); err != nil {
+	if err := svc.QueueInTx(ctx, tx, claudeMeta(workspace), "obsolete"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -840,4 +841,8 @@ func TestExportCleanupRetriesAndMarksStuck(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pending_export_removals`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("count=%d err=%v", count, err)
 	}
+}
+
+func claudeMeta(workspace string) harvest.SummaryMeta {
+	return harvest.SummaryMeta{Source: "claude", SessionID: "s1", Title: "Claude Code Session s1", WorkspaceHash: workspace}
 }

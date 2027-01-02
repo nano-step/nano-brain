@@ -55,7 +55,7 @@ type ClaudeCodeHarvester struct {
 }
 
 type exportCleanup interface {
-	QueueInTx(context.Context, *sql.Tx, string, string, string) error
+	QueueInTx(context.Context, *sql.Tx, SummaryMeta, string) error
 }
 
 // harvestTally counts what one transcript produced across its owners.
@@ -456,20 +456,8 @@ func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionI
 	for _, doc := range obsolete {
 		owners[doc.workspace] = true
 	}
-	orderedOwners := make([]string, 0, len(owners))
-	for owner := range owners {
-		orderedOwners = append(orderedOwners, owner)
-	}
-	sort.Strings(orderedOwners)
-	for _, owner := range orderedOwners {
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext('summary-export-workspace'))`, owner); err != nil {
-			return fmt.Errorf("lock workspace exports: %w", err)
-		}
-	}
-	for _, owner := range orderedOwners {
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`, owner, sessionID); err != nil {
-			return fmt.Errorf("lock session export: %w", err)
-		}
+	if err := lockSessionExports(ctx, tx, sessionID, owners); err != nil {
+		return err
 	}
 
 	var afters []func()
@@ -506,20 +494,15 @@ func (h *ClaudeCodeHarvester) commitReconciliation(ctx context.Context, sessionI
 		}
 		h.logger.Info().Str("session", sessionID).Str("workspace", doc.workspace).Msg("removed session document that no longer owns any record")
 	}
-	if h.exportCleanup != nil {
-		for _, doc := range stale {
-			if err := h.exportCleanup.QueueInTx(ctx, tx, doc.workspace, sessionID, doc.content); err != nil {
-				return err
-			}
-		}
+	exports := claudeExports(sessionID, stale)
+	if err := queueStaleExports(ctx, tx, h.exportCleanup, exports); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit reconcile tx: %w", err)
 	}
 	// Disk side effects run only after the commit.
-	if h.exportCleanup == nil {
-		h.removeExports(ctx, sessionID, stale)
-	}
+	removeStaleExports(ctx, h.exportCleanup, h.summarizer, exports)
 	for _, after := range afters {
 		after()
 	}
@@ -662,21 +645,18 @@ type exportRemover interface {
 	RemoveSummaryFromDisk(ctx context.Context, content string, meta SummaryMeta)
 }
 
-// removeExports tries to delete the exports of documents that a committed
-// reconciliation replaced or removed. It never fails the harvest.
-func (h *ClaudeCodeHarvester) removeExports(ctx context.Context, sessionID string, docs []*claudeSessionDoc) {
-	rm, ok := h.summarizer.(exportRemover)
-	if !ok {
-		return
-	}
+// claudeExports names the disk exports of replaced or removed documents.
+func claudeExports(sessionID string, docs []*claudeSessionDoc) []staleExport {
+	out := make([]staleExport, 0, len(docs))
 	for _, doc := range docs {
-		rm.RemoveSummaryFromDisk(ctx, doc.content, sanitizeSummaryMeta(SummaryMeta{
+		out = append(out, staleExport{content: doc.content, meta: SummaryMeta{
 			Source:        "claude",
 			SessionID:     sessionID,
 			Title:         "Claude Code Session " + sessionID,
 			WorkspaceHash: doc.workspace,
-		}))
+		}})
 	}
+	return out
 }
 
 // skipIfOwnersPresent is the cheap path for an unchanged transcript: when every
@@ -779,25 +759,36 @@ func (h *ClaudeCodeHarvester) planOwners(sessionID string, msgs []claudeCodeMess
 // sessionAlreadyHarvested reports whether a summary document already exists
 // for the session in the workspace.
 func (h *ClaudeCodeHarvester) sessionAlreadyHarvested(ctx context.Context, workspace, sessionID, sourcePath string) (bool, error) {
+	return documentStored(ctx, h.db, h.summarizer, sourcePath, SummaryMeta{
+		Source:        "claude",
+		SessionID:     sessionID,
+		Title:         "Claude Code Session " + sessionID,
+		WorkspaceHash: workspace,
+	})
+}
+
+// documentStored reports whether meta's workspace holds a document with
+// content at sourcePath.
+func documentStored(ctx context.Context, db *sql.DB, summarizer SessionSummarizer, sourcePath string, meta SummaryMeta) (bool, error) {
 	// Opportunistically backfill disk: if this summary was created before
 	// write_to_disk was enabled, the file may be absent. The type assertion
 	// keeps the SessionSummarizer interface stable — mocks and other
 	// implementations that do not support disk backfill are unaffected.
-	dw, backfills := h.summarizer.(interface {
+	dw, backfills := summarizer.(interface {
 		EnsureSummaryOnDisk(context.Context, string, SummaryMeta)
 	})
 	if !backfills {
 		// Runs for every stored session every cycle, so it leaves the text alone.
 		var stored bool
-		err := h.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM documents WHERE source_path = $1 AND workspace_hash = $2 AND content_hash <> '')`, sourcePath, workspace).Scan(&stored)
+		err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM documents WHERE source_path = $1 AND workspace_hash = $2 AND content_hash <> '')`, sourcePath, meta.WorkspaceHash).Scan(&stored)
 		if err != nil {
 			return true, fmt.Errorf("lookup existing summary: %w", err)
 		}
 		return stored, nil
 	}
-	existing, err := sqlc.New(h.db).GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
+	existing, err := sqlc.New(db).GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
 		SourcePath:    sourcePath,
-		WorkspaceHash: workspace,
+		WorkspaceHash: meta.WorkspaceHash,
 	})
 	// A non-"no rows" DB error (e.g. a connection blip) must NOT fall through to
 	// re-summarization — that would burn an LLM call on every session every cycle
@@ -810,13 +801,8 @@ func (h *ClaudeCodeHarvester) sessionAlreadyHarvested(ctx context.Context, works
 	if err != nil || existing.ContentHash == "" {
 		return false, nil
 	}
-	dw.EnsureSummaryOnDisk(ctx, existing.Content, sanitizeSummaryMeta(SummaryMeta{
-		Source:        "claude",
-		SessionID:     sessionID,
-		Title:         "Claude Code Session " + sessionID,
-		CreatedAt:     existing.CreatedAt,
-		WorkspaceHash: workspace,
-	}))
+	meta.CreatedAt = existing.CreatedAt
+	dw.EnsureSummaryOnDisk(ctx, existing.Content, sanitizeSummaryMeta(meta))
 	return true, nil
 }
 
@@ -1045,84 +1031,7 @@ func (h *ClaudeCodeHarvester) writeRawFallbackTx(
 		Metadata:      meta,
 	})
 
-	tq := sqlc.New(tx)
-	var replacedBlob sql.NullInt64
-	err := tx.QueryRowContext(ctx, `SELECT blob_id FROM documents WHERE source_path = $1 AND workspace_hash = $2`, params.SourcePath, workspace).Scan(&replacedBlob)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("lookup replaced content: %w", err)
-	}
-	docRow, err := tq.UpsertDocumentBySourcePath(ctx, params)
-	if err != nil {
-		return nil, fmt.Errorf("upsert document: %w", err)
-	}
-
-	stored, err := storedChunks(ctx, tx, docRow.ID)
-	if err != nil {
-		return nil, err
-	}
-	wanted := make(map[string]bool, len(chunks))
-	for _, c := range chunks {
-		wanted[c.Hash] = true
-	}
-	var vanished []uuid.UUID
-	for hash, s := range stored {
-		if !wanted[hash] {
-			vanished = append(vanished, s.id)
-		}
-	}
-	if len(vanished) > 0 {
-		if err := tq.DeleteChunksByIDs(ctx, vanished); err != nil {
-			return nil, fmt.Errorf("delete vanished chunks: %w", err)
-		}
-	}
-
-	var chunkIDs []uuid.UUID
-	placed := make(map[string]bool, len(chunks))
-	for i, c := range chunks {
-		// A text that repeats in the document is one row, at its first position.
-		if placed[c.Hash] {
-			continue
-		}
-		placed[c.Hash] = true
-		if s, ok := stored[c.Hash]; ok {
-			if s.index == i && s.startLine == c.StartLine && s.endLine == c.EndLine {
-				continue
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE chunks SET chunk_index = $2, start_line = $3, end_line = $4 WHERE id = $1`, s.id, i, c.StartLine, c.EndLine); err != nil {
-				return nil, fmt.Errorf("move chunk %d: %w", i, err)
-			}
-			continue
-		}
-		chunkID, err := tq.UpsertChunk(ctx, sqlc.UpsertChunkParams{
-			DocumentID:        docRow.ID,
-			WorkspaceHash:     workspace,
-			ContentHash:       c.Hash,
-			Content:           c.Content,
-			ChunkIndex:        int32(i),
-			StartLine:         sql.NullInt32{Int32: int32(c.StartLine), Valid: true},
-			EndLine:           sql.NullInt32{Int32: int32(c.EndLine), Valid: true},
-			Metadata:          pqtype.NullRawMessage{},
-			ChunkType:         "raw",
-			EmbeddingStrategy: "raw_code",
-		})
-		if err != nil {
-			return nil, fmt.Errorf("chunk upsert %d: %w", i, err)
-		}
-		chunkIDs = append(chunkIDs, chunkID)
-	}
-
-	// A session that is followed as it grows would leave a full copy of its text
-	// behind per append until someone runs cleanup-orphan-storage.
-	// A blob with a vector stays: deleting it would cascade to that vector.
-	if replacedBlob.Valid {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM content_blobs b WHERE b.id = $1
-			AND NOT EXISTS (SELECT 1 FROM documents WHERE blob_id = b.id)
-			AND NOT EXISTS (SELECT 1 FROM chunks WHERE blob_id = b.id)
-			AND NOT EXISTS (SELECT 1 FROM embedding_vectors WHERE blob_id = b.id)`, replacedBlob.Int64); err != nil {
-			return nil, fmt.Errorf("remove replaced content: %w", err)
-		}
-	}
-	return chunkIDs, nil
+	return writeRawDocumentTx(ctx, tx, params, chunks)
 }
 
 // storedChunk is what reconciling needs to know about an existing chunk.
