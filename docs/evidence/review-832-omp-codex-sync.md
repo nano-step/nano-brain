@@ -4,7 +4,9 @@ Reviewer: separate code-reviewer agent
 
 Round 1 asked for changes: encrypted messages between Codex agents were stored as they are and made up 13% of the Codex chunks. Round 2 checked every fix and passed with five low findings.
 
-After round 2 only three small things changed: two tests the review asked for, and one word in a warning. The reviewer didn't look at those.
+After that, a security scan found two ways a password or key could stay unmasked in text sent to an embedding or summary provider. Round 3 rejected the first fix because it missed passwords with spaces. Round 4 passed the second one, which is in the masking step itself. On 220 MB of real session text, everything that was masked before is still masked.
+
+The tests round 4 asked for were added afterwards, and the reviewer didn't look at those.
 
 | Measured on real files | omp | Codex |
 |---|---|---|

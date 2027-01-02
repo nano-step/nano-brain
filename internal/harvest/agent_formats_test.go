@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/nano-brain/nano-brain/internal/redact"
 )
 
 func jsonLine(v map[string]any) string {
@@ -200,6 +202,29 @@ func TestCutToolOutput(t *testing.T) {
 	}
 	if whole := strings.Repeat("ế", 1000); cutToolOutput(whole) != whole {
 		t.Error("an output of exactly the limit was cut")
+	}
+	if got := cutToolOutput("password=" + strings.Repeat("x", 2000)); got != "password=[REDACTED]" {
+		t.Errorf("output that is short once scrubbed = %q", got)
+	}
+}
+
+// Text is scrubbed only when it leaves for a provider, so rendering must not hide
+// a secret from that step.
+func TestRenderedSecretsAreStillScrubbed(t *testing.T) {
+	pem := "-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("KEYMATERIAL\n", 100) + "-----END PRIVATE KEY-----\n"
+	token := "ghp_" + strings.Repeat("a1", 20)
+	_, body := renderFixture(t, codexFormat,
+		codexMeta("c1", "/data/workspaces/example-app", "cli", nil),
+		codexItem(map[string]any{"type": "function_call_output", "output": pem + strings.Repeat("after ", 200)}),
+		codexItem(map[string]any{"type": "function_call", "name": "shell", "arguments": jsonLine(map[string]any{"cmd": []string{"bash", "{\"password\": \"quotedsecret\"}\n" + token}})}),
+		codexItem(map[string]any{"type": "function_call", "name": "login", "arguments": `{"password":"my long phrase"}`}),
+		codexItem(map[string]any{"type": "custom_tool_call", "name": "exec", "input": `exec_command({cmd:"cat x\n` + token + `"})`}),
+	)
+	sent := redact.Scrub(body.markdown)
+	for _, secret := range []string{"KEYMATERIAL", "quotedsecret", "my long phrase", token} {
+		if strings.Contains(sent, secret) {
+			t.Errorf("%s would be sent to a provider:\n%s", secret, sent)
+		}
 	}
 }
 

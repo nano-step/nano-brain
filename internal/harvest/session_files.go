@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nano-brain/nano-brain/internal/chunk"
+	"github.com/nano-brain/nano-brain/internal/redact"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/rs/zerolog"
 	"github.com/sqlc-dev/pqtype"
@@ -51,6 +52,11 @@ func cutToolOutput(output string) string {
 	runes := []rune(output)
 	if len(runes) <= toolOutputLimit {
 		return output
+	}
+	// A secret cut in half no longer matches when the text is scrubbed before it
+	// is sent to a provider, so scrub it while it is whole.
+	if runes = []rune(redact.Scrub(output)); len(runes) <= toolOutputLimit {
+		return string(runes)
 	}
 	return fmt.Sprintf("%s\n[%d characters cut]\n%s", string(runes[:toolOutputHead]),
 		len(runes)-toolOutputHead-toolOutputTail, string(runes[len(runes)-toolOutputTail:]))
