@@ -72,6 +72,16 @@ func (p *persistingSummarizer) SummarizeAndPersist(ctx context.Context, _ string
 	return err
 }
 
+func (p *persistingSummarizer) PrepareSummary(_ context.Context, _ string, meta SummaryMeta) (string, error) {
+	p.calls++
+	p.metas = append(p.metas, meta)
+	return "", nil
+}
+
+func (p *persistingSummarizer) PersistPreparedInTx(ctx context.Context, tx *sql.Tx, _ string, meta SummaryMeta) (func(), error) {
+	return func() {}, (&persistingSummarizer{q: p.q.WithTx(tx)}).SummarizeAndPersist(ctx, "", meta)
+}
+
 // assertStorableDoc fetches a session document and checks every text column.
 func assertStorableDoc(t *testing.T, q *sqlc.Queries, sourcePath, wsHash string) sqlc.DocumentView {
 	t.Helper()
@@ -215,7 +225,7 @@ func TestPiHarvester_NULInHeaderID(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			h := NewPiHarvester(db, zerolog.Nop(), dir, wsHash)
+			h := NewPiHarvester(db, zerolog.Nop(), dir)
 			sum := &persistingSummarizer{q: q}
 			if mode == "summarizer" {
 				h.WithSummarizer(sum)
@@ -398,9 +408,10 @@ func TestRawFallbackWriters_SanitizeAtTheBoundary(t *testing.T) {
 			name  string
 			write func(db *sql.DB, wsHash string) error
 		}{
-			{"persistRawFallback", func(db *sql.DB, wsHash string) error {
-				_, err := persistRawFallback(context.Background(), db, wsHash, sourcePath, "title"+d, md, mdHash,
-					[]string{"pi", "tag" + d}, map[string]any{"source": "pi", "session_id": "ses" + d, "message_count": 1}, nil)
+			{"pi", func(db *sql.DB, wsHash string) error {
+				h := NewPiHarvester(db, zerolog.Nop(), t.TempDir())
+				_, _, err := h.writeRawFallback(context.Background(), SummaryMeta{Source: "pi", SessionID: "ses" + d, Title: "title" + d, WorkspaceHash: wsHash, Tags: []string{"tag" + d}},
+					sourcePath, md, mdHash, 1, time.Now(), nil)
 				return err
 			}},
 			{"claude", func(db *sql.DB, wsHash string) error {

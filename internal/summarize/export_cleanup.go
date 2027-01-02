@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lib/pq"
+	"github.com/nano-brain/nano-brain/internal/harvest"
 	"github.com/rs/zerolog"
 )
 
@@ -30,11 +31,12 @@ func NewExportCleanup(db *sql.DB, outputDir string, logger zerolog.Logger) *Expo
 }
 
 // QueueInTx records exports before the document reconciliation commits.
-func (s *ExportCleanup) QueueInTx(ctx context.Context, tx *sql.Tx, workspace, sessionID, content string) error {
+func (s *ExportCleanup) QueueInTx(ctx context.Context, tx *sql.Tx, meta harvest.SummaryMeta, content string) error {
 	if s.outputDir == "" {
 		return nil
 	}
-	marker := "--claude-" + Slugify("Claude Code Session "+sessionID) + "--" + hashPrefix(workspace, 12)
+	workspace, sessionID := meta.WorkspaceHash, meta.SessionID
+	marker := "--" + Slugify(meta.Source) + "-" + Slugify(meta.Title) + "--" + hashPrefix(workspace, 12)
 	sum := sha256.Sum256([]byte(content))
 	digest := hex.EncodeToString(sum[:])
 	entries, err := os.ReadDir(s.outputDir)

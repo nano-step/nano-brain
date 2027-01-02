@@ -717,23 +717,17 @@ func startServer(configPath string) {
 			}
 		}
 
-		if phs, piErr := initPiHarvesters(ctx, cfg.Harvester.Pi, db, logger); piErr != nil {
-			logger.Error().Err(piErr).Msg("pi harvester init failed")
-		} else {
-			for _, ph := range phs {
-				if hr == nil {
-					hr = harvest.NewRunner(ph, eq, interval, logger)
-				} else {
-					hr.AddHarvester(ph)
-				}
+		if ph := initPiHarvester(cfg.Harvester.Pi, db, logger); ph != nil {
+			ph.WithExportCleanup(exportCleanup)
+			if hr == nil {
+				hr = harvest.NewRunner(ph, eq, interval, logger)
+			} else {
+				hr.AddHarvester(ph)
 			}
-			if len(phs) > 0 {
-				logger.Info().
-					Str("session_dir", cfg.Harvester.Pi.SessionDir).
-					Int("workspace_count", len(phs)).
-					Dur("interval", interval).
-					Msg("pi session harvesters started")
-			}
+			logger.Info().
+				Str("session_dir", cfg.Harvester.Pi.SessionDir).
+				Dur("interval", interval).
+				Msg("pi session harvester started")
 		}
 
 		if hr != nil {

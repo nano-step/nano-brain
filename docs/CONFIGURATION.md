@@ -189,6 +189,8 @@ Claude's encoded project directory names are lossy. nano-brain therefore uses th
 | `harvester.pi.enabled` | bool | `false` | Enable Pi CLI agent session harvesting |
 | `harvester.pi.session_dir` | string | `""` | Pi JSONL sessions directory (e.g. `$HOME/.pi/agent/sessions`) — set as an absolute path; nano-brain does not expand `~` for this key |
 
+Each Pi session goes to the registered workspace that contains the directory recorded in the session file; sessions outside every workspace are skipped. While a session has no LLM summary, its stored text follows the file as it changes. Files in folders below a session folder are subagent runs and are never summarized. Each cycle takes the newest files first and stops after 2000 new chunks, so a large backlog takes several cycles. Symlinked folders are followed only directly under the sessions directory.
+
 ---
 
 ## intervals

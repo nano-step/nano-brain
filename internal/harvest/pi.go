@@ -9,27 +9,37 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/nano-brain/nano-brain/internal/chunk"
 	"github.com/nano-brain/nano-brain/internal/storage/sqlc"
 	"github.com/rs/zerolog"
+	"github.com/sqlc-dev/pqtype"
 )
 
 // PiHarvester ingests Pi CLI agent JSONL session files into the document store.
+// Each session goes to the registered workspace that contains its header cwd.
 type PiHarvester struct {
 	db         *sql.DB
 	logger     zerolog.Logger
 	sessionDir string
-	workspace  string
 	summarizer SessionSummarizer
+	processed  *claudeProcessedFiles
+	// chunksPerCycle stops a cycle once it has inserted that many chunks.
+	chunksPerCycle int
+	exportCleanup  exportCleanup
 }
 
-// WorkspaceHash returns the workspace hash this harvester was created for.
-func (h *PiHarvester) WorkspaceHash() string { return h.workspace }
+func (h *PiHarvester) WithExportCleanup(cleanup exportCleanup) *PiHarvester {
+	h.exportCleanup = cleanup
+	return h
+}
 
 func (h *PiHarvester) setSummarizer(s SessionSummarizer) { h.summarizer = s }
 
@@ -39,42 +49,119 @@ func (h *PiHarvester) WithSummarizer(s SessionSummarizer) *PiHarvester {
 }
 
 // NewPiHarvester creates a new Pi session harvester.
-func NewPiHarvester(db *sql.DB, logger zerolog.Logger, sessionDir, workspace string) *PiHarvester {
+func NewPiHarvester(db *sql.DB, logger zerolog.Logger, sessionDir string) *PiHarvester {
 	return &PiHarvester{
-		db:         db,
-		logger:     logger.With().Str("component", "pi-harvester").Logger(),
-		sessionDir: sessionDir,
-		workspace:  workspace,
+		db:             db,
+		logger:         logger.With().Str("component", "pi-harvester").Logger(),
+		sessionDir:     sessionDir,
+		processed:      newClaudeProcessedFiles(),
+		chunksPerCycle: claudeChunksPerCycle,
 	}
 }
 
-// HarvestAll scans the session directory and ingests all JSONL sessions.
-// Returns counts of harvested, skipped, and errored sessions.
-func (h *PiHarvester) HarvestAll(ctx context.Context, enqueuer ChunkEnqueuer) (harvested, skipped, errCount int) {
-	if _, err := os.Stat(h.sessionDir); os.IsNotExist(err) {
-		h.logger.Debug().Str("dir", h.sessionDir).Msg("session directory does not exist, skipping")
-		return 0, 0, 0
-	}
+// piFile is one JSONL file found under the session directory.
+type piFile struct {
+	path    string
+	modTime time.Time
+}
 
+// sessionFiles lists the JSONL files, newest first. Symlinked folders directly
+// under the session directory are followed.
+func (h *PiHarvester) sessionFiles(ctx context.Context) (files []piFile, errCount int) {
 	entries, err := os.ReadDir(h.sessionDir)
+	if errors.Is(err, os.ErrNotExist) {
+		h.logger.Debug().Str("dir", h.sessionDir).Msg("session directory does not exist, skipping")
+		return nil, 0
+	}
 	if err != nil {
 		h.logger.Error().Err(err).Str("dir", h.sessionDir).Msg("failed to read session directory")
-		return 0, 0, 1
+		return nil, 1
 	}
+	fail := func(path string, err error) {
+		h.logger.Error().Err(err).Str("path", path).Msg("failed to read session directory")
+		errCount++
+	}
+	add := func(path string) {
+		if !strings.HasSuffix(path, ".jsonl") {
+			return
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			fail(path, err)
+			return
+		}
+		files = append(files, piFile{path: path, modTime: info.ModTime()})
+	}
+	for _, e := range entries {
+		path := filepath.Join(h.sessionDir, e.Name())
+		if info, err := os.Stat(path); err != nil || !info.IsDir() {
+			add(path)
+			continue
+		}
+		// The trailing separator makes WalkDir enter a symlinked folder.
+		walkErr := filepath.WalkDir(path+string(filepath.Separator), func(path string, d fs.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				return filepath.SkipAll
+			}
+			if err != nil {
+				fail(path, err)
+			} else if !d.IsDir() {
+				add(path)
+			}
+			return nil
+		})
+		if walkErr != nil {
+			fail(path, walkErr)
+		}
+	}
+	sort.SliceStable(files, func(i, j int) bool { return files[i].modTime.After(files[j].modTime) })
+	return files, errCount
+}
+
+// HarvestAll scans the session directory tree and ingests its JSONL sessions.
+// Returns counts of harvested, skipped, and errored sessions.
+func (h *PiHarvester) HarvestAll(ctx context.Context, enqueuer ChunkEnqueuer) (harvested, skipped, errCount int) {
+	files, errCount := h.sessionFiles(ctx)
+	if len(files) == 0 {
+		return 0, 0, errCount
+	}
+
+	workspaces, err := sqlc.New(h.db).ListWorkspaces(ctx)
+	if err != nil {
+		h.logger.Error().Err(err).Msg("pi harvester: failed to list workspaces")
+		return 0, 0, errCount + 1
+	}
+	registered := make([]claudeWorkspaceRef, 0, len(workspaces))
+	for _, ws := range workspaces {
+		registered = append(registered, claudeWorkspaceRef{hash: ws.Hash, path: ws.Path})
+	}
+	attributor := newCwdAttributor(registered)
+	h.processed.reset(registeredFingerprint(registered))
 
 	var (
 		summarySuccess  int
 		summaryFallback int
+		inserted        int
+		deferred        int
 	)
+	// Two files can carry one session id. The newest one owns the session,
+	// otherwise each would remove the other's document.
+	claimed := make(map[string]bool)
 
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
-			continue
+	for i, file := range files {
+		if ctx.Err() != nil {
+			break
 		}
-		filePath := filepath.Join(h.sessionDir, e.Name())
-		res, err := h.harvestSession(ctx, filePath, enqueuer)
+		// Newest first, so the session being worked on never waits.
+		if inserted >= h.chunksPerCycle {
+			deferred = len(files) - i
+			skipped += deferred
+			break
+		}
+		res, chunks, err := h.harvestSession(ctx, file, attributor, claimed, enqueuer)
+		inserted += chunks
 		if err != nil {
-			h.logger.Error().Err(err).Str("file", filePath).Msg("failed to harvest session")
+			h.logger.Error().Err(err).Str("file", file.path).Msg("failed to harvest session")
 			errCount++
 			continue
 		}
@@ -95,19 +182,51 @@ func (h *PiHarvester) HarvestAll(ctx context.Context, enqueuer ChunkEnqueuer) (h
 		Int("summary_fallback", summaryFallback).
 		Int("skipped", skipped).
 		Int("errors", errCount).
+		Int("files_left_for_next_cycle", deferred).
 		Msg("harvest cycle complete")
 	return
 }
 
-func (h *PiHarvester) harvestSession(ctx context.Context, sessionFile string, enqueuer ChunkEnqueuer) (harvestResult, error) {
+// piSubagent reports whether a file sits below a session folder, which is where
+// pi keeps subagent runs, and the parent session id when the folder is named
+// <timestamp>_<session id>.
+func (h *PiHarvester) piSubagent(path string) (nested bool, parentID string) {
+	rel, err := filepath.Rel(h.sessionDir, path)
+	if err != nil {
+		return false, ""
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	if len(parts) <= 2 {
+		return false, ""
+	}
+	stamp, id, ok := strings.Cut(parts[1], "_")
+	const layout = "2006-01-02T15-04-05"
+	if !ok || len(stamp) < len(layout) {
+		return true, ""
+	}
+	if _, err := time.Parse(layout, stamp[:len(layout)]); err != nil {
+		return true, ""
+	}
+	return true, sanitizeID(id)
+}
+
+// harvestSession returns, besides the outcome, how many chunks it inserted.
+func (h *PiHarvester) harvestSession(ctx context.Context, file piFile, attributor *cwdAttributor, claimed map[string]bool, enqueuer ChunkEnqueuer) (harvestResult, int, error) {
+	sessionFile := file.path
+	stamp := claudeFileStamp(sessionFile)
+	owners, unchanged := h.processed.unchanged(sessionFile, stamp)
+	if unchanged && len(owners) == 0 {
+		return harvestSkipped, 0, nil
+	}
+
 	f, err := os.Open(sessionFile)
 	if err != nil {
-		return harvestSkipped, fmt.Errorf("open session file: %w", err)
+		return harvestSkipped, 0, fmt.Errorf("open session file: %w", err)
 	}
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024) // 10MB max line
+	scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024) // 10MB max line
 
 	// The session's identity lives in the header line's "id" field, not the
 	// filename (unlike Claude Code, whose filename IS the session ID) — so the
@@ -117,60 +236,104 @@ func (h *PiHarvester) harvestSession(ctx context.Context, sessionFile string, en
 	// later line skips only that line (see the event loop below).
 	if !scanner.Scan() {
 		if err := scanner.Err(); err != nil {
-			return harvestSkipped, fmt.Errorf("read session header: %w", err)
+			return harvestSkipped, 0, fmt.Errorf("read session header: %w", err)
 		}
-		return harvestSkipped, nil // empty file
+		h.processed.record(sessionFile, stamp, nil)
+		return harvestSkipped, 0, nil // empty file
 	}
 	var header piSessionHeader
 	err = json.Unmarshal(scanner.Bytes(), &header)
+	// Other tools may keep JSONL files of their own under the session directory.
+	if json.Valid(scanner.Bytes()) && header.Type != "session" {
+		h.processed.record(sessionFile, stamp, nil)
+		return harvestSkipped, 0, nil
+	}
 	// The id reaches the source path, the title and the JSONB metadata, and a
 	// JSON string may carry "\u0000". It is sanitized once here so the dedup
 	// lookup below and the later write use the same source path.
 	sessionID := sanitizeID(header.ID)
 	if err != nil || sessionID == "" {
-		return harvestSkipped, fmt.Errorf("parse session header: %w", err)
+		return harvestSkipped, 0, fmt.Errorf("parse session header: %w", err)
 	}
 	sourcePath := piSourcePath(sessionID)
+	workspace := attributor.ownerOf(header.Cwd)
+	if workspace == "" {
+		h.processed.record(sessionFile, stamp, nil)
+		return harvestSkipped, 0, nil
+	}
+	if claimed[sourcePath] {
+		return harvestSkipped, 0, nil
+	}
+	claimed[sourcePath] = true
+	title := "Pi Session " + sessionID
+	smeta := SummaryMeta{
+		Source:        "pi",
+		SessionID:     sessionID,
+		Title:         title,
+		WorkspaceHash: workspace,
+	}
+	// A workspace reset deletes documents without touching their files.
+	if unchanged {
+		stored, err := documentStored(ctx, h.db, h.summarizer, sourcePath, smeta)
+		if err != nil || stored {
+			return harvestSkipped, 0, err
+		}
+	}
 
 	queries := sqlc.New(h.db)
 	existing, err := queries.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{
 		SourcePath:    sourcePath,
-		WorkspaceHash: h.workspace,
+		WorkspaceHash: workspace,
 	})
 	// A non-"no rows" DB error must NOT fall through to re-summarization — see
 	// ClaudeCodeHarvester.harvestSession for the same guard and rationale.
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return harvestSkipped, fmt.Errorf("lookup existing summary: %w", err)
+		return harvestSkipped, 0, fmt.Errorf("lookup existing summary: %w", err)
 	}
-	if err == nil && existing.ContentHash != "" {
-		if dw, ok := h.summarizer.(interface {
-			EnsureSummaryOnDisk(context.Context, string, SummaryMeta)
-		}); ok {
-			dw.EnsureSummaryOnDisk(ctx, existing.Content, sanitizeSummaryMeta(SummaryMeta{
-				Source:        "pi",
-				SessionID:     sessionID,
-				Title:         "Pi Session " + sessionID,
-				CreatedAt:     existing.CreatedAt,
-				WorkspaceHash: h.workspace,
-			}))
+	stored := err == nil && existing.ContentHash != ""
+	raw := false
+	if stored {
+		var meta struct {
+			Fallback bool `json:"fallback"`
 		}
-		return harvestSkipped, nil
+		raw = json.Unmarshal(existing.Metadata.RawMessage, &meta) == nil && meta.Fallback
+	}
+	done := func(res harvestResult, chunks int) (harvestResult, int, error) {
+		h.processed.record(sessionFile, stamp, []string{workspace})
+		return res, chunks, nil
+	}
+	// skipStored leaves the stored document alone and remembers the file.
+	skipStored := func() (harvestResult, int, error) {
+		if _, err := documentStored(ctx, h.db, h.summarizer, sourcePath, smeta); err != nil {
+			return harvestSkipped, 0, err
+		}
+		return done(harvestSkipped, 0)
+	}
+	// A summary is not refreshed, since that would cost an LLM call per append.
+	if stored && !raw {
+		return skipStored()
 	}
 
 	// Only now is the rest of the file's content needed.
 	events, parseErr := parsePiEvents(scanner)
 	if parseErr != nil {
-		return harvestSkipped, fmt.Errorf("scan JSONL: %w", parseErr)
+		return harvestSkipped, 0, fmt.Errorf("scan JSONL: %w", parseErr)
 	}
 
 	if len(events) == 0 {
-		return harvestSkipped, nil
+		h.processed.record(sessionFile, stamp, nil)
+		return harvestSkipped, 0, nil
 	}
 
 	md := renderPiMarkdown(sessionID, events)
 
 	sum := sha256.Sum256([]byte(md))
 	contentHash := hex.EncodeToString(sum[:])
+	// Any change is followed, a shorter file included: pi keeps one file per
+	// session, so there is no longer copy to protect.
+	if raw && contentHash == existing.ContentHash {
+		return skipStored()
+	}
 
 	createdAt := parsePiTimestamp(header.Timestamp)
 	if createdAt.IsZero() {
@@ -182,54 +345,206 @@ func (h *PiHarvester) harvestSession(ctx context.Context, sessionFile string, en
 		}
 	}
 
-	title := "Pi Session " + sessionID
-	ticketTags := sessionTicketTags(md, "")
+	smeta.CreatedAt = createdAt
+	smeta.Tags = sessionTicketTags(md, "")
+	nested, parentID := h.piSubagent(sessionFile)
+	if parentID != "" {
+		smeta.Tags = append(smeta.Tags, "parent-session:"+parentID, "agent:"+sessionID)
+	}
 
-	if h.summarizer != nil {
-		smeta := sanitizeSummaryMeta(SummaryMeta{
-			Source:        "pi",
-			SessionID:     sessionID,
-			Title:         title,
-			CreatedAt:     createdAt,
-			Tags:          ticketTags,
-			WorkspaceHash: h.workspace,
-		})
-		if sumErr := h.summarizer.SummarizeAndPersist(ctx, md, smeta); sumErr != nil {
-			h.logger.Warn().Err(sumErr).Str("session", sessionID).Msg("summarization failed, falling back to raw")
-			if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(events), ticketTags, enqueuer); fbErr != nil {
-				return harvestSkipped, fmt.Errorf("raw fallback failed: %w", fbErr)
-			}
-			return harvestFallback, nil
+	// A grown raw session is rewritten raw, and a subagent run is stored raw:
+	// neither costs an LLM call.
+	if h.summarizer != nil && !raw && !nested {
+		err := h.writeSummary(ctx, sanitizeSummaryMeta(smeta), sourcePath, md, file.modTime)
+		if err == nil {
+			return done(harvestSummary, 0)
 		}
-		return harvestSummary, nil
+		h.logger.Warn().Err(err).Str("session", sessionID).Msg("summarization failed, falling back to raw")
 	}
 
-	if fbErr := h.writeRawFallback(ctx, sessionID, md, contentHash, title, sourcePath, len(events), ticketTags, enqueuer); fbErr != nil {
-		return harvestSkipped, fmt.Errorf("raw fallback failed: %w", fbErr)
+	chunks, written, err := h.writeRawFallback(ctx, smeta, sourcePath, md, contentHash, len(events), file.modTime, enqueuer)
+	if err != nil {
+		return harvestSkipped, 0, fmt.Errorf("raw fallback failed: %w", err)
 	}
-	return harvestFallback, nil
+	if !written {
+		return done(harvestSkipped, 0)
+	}
+	return done(harvestFallback, chunks)
 }
 
-func (h *PiHarvester) writeRawFallback(
-	ctx context.Context,
-	sessionID, md, contentHash, title, sourcePath string,
-	messageCount int,
-	ticketTags []string,
-	enqueuer ChunkEnqueuer,
-) error {
-	metadata := map[string]any{
-		"source":        "pi",
-		"session_id":    sessionID,
-		"message_count": messageCount,
-		"fallback":      true,
+func (h *PiHarvester) writeSummary(ctx context.Context, smeta SummaryMeta, sourcePath, md string, modTime time.Time) error {
+	p, ok := h.summarizer.(summaryPreparer)
+	if !ok {
+		return errors.New("pi summarizer does not support transactional preparation")
 	}
-	chunkCount, err := persistRawFallback(ctx, h.db, h.workspace, sourcePath, title, md, contentHash,
-		append([]string{"pi", "session", "fallback"}, ticketTags...), metadata, enqueuer)
+	summary, err := p.PrepareSummary(ctx, md, smeta)
 	if err != nil {
 		return err
 	}
-	h.logger.Info().Str("session", sessionID).Bool("fallback", true).Int("chunks", chunkCount).Msg("raw fallback persisted")
-	return nil
+	summary = sanitizeText(summary)
+	_, _, err = h.writeDocument(ctx, smeta, sourcePath, summary, modTime, false, func(ctx context.Context, tx *sql.Tx) (func(), []uuid.UUID, error) {
+		after, err := p.PersistPreparedInTx(ctx, tx, summary, smeta)
+		return after, nil, err
+	}, nil)
+	return err
+}
+
+// writeRawFallback stores the rendered session. written is false when a summary
+// took the document's place in the meantime.
+func (h *PiHarvester) writeRawFallback(
+	ctx context.Context,
+	smeta SummaryMeta,
+	sourcePath, md, contentHash string,
+	messageCount int,
+	modTime time.Time,
+	enqueuer ChunkEnqueuer,
+) (chunkCount int, written bool, err error) {
+	smeta = sanitizeSummaryMeta(smeta)
+	metaBytes, _ := json.Marshal(sanitizeMetadata(map[string]any{
+		"source":        "pi",
+		"session_id":    smeta.SessionID,
+		"message_count": messageCount,
+		"fallback":      true,
+	}))
+	md = sanitizeText(md)
+	chunks := chunk.Split(md, chunk.DefaultConfig())
+	params := sanitizeDocParams(sqlc.UpsertDocumentBySourcePathParams{
+		WorkspaceHash: smeta.WorkspaceHash,
+		ContentHash:   contentHash,
+		Title:         smeta.Title,
+		Content:       md,
+		SourcePath:    sourcePath,
+		Collection:    "sessions",
+		Tags:          append([]string{"pi", "session", "fallback"}, smeta.Tags...),
+		Metadata:      pqtype.NullRawMessage{RawMessage: metaBytes, Valid: true},
+	})
+	chunkCount, written, err = h.writeDocument(ctx, smeta, params.SourcePath, md, modTime, true, func(ctx context.Context, tx *sql.Tx) (func(), []uuid.UUID, error) {
+		ids, err := writeRawDocumentTx(ctx, tx, params, chunks)
+		return nil, ids, err
+	}, enqueuer)
+	if err == nil && written {
+		h.logger.Info().Str("session", smeta.SessionID).Bool("fallback", true).Int("chunks", chunkCount).Msg("raw fallback persisted")
+	}
+	return chunkCount, written, err
+}
+
+// writeDocument runs apply in one transaction with everything that has to
+// change with it: the session's documents in other workspaces, the update time
+// and the queue of obsolete exports. With rawOnly it writes nothing when the
+// stored document is a summary.
+func (h *PiHarvester) writeDocument(
+	ctx context.Context,
+	smeta SummaryMeta,
+	sourcePath, content string,
+	modTime time.Time,
+	rawOnly bool,
+	apply func(context.Context, *sql.Tx) (func(), []uuid.UUID, error),
+	enqueuer ChunkEnqueuer,
+) (chunkCount int, written bool, err error) {
+	workspace := smeta.WorkspaceHash
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	owners, err := documentOwners(ctx, tx, sourcePath)
+	if err != nil {
+		return 0, false, err
+	}
+	owners[workspace] = true
+	if err := lockSessionExports(ctx, tx, smeta.SessionID, owners); err != nil {
+		return 0, false, err
+	}
+	if rawOnly {
+		var summary bool
+		err := tx.QueryRowContext(ctx, `SELECT content_hash <> '' AND COALESCE(metadata->>'fallback', '') <> 'true'
+			FROM documents WHERE source_path = $1 AND workspace_hash = $2 FOR UPDATE`, sourcePath, workspace).Scan(&summary)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, false, fmt.Errorf("lock stored session: %w", err)
+		}
+		if summary {
+			return 0, false, nil
+		}
+	}
+
+	tq := sqlc.New(tx)
+	var stale []staleExport
+	replaced, err := tq.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{SourcePath: sourcePath, WorkspaceHash: workspace})
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, false, fmt.Errorf("lookup replaced session: %w", err)
+	}
+	if err == nil && replaced.Content != content {
+		stale = append(stale, staleExport{meta: smeta, content: replaced.Content})
+	}
+
+	after, chunkIDs, err := apply(ctx, tx)
+	if err != nil {
+		return 0, false, err
+	}
+
+	// The session has one owner: drop what an earlier attribution left behind.
+	for owner := range owners {
+		if owner == workspace {
+			continue
+		}
+		doc, err := tq.GetDocumentBySourcePath(ctx, sqlc.GetDocumentBySourcePathParams{SourcePath: sourcePath, WorkspaceHash: owner})
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return 0, false, fmt.Errorf("lookup obsolete session: %w", err)
+		}
+		if _, err := tq.DeleteDocumentByIDAndWorkspace(ctx, sqlc.DeleteDocumentByIDAndWorkspaceParams{ID: doc.ID, WorkspaceHash: owner}); err != nil {
+			return 0, false, fmt.Errorf("remove obsolete session: %w", err)
+		}
+		meta := smeta
+		meta.WorkspaceHash = owner
+		stale = append(stale, staleExport{meta: meta, content: doc.Content})
+	}
+
+	// A session harvested late must not rank as new.
+	if _, err := tx.ExecContext(ctx, `UPDATE documents SET updated_at = LEAST($1, now()) WHERE source_path = $2 AND workspace_hash = $3`, modTime, sourcePath, workspace); err != nil {
+		return 0, false, fmt.Errorf("set session update time: %w", err)
+	}
+	if err := queueStaleExports(ctx, tx, h.exportCleanup, stale); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, fmt.Errorf("commit: %w", err)
+	}
+
+	removeStaleExports(ctx, h.exportCleanup, h.summarizer, stale)
+	if after != nil {
+		after()
+	}
+	if enqueuer != nil {
+		for _, id := range chunkIDs {
+			enqueuer.Enqueue(id)
+		}
+	}
+	return len(chunkIDs), true, nil
+}
+
+// documentOwners lists the workspaces that hold a document at sourcePath.
+func documentOwners(ctx context.Context, tx *sql.Tx, sourcePath string) (map[string]bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT workspace_hash FROM documents WHERE source_path = $1`, sourcePath)
+	if err != nil {
+		return nil, fmt.Errorf("list session owners: %w", err)
+	}
+	defer rows.Close()
+	owners := make(map[string]bool)
+	for rows.Next() {
+		var owner string
+		if err := rows.Scan(&owner); err != nil {
+			return nil, fmt.Errorf("scan session owner: %w", err)
+		}
+		owners[owner] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list session owners: %w", err)
+	}
+	return owners, nil
 }
 
 // piSourcePath returns the canonical source path for a Pi session document,

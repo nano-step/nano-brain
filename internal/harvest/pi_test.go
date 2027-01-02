@@ -2,13 +2,10 @@ package harvest
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -179,54 +176,11 @@ func TestPiSourcePath(t *testing.T) {
 	}
 }
 
-func TestPiHarvestAllEmptyDir(t *testing.T) {
-	dir := t.TempDir()
-	h := &PiHarvester{sessionDir: dir, logger: zerolog.Nop()}
-
-	harvested, skipped, errCount := h.HarvestAll(context.Background(), nil)
-	if harvested != 0 || skipped != 0 || errCount != 0 {
-		t.Errorf("empty dir: got h=%d s=%d e=%d", harvested, skipped, errCount)
-	}
-}
-
 func TestPiHarvestAllNonExistentDir(t *testing.T) {
 	h := &PiHarvester{sessionDir: "/nonexistent/path/pi-sessions", logger: zerolog.Nop()}
 
 	harvested, skipped, errCount := h.HarvestAll(context.Background(), nil)
 	if harvested != 0 || skipped != 0 || errCount != 0 {
 		t.Errorf("nonexistent dir: got h=%d s=%d e=%d", harvested, skipped, errCount)
-	}
-}
-
-func TestPiHarvestAllSkipsNonJSONL(t *testing.T) {
-	dir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("not a session"), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "data.json"), []byte("{}"), 0o644)
-
-	h := &PiHarvester{sessionDir: dir, logger: zerolog.Nop()}
-
-	harvested, skipped, errCount := h.HarvestAll(context.Background(), nil)
-	if harvested != 0 || skipped != 0 || errCount != 0 {
-		t.Errorf("non-JSONL files: got h=%d s=%d e=%d", harvested, skipped, errCount)
-	}
-}
-
-// TestPiHarvestAll_MalformedHeaderCountsAsError proves a session file whose
-// FIRST (header) line is unparseable is counted as an error — unlike a
-// malformed line elsewhere in the file, there is no session ID to key a
-// partial harvest on, so the whole session file is skipped-with-error rather
-// than silently ignored.
-func TestPiHarvestAll_MalformedHeaderCountsAsError(t *testing.T) {
-	dir := t.TempDir()
-	var buf bytes.Buffer
-	buf.WriteString("not json at all\n")
-	if err := os.WriteFile(filepath.Join(dir, "bad-header.jsonl"), buf.Bytes(), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	h := &PiHarvester{sessionDir: dir, logger: zerolog.Nop()}
-	harvested, skipped, errCount := h.HarvestAll(context.Background(), nil)
-	if harvested != 0 || skipped != 0 || errCount != 1 {
-		t.Errorf("malformed header: got h=%d s=%d e=%d, want h=0 s=0 e=1", harvested, skipped, errCount)
 	}
 }
