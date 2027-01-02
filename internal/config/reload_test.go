@@ -358,3 +358,24 @@ func TestReloadNilBaselineFallsBackToCurrent(t *testing.T) {
 		t.Errorf("expected server.host in requires_restart, got %v", result.RequiresRestart)
 	}
 }
+
+func TestReloadReportsSessionHarvesterSwitches(t *testing.T) {
+	path := writeYAML(t, t.TempDir(), `harvester:
+  pi:
+    enabled: true
+  omp:
+    enabled: true
+  codex:
+    enabled: true
+`)
+	startup := validDefaults()
+	_, result, err := Reload(path, startup, startup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"harvester.pi.enabled", "harvester.omp.enabled", "harvester.codex.enabled"} {
+		if !inList(result.RequiresRestart, key) {
+			t.Errorf("requires_restart = %v, want %s", result.RequiresRestart, key)
+		}
+	}
+}

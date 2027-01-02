@@ -154,8 +154,8 @@ func sourceFromTags(tags []string) string {
 		if t == "opencode" {
 			return "opencode"
 		}
-		if t == "pi" {
-			return "pi"
+		if t == "pi" || t == "omp" || t == "codex" {
+			return t
 		}
 	}
 	return "opencode"

@@ -47,7 +47,7 @@ type ClaudeCodeHarvester struct {
 	workspacePath        string
 	failClosedWithoutCwd bool
 	attributor           *cwdAttributor
-	processed            *claudeProcessedFiles
+	processed            *processedFiles
 	superseded           map[string]bool // files that lose to a longer copy of their session
 	chunkBudget          *int            // chunks this cycle may still insert; nil means no limit
 	summarizer           SessionSummarizer
@@ -103,7 +103,7 @@ func NewClaudeCodeHarvesterWithWorkspacePath(db *sql.DB, logger zerolog.Logger, 
 // withAttribution lets a path-bound harvester attribute transcript cwds to any
 // of the registered workspaces, not only its own, and remember transcripts it
 // has fully processed so unchanged files are not re-parsed every cycle.
-func (h *ClaudeCodeHarvester) withAttribution(attributor *cwdAttributor, processed *claudeProcessedFiles) *ClaudeCodeHarvester {
+func (h *ClaudeCodeHarvester) withAttribution(attributor *cwdAttributor, processed *processedFiles) *ClaudeCodeHarvester {
 	h.attributor = attributor
 	h.processed = processed
 	return h
@@ -265,8 +265,8 @@ func (h *ClaudeCodeHarvester) harvestClaudeTranscript(ctx context.Context, sessi
 	// A subagent is remembered under its own stamp, or under both stamps when
 	// its parent had a say in the outcome.
 	source := claudeSourceOf(sessionFile)
-	stamp := claudeFileStamp(sessionFile)
-	stampWithParent := stamp + "/" + claudeFileStamp(parentFile)
+	stamp := fileStamp(sessionFile)
+	stampWithParent := stamp + "/" + fileStamp(parentFile)
 	if h.workspacePath != "" {
 		owners, ok := h.processed.unchanged(sessionFile, stamp)
 		if !ok && parentFile != "" {
@@ -687,7 +687,7 @@ func (h *ClaudeCodeHarvester) cwdOwners() *cwdAttributor {
 	if h.attributor != nil {
 		return h.attributor
 	}
-	return newCwdAttributor([]claudeWorkspaceRef{{hash: h.workspace, path: h.workspacePath}})
+	return newCwdAttributor([]workspaceRef{{hash: h.workspace, path: h.workspacePath}})
 }
 
 // planOwners decides which workspaces get which records of a transcript.

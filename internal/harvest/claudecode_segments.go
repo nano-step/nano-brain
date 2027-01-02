@@ -20,8 +20,8 @@ import (
 // `cd`, so two records per side cover the turn that straddles the move.
 const claudeBoundaryRecords = 2
 
-// claudeWorkspaceRef is a registered workspace root a cwd can attribute to.
-type claudeWorkspaceRef struct {
+// workspaceRef is a registered workspace root a cwd can attribute to.
+type workspaceRef struct {
 	hash string
 	path string
 }
@@ -35,12 +35,12 @@ type cwdAttributor struct {
 	// roots indexes workspaces by their case-folded canonical root, so an
 	// ancestor is looked up directly instead of compared against every
 	// registered workspace.
-	roots map[string][]claudeWorkspaceRef
+	roots map[string][]workspaceRef
 	cache map[string]string
 }
 
-func newCwdAttributor(workspaces []claudeWorkspaceRef) *cwdAttributor {
-	a := &cwdAttributor{roots: make(map[string][]claudeWorkspaceRef), cache: make(map[string]string)}
+func newCwdAttributor(workspaces []workspaceRef) *cwdAttributor {
+	a := &cwdAttributor{roots: make(map[string][]workspaceRef), cache: make(map[string]string)}
 	for _, ws := range workspaces {
 		resolved := resolveFilesystemPath(ws.path)
 		if !filepath.IsAbs(resolved) {
@@ -127,34 +127,34 @@ func (a *cwdAttributor) resolve(resolved string) string {
 	}
 }
 
-// claudeProcessedFiles remembers transcripts a path-bound harvest has fully
+// processedFiles remembers transcripts a path-bound harvest has fully
 // processed, keyed by path with a size and mtime stamp, so the next cycle does
 // not re-parse them. It lives as long as the discovery harvester; a restart
 // re-parses once. The remembered set is valid only for one set of registered
 // workspaces (reset clears it when that set changes), because a new workspace
 // can own records an earlier cycle had to drop. A nil receiver remembers
 // nothing.
-type claudeProcessedFiles struct {
+type processedFiles struct {
 	mu          sync.Mutex
 	fingerprint string
-	entries     map[string]claudeProcessedEntry
+	entries     map[string]processedEntry
 }
 
-// claudeProcessedEntry is the file stamp plus the workspaces the transcript
+// processedEntry is the file stamp plus the workspaces the transcript
 // was persisted to, so a skip can first confirm those documents still exist
 // (a workspace reset deletes them without touching the transcript).
-type claudeProcessedEntry struct {
+type processedEntry struct {
 	stamp  string
 	owners []string
 }
 
-func newClaudeProcessedFiles() *claudeProcessedFiles {
-	return &claudeProcessedFiles{entries: make(map[string]claudeProcessedEntry)}
+func newProcessedFiles() *processedFiles {
+	return &processedFiles{entries: make(map[string]processedEntry)}
 }
 
-// claudeFileStamp is taken before a transcript is parsed, so records appended
+// fileStamp is taken before a transcript is parsed, so records appended
 // while it is being processed change the stamp and are picked up next cycle.
-func claudeFileStamp(path string) string {
+func fileStamp(path string) string {
 	info, err := os.Stat(path)
 	if err != nil {
 		return ""
@@ -164,7 +164,7 @@ func claudeFileStamp(path string) string {
 
 // reset forgets every remembered transcript unless fingerprint is the one the
 // remembered set was built under.
-func (p *claudeProcessedFiles) reset(fingerprint string) {
+func (p *processedFiles) reset(fingerprint string) {
 	if p == nil {
 		return
 	}
@@ -172,13 +172,13 @@ func (p *claudeProcessedFiles) reset(fingerprint string) {
 	defer p.mu.Unlock()
 	if p.fingerprint != fingerprint {
 		p.fingerprint = fingerprint
-		p.entries = make(map[string]claudeProcessedEntry)
+		p.entries = make(map[string]processedEntry)
 	}
 }
 
 // unchanged reports the owners a transcript was persisted to when its stamp
 // still matches the remembered one.
-func (p *claudeProcessedFiles) unchanged(path, stamp string) ([]string, bool) {
+func (p *processedFiles) unchanged(path, stamp string) ([]string, bool) {
 	if p == nil || stamp == "" {
 		return nil, false
 	}
@@ -188,17 +188,17 @@ func (p *claudeProcessedFiles) unchanged(path, stamp string) ([]string, bool) {
 	return e.owners, ok && e.stamp == stamp
 }
 
-func (p *claudeProcessedFiles) record(path, stamp string, owners []string) {
+func (p *processedFiles) record(path, stamp string, owners []string) {
 	if p == nil || stamp == "" {
 		return
 	}
 	p.mu.Lock()
-	p.entries[path] = claudeProcessedEntry{stamp: stamp, owners: owners}
+	p.entries[path] = processedEntry{stamp: stamp, owners: owners}
 	p.mu.Unlock()
 }
 
 // registeredFingerprint identifies a set of registered workspaces.
-func registeredFingerprint(workspaces []claudeWorkspaceRef) string {
+func registeredFingerprint(workspaces []workspaceRef) string {
 	lines := make([]string, 0, len(workspaces))
 	for _, ws := range workspaces {
 		lines = append(lines, ws.hash+"\x00"+ws.path)

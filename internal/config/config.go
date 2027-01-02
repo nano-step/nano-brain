@@ -116,6 +116,8 @@ type HarvesterConfig struct {
 	OpenCode   OpenCodeHarvesterConfig   `koanf:"opencode" json:"opencode"`
 	ClaudeCode ClaudeCodeHarvesterConfig `koanf:"claudecode" json:"claudecode"`
 	Pi         PiHarvesterConfig         `koanf:"pi" json:"pi"`
+	Omp        AgentHarvesterConfig      `koanf:"omp" json:"omp"`
+	Codex      AgentHarvesterConfig      `koanf:"codex" json:"codex"`
 }
 
 // OpenCodeHarvesterConfig holds OpenCode harvester configuration.
@@ -198,6 +200,12 @@ func (c ClaudeCodeHarvesterConfig) SessionDirsResolved() []string {
 type PiHarvesterConfig struct {
 	Enabled    bool   `koanf:"enabled" json:"enabled"`
 	SessionDir string `koanf:"session_dir" json:"session_dir"`
+}
+
+// AgentHarvesterConfig switches on a session harvester whose folder is fixed:
+// ~/.omp/agent/sessions for omp, $CODEX_HOME or ~/.codex for codex.
+type AgentHarvesterConfig struct {
+	Enabled bool `koanf:"enabled" json:"enabled"`
 }
 
 // IntervalsConfig holds interval configuration.

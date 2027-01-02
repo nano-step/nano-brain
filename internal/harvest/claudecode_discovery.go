@@ -23,15 +23,16 @@ type ClaudeCodeDiscoveryHarvester struct {
 	resolveBaseDir func() []string
 	summarizer     SessionSummarizer
 	exportCleanup  exportCleanup
-	processed      *claudeProcessedFiles
+	processed      *processedFiles
 	chunksPerCycle int
 }
 
-// claudeChunksPerCycle paces the catch-up after an upgrade or a long pause.
+// defaultChunksPerCycle paces the catch-up after an upgrade or a long pause.
 // Once a cycle has inserted this many chunks, sessions that are already stored
 // wait for the next one, so the backlog does not hold the harvest loop or bury
-// fresh chunks in the embedding queue. Sessions not stored yet never wait.
-const claudeChunksPerCycle = 2000
+// fresh chunks in the embedding queue. For Claude, sessions not stored yet never
+// wait; the session-file harvesters leave every remaining file.
+const defaultChunksPerCycle = 2000
 
 func (h *ClaudeCodeDiscoveryHarvester) WithExportCleanup(cleanup exportCleanup) *ClaudeCodeDiscoveryHarvester {
 	h.exportCleanup = cleanup
@@ -46,8 +47,8 @@ func NewClaudeCodeDiscoveryHarvester(db *sql.DB, logger zerolog.Logger, resolveB
 		db:             db,
 		logger:         logger.With().Str("component", "claudecode-discovery-harvester").Logger(),
 		resolveBaseDir: resolveBaseDirs,
-		processed:      newClaudeProcessedFiles(),
-		chunksPerCycle: claudeChunksPerCycle,
+		processed:      newProcessedFiles(),
+		chunksPerCycle: defaultChunksPerCycle,
 	}
 }
 
@@ -74,9 +75,9 @@ func (h *ClaudeCodeDiscoveryHarvester) HarvestAll(ctx context.Context, enqueuer 
 		return 0, 0, 0
 	}
 	sort.Slice(workspaces, func(i, j int) bool { return workspaces[i].Path < workspaces[j].Path })
-	registered := make([]claudeWorkspaceRef, 0, len(workspaces))
+	registered := make([]workspaceRef, 0, len(workspaces))
 	for _, ws := range workspaces {
-		registered = append(registered, claudeWorkspaceRef{hash: ws.Hash, path: ws.Path})
+		registered = append(registered, workspaceRef{hash: ws.Hash, path: ws.Path})
 	}
 	attributor := newCwdAttributor(registered)
 	h.processed.reset(registeredFingerprint(registered))

@@ -70,7 +70,7 @@ func TestCwdAttributorOwnerOf(t *testing.T) {
 	outside := filepath.Join(root, "gamma")
 	mkdirs(t, aSub, aNestedSub, b, outside)
 
-	attr := newCwdAttributor([]claudeWorkspaceRef{
+	attr := newCwdAttributor([]workspaceRef{
 		{hash: "A", path: a},
 		{hash: "A-inner", path: aNested},
 		{hash: "B", path: b},
@@ -109,7 +109,7 @@ func TestCwdAttributorDuplicateRootsAreAmbiguous(t *testing.T) {
 	if err := os.Symlink(a, link); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	attr := newCwdAttributor([]claudeWorkspaceRef{{hash: "one", path: a}, {hash: "two", path: link}})
+	attr := newCwdAttributor([]workspaceRef{{hash: "one", path: a}, {hash: "two", path: link}})
 	if got := attr.ownerOf(filepath.Join(a, "pkg")); got != "" {
 		t.Fatalf("two workspaces at one physical root: owner = %q, want none", got)
 	}
@@ -125,11 +125,11 @@ func TestCwdAttributorSymlinkedRoot(t *testing.T) {
 	}
 	// Workspace registered through the symlink, transcript recorded through
 	// the real path and vice versa.
-	viaLink := newCwdAttributor([]claudeWorkspaceRef{{hash: "W", path: link}})
+	viaLink := newCwdAttributor([]workspaceRef{{hash: "W", path: link}})
 	if got := viaLink.ownerOf(filepath.Join(real, "pkg")); got != "W" {
 		t.Fatalf("real cwd under symlinked root: owner = %q, want W", got)
 	}
-	viaReal := newCwdAttributor([]claudeWorkspaceRef{{hash: "W", path: real}})
+	viaReal := newCwdAttributor([]workspaceRef{{hash: "W", path: real}})
 	if got := viaReal.ownerOf(filepath.Join(link, "pkg")); got != "W" {
 		t.Fatalf("symlinked cwd under real root: owner = %q, want W", got)
 	}
@@ -143,7 +143,7 @@ func TestCwdAttributorCaseVariantOnCaseInsensitiveVolume(t *testing.T) {
 	if _, err := os.Stat(upper); err != nil {
 		t.Skip("filesystem is case-sensitive")
 	}
-	attr := newCwdAttributor([]claudeWorkspaceRef{{hash: "W", path: lower}})
+	attr := newCwdAttributor([]workspaceRef{{hash: "W", path: lower}})
 	if got := attr.ownerOf(filepath.Join(upper, "pkg")); got != "W" {
 		t.Fatalf("case-variant cwd: owner = %q, want W", got)
 	}
@@ -172,7 +172,7 @@ func TestCwdAttributorUnicodeSpellingsOfOneDirectory(t *testing.T) {
 	if !sameDir {
 		t.Skip("filesystem keeps NFC and NFD spellings apart; see TestCwdAttributorNFCAndNFDDirectoriesAreDistinct")
 	}
-	attr := newCwdAttributor([]claudeWorkspaceRef{{hash: "W", path: nfc}})
+	attr := newCwdAttributor([]workspaceRef{{hash: "W", path: nfc}})
 	if got := attr.ownerOf(filepath.Join(nfd, "pkg")); got != "W" {
 		t.Fatalf("NFD cwd under NFC root: owner = %q, want W", got)
 	}
@@ -186,21 +186,21 @@ func TestCwdAttributorNFCAndNFDDirectoriesAreDistinct(t *testing.T) {
 	if sameDir {
 		t.Skip("filesystem folds NFC and NFD spellings into one directory (macOS APFS); runs on Linux CI")
 	}
-	attr := newCwdAttributor([]claudeWorkspaceRef{{hash: "W", path: nfc}})
+	attr := newCwdAttributor([]workspaceRef{{hash: "W", path: nfc}})
 	if got := attr.ownerOf(filepath.Join(nfd, "pkg")); got != "" {
 		t.Fatalf("missing NFD cwd attributed to NFC workspace: owner = %q, want none", got)
 	}
 	// The attributor caches answers by cwd, so the existing-directory direction
 	// needs a fresh one built after the directory exists.
 	mkdirs(t, filepath.Join(nfd, "pkg"))
-	attr = newCwdAttributor([]claudeWorkspaceRef{{hash: "W", path: nfc}})
+	attr = newCwdAttributor([]workspaceRef{{hash: "W", path: nfc}})
 	if got := attr.ownerOf(filepath.Join(nfd, "pkg")); got != "" {
 		t.Fatalf("existing, distinct NFD directory attributed to NFC workspace: owner = %q, want none", got)
 	}
 	if got := attr.ownerOf(filepath.Join(nfc, "pkg")); got != "W" {
 		t.Fatalf("NFC cwd under NFC root: owner = %q, want W", got)
 	}
-	reverse := newCwdAttributor([]claudeWorkspaceRef{{hash: "D", path: nfd}})
+	reverse := newCwdAttributor([]workspaceRef{{hash: "D", path: nfd}})
 	if got := reverse.ownerOf(filepath.Join(nfc, "pkg")); got != "" {
 		t.Fatalf("NFC directory attributed to NFD workspace: owner = %q, want none", got)
 	}
@@ -214,7 +214,7 @@ func twoWorkspaces(t *testing.T) (attr *cwdAttributor, a, aSub, b, outside strin
 	b = filepath.Join(root, "beta")
 	outside = filepath.Join(root, "gamma")
 	mkdirs(t, aSub, b, outside)
-	return newCwdAttributor([]claudeWorkspaceRef{{hash: "A", path: a}, {hash: "B", path: b}}), a, aSub, b, outside
+	return newCwdAttributor([]workspaceRef{{hash: "A", path: a}, {hash: "B", path: b}}), a, aSub, b, outside
 }
 
 func TestPlanClaudeOwnersSingleCwdIsKeptWhole(t *testing.T) {
@@ -382,14 +382,14 @@ func TestPlanClaudeOwnersTinySegmentBetweenBoundariesIsDropped(t *testing.T) {
 }
 
 func TestClaudeProcessedFiles(t *testing.T) {
-	var nilCache *claudeProcessedFiles
+	var nilCache *processedFiles
 	nilCache.record("f", "1/1", nil)
 	nilCache.reset("fp")
 	if _, ok := nilCache.unchanged("f", "1/1"); ok {
 		t.Fatal("nil cache must remember nothing")
 	}
 
-	p := newClaudeProcessedFiles()
+	p := newProcessedFiles()
 	p.reset("set-1")
 	if _, ok := p.unchanged("f", "1/1"); ok {
 		t.Fatal("unknown file reported unchanged")
@@ -422,15 +422,15 @@ func TestCwdAttributorDeletedDirBehindSymlinkFollowsTheLink(t *testing.T) {
 	if err := os.Symlink(bSub, filepath.Join(a, "link")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	attr := newCwdAttributor([]claudeWorkspaceRef{{hash: "A", path: a}, {hash: "B", path: filepath.Join(root, "beta")}})
+	attr := newCwdAttributor([]workspaceRef{{hash: "A", path: a}, {hash: "B", path: filepath.Join(root, "beta")}})
 	if got := attr.ownerOf(filepath.Join(a, "link", "gone", "dir")); got != "B" {
 		t.Fatalf("deleted dir behind a link into beta: owner = %q, want B", got)
 	}
 }
 
 func TestRegisteredFingerprint(t *testing.T) {
-	ab := []claudeWorkspaceRef{{hash: "a", path: "/p/a"}, {hash: "b", path: "/p/b"}}
-	ba := []claudeWorkspaceRef{{hash: "b", path: "/p/b"}, {hash: "a", path: "/p/a"}}
+	ab := []workspaceRef{{hash: "a", path: "/p/a"}, {hash: "b", path: "/p/b"}}
+	ba := []workspaceRef{{hash: "b", path: "/p/b"}, {hash: "a", path: "/p/a"}}
 	if registeredFingerprint(ab) != registeredFingerprint(ba) {
 		t.Fatal("fingerprint must not depend on order")
 	}

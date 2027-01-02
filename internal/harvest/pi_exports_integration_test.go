@@ -78,7 +78,7 @@ func (e *piEnv) session(cwd string, texts ...string) {
 	}
 }
 
-func (e *piEnv) harvest(h *harvest.PiHarvester) {
+func (e *piEnv) harvest(h *harvest.SessionFileHarvester) {
 	e.t.Helper()
 	if _, _, errCount := h.HarvestAll(context.Background(), nil); errCount != 0 {
 		e.t.Fatalf("harvest errors = %d", errCount)

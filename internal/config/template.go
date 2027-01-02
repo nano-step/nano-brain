@@ -121,6 +121,10 @@ harvester:
   pi:
     enabled: false
     session_dir: ""
+  omp:
+    enabled: false  # reads ~/.omp/agent/sessions
+  codex:
+    enabled: false  # reads $CODEX_HOME or ~/.codex
 
 intervals:
   # How often (seconds) to poll harvester sources for new sessions.

@@ -146,7 +146,7 @@ func registerPiWorkspace(t *testing.T, q *sqlc.Queries, dir string) string {
 	return hash
 }
 
-func wantCycle(t *testing.T, h *PiHarvester, harvested, skipped, errCount int) {
+func wantCycle(t *testing.T, h *SessionFileHarvester, harvested, skipped, errCount int) {
 	t.Helper()
 	gotH, gotS, gotE := h.HarvestAll(context.Background(), nil)
 	if gotH != harvested || gotS != skipped || gotE != errCount {

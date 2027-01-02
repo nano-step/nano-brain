@@ -177,7 +177,7 @@ func TestPiSourcePath(t *testing.T) {
 }
 
 func TestPiHarvestAllNonExistentDir(t *testing.T) {
-	h := &PiHarvester{sessionDir: "/nonexistent/path/pi-sessions", logger: zerolog.Nop()}
+	h := NewPiHarvester(nil, zerolog.Nop(), "/nonexistent/path/pi-sessions")
 
 	harvested, skipped, errCount := h.HarvestAll(context.Background(), nil)
 	if harvested != 0 || skipped != 0 || errCount != 0 {
