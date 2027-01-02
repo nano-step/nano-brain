@@ -717,17 +717,13 @@ func startServer(configPath string) {
 			}
 		}
 
-		if ph := initPiHarvester(cfg.Harvester.Pi, db, logger); ph != nil {
-			ph.WithExportCleanup(exportCleanup)
+		for _, sh := range initSessionHarvesters(cfg.Harvester, db, logger) {
+			sh.WithExportCleanup(exportCleanup)
 			if hr == nil {
-				hr = harvest.NewRunner(ph, eq, interval, logger)
+				hr = harvest.NewRunner(sh, eq, interval, logger)
 			} else {
-				hr.AddHarvester(ph)
+				hr.AddHarvester(sh)
 			}
-			logger.Info().
-				Str("session_dir", cfg.Harvester.Pi.SessionDir).
-				Dur("interval", interval).
-				Msg("pi session harvester started")
 		}
 
 		if hr != nil {

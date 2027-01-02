@@ -47,6 +47,8 @@ func getDefaults() *Config {
 				Enabled:    false,
 				SessionDir: "",
 			},
+			Omp:   AgentHarvesterConfig{Enabled: false},
+			Codex: AgentHarvesterConfig{Enabled: false},
 		},
 		Intervals: IntervalsConfig{
 			SessionPoll: 120,

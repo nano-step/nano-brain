@@ -96,27 +96,29 @@ func longContent(chars int) string {
 // must have long results compacted the same way a Claude Code transcript
 // would. Before this dispatch case existed, SourcePi fell into pipeline.go's
 // `default` branch and was run through StripOpenCode instead.
-func TestPipeline_Summarize_PiSourceUsesStripClaude(t *testing.T) {
+func TestPipeline_Summarize_SessionSourcesUseStripClaude(t *testing.T) {
 	longOutput := strings.Repeat("output line with various content data\n", 8)
 	content := "## assistant (2026-05-26T10:00:00Z)\n\nResult: " + longOutput + "\n## human (2026-05-26T10:01:00Z)\n\nok\n"
 
-	llm := &fakeLLM{}
-	p := newTestPipeline(llm, nil, 1)
-	meta := baseMeta()
-	meta.Source = SourcePi
+	for _, source := range []Source{SourcePi, SourceOmp, SourceCodex} {
+		llm := &fakeLLM{}
+		p := newTestPipeline(llm, nil, 1)
+		meta := baseMeta()
+		meta.Source = source
 
-	if _, err := p.Summarize(context.Background(), content, meta); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if llm.callCount() == 0 {
-		t.Fatal("expected at least one LLM call")
-	}
-	got := llm.calls[0].user
-	if strings.Contains(got, "output line with various") {
-		t.Errorf("SourcePi content should be stripped via StripClaude (long Result body compacted), got:\n%s", got)
-	}
-	if !strings.Contains(got, "Result: [") {
-		t.Errorf("expected StripClaude's 'Result: [N lines]' placeholder for SourcePi, got:\n%s", got)
+		if _, err := p.Summarize(context.Background(), content, meta); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if llm.callCount() == 0 {
+			t.Fatal("expected at least one LLM call")
+		}
+		got := llm.calls[0].user
+		if strings.Contains(got, "output line with various") {
+			t.Errorf("%s content should be stripped via StripClaude (long Result body compacted), got:\n%s", source, got)
+		}
+		if !strings.Contains(got, "Result: [") {
+			t.Errorf("expected StripClaude's 'Result: [N lines]' placeholder for %s, got:\n%s", source, got)
+		}
 	}
 }
 

@@ -319,7 +319,7 @@ func TestClaudeOversizedLineIsABoundary(t *testing.T) {
 	f.assertContent("alpha", "ses_huge", []string{"head-q0", "head-a2"}, []string{"unknown", "tail", "head-q3"})
 	f.assertContent("beta", "ses_huge", []string{"tail-a3"}, []string{"unknown", "head"})
 	path := filepath.Join(f.leafDir, "ses_huge.jsonl")
-	if _, ok := f.h.processed.unchanged(path, claudeFileStamp(path)); !ok {
+	if _, ok := f.h.processed.unchanged(path, fileStamp(path)); !ok {
 		t.Fatal("the transcript must be remembered until it changes")
 	}
 }
@@ -376,7 +376,7 @@ func TestClaudeLongestCopyWins(t *testing.T) {
 			check()
 			f.auditWrites()
 			f.harvestOK()
-			f.h.processed = newClaudeProcessedFiles() // a restart
+			f.h.processed = newProcessedFiles() // a restart
 			f.harvestOK()
 			if got := f.writes(); len(got) != 0 {
 				t.Fatalf("unchanged copies caused writes: %v", got)
@@ -440,7 +440,7 @@ func TestClaudeLosingTheLongerCopyKeepsItsDocuments(t *testing.T) {
 						t.Cleanup(func() { _ = os.Chmod(longLeaf, 0o755) })
 					}
 					if restart {
-						f.h.processed = newClaudeProcessedFiles()
+						f.h.processed = newProcessedFiles()
 					}
 					f.harvest()
 					f.harvest()

@@ -120,7 +120,7 @@ func TestClaudeSubagentMalformedParentDropsAndRetries(t *testing.T) {
 		t.Fatal("missing unattributed drop count")
 	}
 	childPath := filepath.Join(f.leafDir, "parent", "subagents", "agent-unknown.jsonl")
-	stamp := claudeFileStamp(childPath) + "/" + claudeFileStamp(parentPath)
+	stamp := fileStamp(childPath) + "/" + fileStamp(parentPath)
 	if _, ok := f.h.processed.unchanged(childPath, stamp); !ok {
 		t.Fatal("an unreadable parent must not be read again until a file changes")
 	}

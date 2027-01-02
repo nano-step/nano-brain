@@ -73,6 +73,9 @@ func Reload(configPath string, current, restartBaseline *Config) (*Config, *Relo
 		{"harvester.claudecode.enabled", false, newCfg.Harvester.ClaudeCode.Enabled != restartBaseline.Harvester.ClaudeCode.Enabled},
 		{"harvester.claudecode.session_dir", false, newCfg.Harvester.ClaudeCode.SessionDir != restartBaseline.Harvester.ClaudeCode.SessionDir},
 		{"harvester.claudecode.session_dirs", false, !slices.Equal(newCfg.Harvester.ClaudeCode.SessionDirs, restartBaseline.Harvester.ClaudeCode.SessionDirs)},
+		{"harvester.pi.enabled", false, newCfg.Harvester.Pi.Enabled != restartBaseline.Harvester.Pi.Enabled},
+		{"harvester.omp.enabled", false, newCfg.Harvester.Omp.Enabled != restartBaseline.Harvester.Omp.Enabled},
+		{"harvester.codex.enabled", false, newCfg.Harvester.Codex.Enabled != restartBaseline.Harvester.Codex.Enabled},
 	}
 
 	for _, f := range fields {

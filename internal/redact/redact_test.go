@@ -21,6 +21,7 @@ func TestScrub_LeavesNormalTextUnchanged(t *testing.T) {
 		`token: "bearer" is too short to redact`,
 		`tokens = [1, 2, 3] is a list not a secret`,
 		`{"max_tokens": 100} short values stay`,
+		`{\"token\": \"abc\", \"model\": \"a long model name\"}`,
 		"Authorization: Basic dXNlcjpwYXNz", // basic-auth-ish but not covered shapes
 	}
 	for _, in := range cases {
@@ -200,6 +201,36 @@ func TestScrub_RedactsKnownShapes(t *testing.T) {
 			"secret passphrase",
 		},
 		{
+			"escaped json password",
+			"{\"cmd\":\"x = {\\\"password\\\": \\\"my long secret\\\"}\"}",
+			"[REDACTED]",
+			"my long secret",
+		},
+		{
+			"github token after an escaped newline",
+			"cat x\\nghp_16C7e42F292c6912E7710c838347Ae178B4a",
+			"[REDACTED:github-token]",
+			"ghp_16C7e42F292c6912E7710c838347Ae178B4a",
+		},
+		{
+			"github fine-grained pat after an escaped newline",
+			"cat x\\ngithub_pat_11ABCDEFG0A1B2c3d4E5F6_aBcDeFgHiJkLmNoPqRsTuVwXyZ",
+			"[REDACTED:github-token]",
+			"github_pat_11ABCDEFG0A1B2c3d4E5F6",
+		},
+		{
+			"gitlab token after an escaped tab",
+			"cat x\\tglpat-abcdefghijklmnop",
+			"[REDACTED:api-key]",
+			"glpat-abcdefghijklmnop",
+		},
+		{
+			"slack token after an escaped newline",
+			"cat x\\nxoxb-123456789012-abcdefghijkl",
+			"[REDACTED:slack-token]",
+			"xoxb-123456789012",
+		},
+		{
 			"quoted json token value",
 			`"access_token": "ya29.a0AfH6SMBxabcdef123456"`,
 			"[REDACTED]",
@@ -216,6 +247,31 @@ func TestScrub_RedactsKnownShapes(t *testing.T) {
 				t.Errorf("expected marker %q in output: %q", tc.marker, out)
 			}
 		})
+	}
+}
+
+// \b doesn't match between an escape such as \n and the token after it.
+func TestScrub_SecretsAfterAnEscape(t *testing.T) {
+	for _, secret := range []string{
+		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmN",
+		"AKIAIOSFODNN7EXAMPLE",
+		"sk-proj-AbCdEfGhIjKlMnOp",
+		"sk_live_51MAbCdEfGhIjKl",
+		"hf_abcdefghij1234567890klmnop",
+		"xai-abcdefghij1234567890",
+		"npm_0123456789abcdefghijklmnopqrstuvwx",
+		"pypi-abcdefghij1234567890",
+		"xapp-1-abcdefghijklmnop",
+		"AIzaSyD4iE2xVSpkLLOXoyq2uewu85bXaKlI2eY",
+	} {
+		for _, escape := range []string{"\\n", "\\r", "\\t"} {
+			if out := Scrub("cat x" + escape + secret); strings.Contains(out, secret) {
+				t.Errorf("secret still present in output: %q", out)
+			}
+		}
+	}
+	if out := Scrub(`password=\'my long phrase\'`); strings.Contains(out, "my long phrase") {
+		t.Errorf("secret still present in output: %q", out)
 	}
 }
 

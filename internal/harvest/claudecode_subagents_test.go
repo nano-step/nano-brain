@@ -48,7 +48,7 @@ func TestClaudeSubagentInheritedCwd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h := &ClaudeCodeHarvester{workspace: "a", workspacePath: a, attributor: newCwdAttributor([]claudeWorkspaceRef{{"a", a}, {"b", b}})}
+	h := &ClaudeCodeHarvester{workspace: "a", workspacePath: a, attributor: newCwdAttributor([]workspaceRef{{"a", a}, {"b", b}})}
 	parent := []claudeCodeMessage{}
 	for _, hour := range []int{10, 11} {
 		cwd := a
@@ -83,7 +83,7 @@ func TestClaudeSubagentParentTimestampEdgeCases(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h := &ClaudeCodeHarvester{workspace: "a", workspacePath: a, attributor: newCwdAttributor([]claudeWorkspaceRef{{"a", a}, {"b", b}})}
+	h := &ClaudeCodeHarvester{workspace: "a", workspacePath: a, attributor: newCwdAttributor([]workspaceRef{{"a", a}, {"b", b}})}
 	parent := []claudeCodeMessage{}
 	for i, cwd := range []string{a, a, a, a, b, b, b, b} {
 		minute := i

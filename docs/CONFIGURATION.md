@@ -191,6 +191,15 @@ Claude's encoded project directory names are lossy. nano-brain therefore uses th
 
 Each Pi session goes to the registered workspace that contains the directory recorded in the session file; sessions outside every workspace are skipped. While a session has no LLM summary, its stored text follows the file as it changes. Files in folders below a session folder are subagent runs and are never summarized. Each cycle takes the newest files first and stops after 2000 new chunks, so a large backlog takes several cycles. Symlinked folders are followed only directly under the sessions directory.
 
+### harvester.omp and harvester.codex
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `harvester.omp.enabled` | bool | `false` | Harvest omp sessions from `~/.omp/agent/sessions` |
+| `harvester.codex.enabled` | bool | `false` | Harvest Codex sessions from `$CODEX_HOME`, or `~/.codex` when unset |
+
+Both attribute, update and budget sessions the way `harvester.pi` does. Set both in the config file: the `NANO_BRAIN_` environment variables cannot reach these keys. For omp only the user, assistant and tool result messages are stored, and a tool result over 1000 characters keeps its two ends. For Codex, the `sessions` and `archived_sessions` folders are read and compressed `.jsonl.zst` files are ignored; a session already stored stays when Codex compresses or moves its file. Encrypted text is stored as `[encrypted]`, and a message between agents with an encrypted body is left out. Developer messages, reasoning and the injected `AGENTS.md` and environment blocks are left out, a tool output over 1000 characters keeps its two ends, and a forked session does not repeat the history copied from its parent.
+
 ---
 
 ## intervals
@@ -499,6 +508,10 @@ harvester:
   pi:
     enabled: false
     session_dir: ""
+  omp:
+    enabled: false
+  codex:
+    enabled: false
 
 intervals:
   session_poll: 120

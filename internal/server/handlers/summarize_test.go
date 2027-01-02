@@ -32,11 +32,11 @@ func (m *mockSummarizeSummarizer) SummarizeAndPersist(_ context.Context, _ strin
 }
 
 type mockSummarizeQuerier struct {
-	listDocs         []sqlc.ListSessionDocumentsByWorkspaceRow
-	listErr          error
-	capturedParams   sqlc.ListSessionDocumentsByWorkspaceParams
-	existingByPath   map[string]sqlc.DocumentView
-	getByPathErr     error
+	listDocs       []sqlc.ListSessionDocumentsByWorkspaceRow
+	listErr        error
+	capturedParams sqlc.ListSessionDocumentsByWorkspaceParams
+	existingByPath map[string]sqlc.DocumentView
+	getByPathErr   error
 }
 
 func (m *mockSummarizeQuerier) ListSessionDocumentsByWorkspace(_ context.Context, arg sqlc.ListSessionDocumentsByWorkspaceParams) ([]sqlc.ListSessionDocumentsByWorkspaceRow, error) {
@@ -243,27 +243,29 @@ func TestSummarize_SourceFilter_Claude(t *testing.T) {
 // be skipped as already-summarized. The correct behavior looks up
 // summary://pi/<id>, finds nothing, and calls the summarizer.
 func TestSummarize_PiTaggedDocument_CorrectDedupPath(t *testing.T) {
-	q := &mockSummarizeQuerier{
-		listDocs: []sqlc.ListSessionDocumentsByWorkspaceRow{
-			makeSumDoc("pi://sessions/ses-pi-001", []string{"pi"}),
-		},
-		existingByPath: map[string]sqlc.DocumentView{
-			"summary://opencode/ses-pi-001": existingDoc(uuid.New()),
-		},
-	}
-	sum := &mockSummarizeSummarizer{}
+	for _, source := range []string{"pi", "omp", "codex"} {
+		q := &mockSummarizeQuerier{
+			listDocs: []sqlc.ListSessionDocumentsByWorkspaceRow{
+				makeSumDoc(source+"://sessions/ses-pi-001", []string{source}),
+			},
+			existingByPath: map[string]sqlc.DocumentView{
+				"summary://opencode/ses-pi-001": existingDoc(uuid.New()),
+			},
+		}
+		sum := &mockSummarizeSummarizer{}
 
-	c, _ := newSummarizeCtx(t, http.MethodPost, `{"workspace":"ws1"}`, "ws1")
+		c, _ := newSummarizeCtx(t, http.MethodPost, `{"workspace":"ws1"}`, "ws1")
 
-	h := handlers.TriggerSummarize(func() handlers.SummarizeSummarizer { return sum }, q, zerolog.Nop())
-	if err := h(c); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if sum.called != 1 {
-		t.Fatalf("summarizer called %d times, want 1 (a regression to the opencode default would find the wrong-path stub and skip)", sum.called)
-	}
-	if sum.capturedMeta.Source != "pi" {
-		t.Errorf("meta.Source = %q, want %q", sum.capturedMeta.Source, "pi")
+		h := handlers.TriggerSummarize(func() handlers.SummarizeSummarizer { return sum }, q, zerolog.Nop())
+		if err := h(c); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if sum.called != 1 {
+			t.Fatalf("summarizer called %d times, want 1 (a regression to the opencode default would find the wrong-path stub and skip)", sum.called)
+		}
+		if sum.capturedMeta.Source != source {
+			t.Errorf("meta.Source = %q, want %q", sum.capturedMeta.Source, source)
+		}
 	}
 }
 
