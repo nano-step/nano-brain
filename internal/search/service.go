@@ -9,7 +9,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/google/uuid"
 	"github.com/nano-brain/nano-brain/internal/config"
 	"github.com/nano-brain/nano-brain/internal/embed"
 	"github.com/nano-brain/nano-brain/internal/search/preprocess"
@@ -73,14 +72,6 @@ type Embedder interface {
 	Dimension() int
 }
 
-type PageRankLoader interface {
-	LoadScores(ctx context.Context, workspace string) (map[string]float64, error)
-}
-
-type EntityQuerier interface {
-	GetChunkIDsByEntityNames(ctx context.Context, arg sqlc.GetChunkIDsByEntityNamesParams) ([]uuid.UUID, error)
-}
-
 // HyDEGenerator generates a hypothetical-document embedding text for a query.
 // Defined consumer-side so tests can substitute a fake without an HTTP round-trip;
 // *hyde.Generator satisfies this interface as-is.
@@ -89,16 +80,14 @@ type HyDEGenerator interface {
 }
 
 type SearchService struct {
-	queries        Querier
-	embedder       Embedder
-	entityQuerier  EntityQuerier
-	config         config.SearchConfig
-	configMutex    sync.RWMutex
-	logger         zerolog.Logger
-	pagerankLoader PageRankLoader
-	preprocessor   *preprocess.Preprocessor
-	hydeGenerator  HyDEGenerator
-	reranker       Reranker
+	queries       Querier
+	embedder      Embedder
+	config        config.SearchConfig
+	configMutex   sync.RWMutex
+	logger        zerolog.Logger
+	preprocessor  *preprocess.Preprocessor
+	hydeGenerator HyDEGenerator
+	reranker      Reranker
 	// queryEmbedCache avoids a redundant embedding-provider round-trip when
 	// the same query text is embedded more than once (retries, cursor
 	// pagination, mode=debugging fan-out). It caches query embeddings only —
@@ -135,14 +124,6 @@ func (s *SearchService) embedQueryCached(ctx context.Context, text string) ([]fl
 	}
 	s.queryEmbedCache.Put(text, vec)
 	return vec, nil
-}
-
-func (s *SearchService) SetEntityQuerier(eq EntityQuerier) {
-	s.entityQuerier = eq
-}
-
-func (s *SearchService) SetPageRankLoader(loader PageRankLoader) {
-	s.pagerankLoader = loader
 }
 
 func (s *SearchService) SetPreprocessor(pp *preprocess.Preprocessor) {
@@ -596,41 +577,6 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, workspac
 
 	boosted := ApplyRecencyBoost(extBoosted, recencyWeight, recencyHalfLifeDays, time.Now())
 
-	s.configMutex.RLock()
-	entityEnabled := s.config.EntityBoostEnabled
-	entityFactor := s.config.EntityBoostFactor
-	prEnabled := s.config.PageRankEnabled
-	prWeight := s.config.PageRankWeight
-	s.configMutex.RUnlock()
-
-	if entityEnabled && s.entityQuerier != nil && workspace != "all" {
-		queryEntities := ExtractQueryEntities(query)
-		if len(queryEntities) > 0 {
-			chunkIDs, err := s.entityQuerier.GetChunkIDsByEntityNames(ctx, sqlc.GetChunkIDsByEntityNamesParams{
-				WorkspaceHash: workspace,
-				Column2:       queryEntities,
-			})
-			if err != nil {
-				s.logger.Warn().Err(err).Msg("entity lookup failed, skipping boost")
-			} else if len(chunkIDs) > 0 {
-				matchedChunkIDs := make(map[string]int, len(chunkIDs))
-				for _, id := range chunkIDs {
-					matchedChunkIDs[id.String()]++
-				}
-				boosted = ApplyEntityBoost(boosted, matchedChunkIDs, entityFactor)
-			}
-		}
-	}
-
-	if prEnabled && s.pagerankLoader != nil && workspace != "all" {
-		scores, err := s.pagerankLoader.LoadScores(ctx, workspace)
-		if err != nil {
-			s.logger.Warn().Err(err).Msg("pagerank scores load failed, skipping boost")
-		} else if len(scores) > 0 {
-			boosted = ApplyPageRankBoost(boosted, scores, prWeight)
-		}
-	}
-
 	// Apply reranking if enabled
 	reranked := boosted
 	if s.reranker != nil {
@@ -787,7 +733,7 @@ func (s *SearchService) DebugSearch(ctx context.Context, query string, workspace
 }
 
 // hybridSearchInner is the core BM25+Vector search without full pipeline features
-// (entity boost, pagerank, reranking). Used by DebugSearch for sub-searches.
+// (reranking). Used by DebugSearch for sub-searches.
 func (s *SearchService) hybridSearchInner(ctx context.Context, query string, workspace string, maxResults int, tags []string, timeRange *TimeRangeFilter, chunkType string) ([]Result, error) {
 	s.configMutex.RLock()
 	rrfK := s.config.RrfK

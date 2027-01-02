@@ -51,7 +51,7 @@ func main() {
 
 	// ---- Global row counts ----
 	section("Row counts")
-	for _, t := range []string{"documents", "chunks", "embeddings", "graph_edges", "chunk_entities", "graph_context", "graph_pagerank", "collections", "workspaces"} {
+	for _, t := range []string{"documents", "chunks", "embeddings", "graph_edges", "graph_context", "collections", "workspaces"} {
 		n := tableCount(ctx, pool, t)
 		if n < 0 {
 			fmt.Printf("  %-16s %12s\n", t, "(absent)")

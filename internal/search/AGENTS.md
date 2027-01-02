@@ -6,7 +6,7 @@ Hybrid search pipeline: BM25 + vector + RRF fusion + recency decay + reranking.
 
 ```
 Query → Preprocessor ──→ BM25 ──┐
-                                 ├─→ Dynamic RRF → Recency → Entity/PageRank → Reranker → Results
+                                 ├─→ Dynamic RRF → Recency → Reranker → Results
 Query ─→ HyDE ─→ Embed ─→ Vector ─┘
 ```
 

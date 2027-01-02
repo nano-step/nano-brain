@@ -9,10 +9,10 @@ WHEN any search enhancement is deployed THEN benchmark suite must run and pass q
 
 #### Scenario: Benchmark validates enhancement
 - **GIVEN** baseline nDCG@5 = 0.72 (current search without enhancements)
-- **WHEN** entity linking enabled and benchmark runs
+- **WHEN** the enhancement is enabled and benchmark runs
 - **THEN** new nDCG@5 = 0.76 (improvement of 5.5%)
 - **AND** quality gate PASSES (improvement >= 3%)
-- **AND** entity linking proceeds to full rollout
+- **AND** the enhancement proceeds to full rollout
 
 ### Requirement: Quality gate enforcement
 The system SHALL implement the following behavior:

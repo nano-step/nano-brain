@@ -21,7 +21,6 @@
       "expect_symbols": [
         "HybridSearch",
         "BM25SearchAll",
-        "ApplyPageRankBoost",
         "ApplyCodeAwareBoost"
       ]
     },

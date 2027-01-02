@@ -81,7 +81,6 @@
         "sqlc.Queries.VectorSearch",
         "search.RRFMerge",
         "search.ApplyRecencyBoost",
-        "search.PagerankBoost",
         "search.Reranker.Rerank"
       ],
       "expected_impact_nodes": [

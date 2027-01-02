@@ -389,12 +389,15 @@ func TestMigration00030_MigratesLegacyV29DataAndShrinksStorage(t *testing.T) {
 		t.Fatalf("GetImpactorsByTargets after migration = %d (err=%v), want %d", len(impactors), err, filesPerWorktree)
 	}
 
-	entityChunks, err := q.GetChunkIDsByEntityNames(ctx, sqlc.GetChunkIDsByEntityNamesParams{
-		WorkspaceHash: ws0,
-		Column2:       []string{"validateOrderSettlementBalance_0"},
-	})
-	if err != nil || len(entityChunks) != filesPerWorktree {
-		t.Fatalf("GetChunkIDsByEntityNames after migration = %d (err=%v), want %d", len(entityChunks), err, filesPerWorktree)
+	var entityChunks int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(DISTINCT ce.chunk_id)
+		FROM chunk_entities ce
+		JOIN entity_dictionary ed ON ed.id = ce.entity_id
+		WHERE ce.workspace_id = resolve_workspace_short_id($1) AND ed.entity_name = $2`,
+		ws0, "validateOrderSettlementBalance_0",
+	).Scan(&entityChunks); err != nil || entityChunks != filesPerWorktree {
+		t.Fatalf("entity chunks after migration = %d (err=%v), want %d", entityChunks, err, filesPerWorktree)
 	}
 
 	// Verify ReuseEmbeddingIfCached links an identical chunk in a 4th worktree with 0 embedder calls.

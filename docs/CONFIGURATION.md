@@ -275,21 +275,6 @@ Hybrid search pipeline (BM25 + vector + RRF).
 | `search.recency_half_life_days` | int | `180` | Days for recency score to decay by half |
 | `search.limit` | int | `20` | Max results per query |
 
-### search.pagerank
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `search.pagerank_enabled` | bool | `false` | Enable PageRank boosting |
-| `search.pagerank_weight` | float | `0.2` | PageRank weight in final score |
-| `search.pagerank_edge_threshold` | int | `100` | Min edges for PageRank computation |
-
-### search.entity_boost
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `search.entity_boost_enabled` | bool | `false` | Boost entity (function, class) matches |
-| `search.entity_boost_factor` | float | `0.3` | Boost factor for entity matches |
-
 ### search.query_preprocessing
 
 LLM-based query preprocessing (expand abbreviations, fix typos, add context).
@@ -527,11 +512,6 @@ search:
   recency_weight: 0.3
   recency_half_life_days: 180
   limit: 20
-  pagerank_enabled: false
-  pagerank_weight: 0.2
-  pagerank_edge_threshold: 100
-  entity_boost_enabled: false
-  entity_boost_factor: 0.3
   query_preprocessing:
     enabled: false
   hyde:

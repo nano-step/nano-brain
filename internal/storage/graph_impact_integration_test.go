@@ -155,27 +155,6 @@ func TestSourceScopedReaderQueriesKeepCanonicalExactAndDropUnresolved(t *testing
 		t.Fatalf("bare-symbol single impact rows = %d, want 1", len(legacySingleImpact))
 	}
 
-	callEdges, err := db.ListCallEdges(ctx, workspace)
-	if err != nil {
-		t.Fatalf("ListCallEdges: %v", err)
-	}
-	if len(callEdges) != 3 {
-		t.Fatalf("ListCallEdges returned %d rows, want 3 non-sentinel calls", len(callEdges))
-	}
-	for _, edge := range callEdges {
-		if edge.TargetNode == "<unresolved>" || edge.SourceNode == "<unresolved>" {
-			t.Fatalf("unresolved edge reached PageRank input: %#v", edge)
-		}
-	}
-
-	count, err := db.CountCallEdges(ctx, workspace)
-	if err != nil {
-		t.Fatalf("CountCallEdges: %v", err)
-	}
-	if count != 3 {
-		t.Fatalf("CountCallEdges = %d, want 3", count)
-	}
-
 	outgoing, err := db.GetOutgoingEdgesBySymbol(ctx, sqlc.GetOutgoingEdgesBySymbolParams{
 		WorkspaceHash: workspace,
 		SourceNode:    "repo-a/consumer.ts::caller",

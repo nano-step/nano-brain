@@ -111,18 +111,6 @@ var nanoBrainQueries = []DatasetEntry{
 		},
 	},
 	{
-		Query: "page rank document scoring",
-		RelevantSourcePaths: []string{
-			"internal/search/pagerank.go",
-		},
-	},
-	{
-		Query: "entity boost query extraction",
-		RelevantSourcePaths: []string{
-			"internal/search/entity.go",
-		},
-	},
-	{
 		Query: "recency decay half life",
 		RelevantSourcePaths: []string{
 			"internal/search/recency.go",
