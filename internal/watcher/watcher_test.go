@@ -86,10 +86,6 @@ func (m *mockQuerier) DeleteDocumentByIDAndWorkspace(_ context.Context, _ sqlc.D
 	return 1, nil
 }
 
-func (m *mockQuerier) InsertChunkEntity(_ context.Context, _ sqlc.InsertChunkEntityParams) error {
-	return nil
-}
-
 func (m *mockQuerier) ListChunksByDocumentID(_ context.Context, _ sqlc.ListChunksByDocumentIDParams) ([]sqlc.ListChunksByDocumentIDRow, error) {
 	return nil, nil
 }

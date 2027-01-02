@@ -26,6 +26,11 @@ storage:
   max_size: 500
 search:
   bm25_language: simple
+  pagerank_enabled: true
+  pagerank_weight: 0.5
+  pagerank_edge_threshold: 5
+  entity_boost_enabled: true
+  entity_boost_factor: 0.9
 code_summarization:
   concurrency: 9
   max_output_tokens: 100

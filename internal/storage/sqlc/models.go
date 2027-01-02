@@ -38,12 +38,6 @@ type Chunk struct {
 	GraphContextHash  sql.NullString
 }
 
-type ChunkEntity struct {
-	ChunkID     uuid.UUID
-	WorkspaceID int32
-	EntityID    int32
-}
-
 type ChunkView struct {
 	ID                uuid.UUID
 	DocumentID        uuid.UUID
@@ -161,12 +155,6 @@ type EmbeddingVector struct {
 	CreatedAt time.Time
 }
 
-type EntityDictionary struct {
-	ID         int32
-	EntityName string
-	EntityType string
-}
-
 type FunctionFlowchart struct {
 	ID            uuid.UUID
 	WorkspaceHash string
@@ -207,13 +195,6 @@ type GraphNode struct {
 	NodeKey         string
 	BareSymbol      sql.NullString
 	IsJsTsQualified sql.NullBool
-}
-
-type PagerankScore struct {
-	WorkspaceHash string
-	NodeName      string
-	Score         float64
-	ComputedAt    time.Time
 }
 
 type PendingExportRemoval struct {

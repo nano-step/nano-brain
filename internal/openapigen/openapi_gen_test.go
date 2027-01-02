@@ -105,7 +105,6 @@ var expectedRoutePaths = []string{
 	"/api/v1/search",
 	"/api/v1/query",
 	"/api/v1/stats",
-	"/api/v1/graph/pagerank/compute",
 	"/api/v1/graph/neighborhood",
 	"/api/v1/links/{doc_id}/backlinks",
 	"/api/v1/links/resolve",
@@ -227,7 +226,6 @@ var expectedSecurity = map[string][]string{
 	"POST /api/v1/code/summarize/retry":     {"WorkspaceRegisteredAuth", "CSRFToken"},
 	"POST /api/v1/code/summarize/retry-all": {"WorkspaceRegisteredAuth", "CSRFToken"},
 	"POST /api/v1/flow/materialize":         {"WorkspaceRegisteredAuth", "CSRFToken"},
-	"POST /api/v1/graph/pagerank/compute":   {"WorkspaceRegisteredAuth", "CSRFToken"},
 	"POST /api/v1/graph/neighborhood":       {"WorkspaceRegisteredAuth", "CSRFToken"},
 }
 

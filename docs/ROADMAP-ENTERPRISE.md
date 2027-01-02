@@ -89,9 +89,9 @@ Roles map to permissions as follows: `viewer` = read; `member` = read + write; a
 
 | Permission | MCP tools | REST routes |
 |---|---|---|
-| `memory:read` | query, search, vsearch, get, wake_up, tags, ticket, graph, impact, trace, symbols, flow, flowchart, workspaces_list, workspaces_resolve, status | reads: `/query`, `/search`, `/vsearch`, `/get`, `/multi-get`, `/graph/*` except `/graph/pagerank/compute`, `/symbols`, `/links/*`, `/wake-up`, `/events`, `/workspaces`, `/workspaces/resolve`, `/tags`, `/documents`, `GET /collections`, `/stats`, `/sessions/by-ticket`, `GET /code/summarize/status`, `GET /code/summarize/failures` |
+| `memory:read` | query, search, vsearch, get, wake_up, tags, ticket, graph, impact, trace, symbols, flow, flowchart, workspaces_list, workspaces_resolve, status | reads: `/query`, `/search`, `/vsearch`, `/get`, `/multi-get`, `/graph/*`, `/symbols`, `/links/*`, `/wake-up`, `/events`, `/workspaces`, `/workspaces/resolve`, `/tags`, `/documents`, `GET /collections`, `/stats`, `/sessions/by-ticket`, `GET /code/summarize/status`, `GET /code/summarize/failures` |
 | `memory:write` | write, delete | `/write`, `DELETE /documents/:id` |
-| `workspace:maintain` | update (re-embeds and reindexes, like REST `/update`) | `/reindex`, `/reindex-cfg`, `/update`, `/embed`, `/summarize`, `POST /code/summarize`, `/code/summarize/retry`, `/code/summarize/retry-all`, `/flow/materialize`, `/graph/pagerank/compute`, collections POST/PUT/DELETE |
+| `workspace:maintain` | update (re-embeds and reindexes, like REST `/update`) | `/reindex`, `/reindex-cfg`, `/update`, `/embed`, `/summarize`, `POST /code/summarize`, `/code/summarize/retry`, `/code/summarize/retry-all`, `/flow/materialize`, collections POST/PUT/DELETE |
 | `admin` | — | `/init`, `DELETE /workspaces/:hash`, `/reset-workspace`, `/config`, `/reload-config`, `/doctor`, `/harvest` (server-wide, every workspace), and the users, tokens, grants and audit APIs |
 | public / any valid token | — | No auth: `/health`, `/healthz`, `/ui` (static page), `/readyz`, `/.well-known/oauth-protected-resource*`. Any valid token: `/api/status`, `/api/version`, `/api/openapi.json`, `/metrics`. `/mcp` and `/sse` are checked per tool. |
 

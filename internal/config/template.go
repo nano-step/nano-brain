@@ -53,8 +53,7 @@ func RenderConfig(opts RenderOpts) string {
 // getDefaults() for every defaulted field.
 //
 // Advanced/tunable sections (summarization, code_summarization, search.hyde,
-// search.reranking, search.query_preprocessing, search.entity_boost,
-// search.pagerank, flow, bench, storage, telemetry,
+// search.reranking, search.query_preprocessing, flow, bench, storage, telemetry,
 // watcher.exclude_patterns) are present but commented or
 // enabled: false (D-07) — the user or an LLM agent edits this file later to
 // turn them on. context_hints (D-06) is shown commented with a "written
@@ -144,14 +143,6 @@ search:
   recency_half_life_days: 180
   # Default max results returned per query.
   limit: 20
-  # PageRank-style graph boosting — off by default, tune after your graph
-  # has meaningful edge density.
-  pagerank_enabled: false
-  pagerank_weight: 0.2
-  pagerank_edge_threshold: 100
-  # Entity-mention boosting — off by default.
-  entity_boost_enabled: false
-  entity_boost_factor: 0.3
   # Query preprocessing (LLM query rewriting) — requires an OpenAI-compatible
   # chat endpoint. Disabled by default; set provider_url/model to enable and
   # point api_key at an env var (never write it here).

@@ -46,7 +46,6 @@ type WatcherQuerier interface {
 	DeleteDocumentByIDAndWorkspace(ctx context.Context, arg sqlc.DeleteDocumentByIDAndWorkspaceParams) (int64, error)
 	UpsertChunk(ctx context.Context, arg sqlc.UpsertChunkParams) (uuid.UUID, error)
 	GetDocumentBySourcePath(ctx context.Context, arg sqlc.GetDocumentBySourcePathParams) (sqlc.DocumentView, error)
-	InsertChunkEntity(ctx context.Context, arg sqlc.InsertChunkEntityParams) error
 	ListChunksByDocumentID(ctx context.Context, arg sqlc.ListChunksByDocumentIDParams) ([]sqlc.ListChunksByDocumentIDRow, error)
 	PreloadFileStateByWorkspace(ctx context.Context, arg sqlc.PreloadFileStateByWorkspaceParams) ([]sqlc.PreloadFileStateByWorkspaceRow, error)
 	UpdateDocumentFileState(ctx context.Context, arg sqlc.UpdateDocumentFileStateParams) error
@@ -1995,8 +1994,6 @@ func (w *Watcher) processFile(ctx context.Context, col watchedCollection, filePa
 			w.embedQueue.Enqueue(id)
 		}
 	}
-
-	w.extractAndInsertEntities(ctx, col.workspaceHash, chunks, chunkIDs)
 
 	if w.symbolRegistry != nil {
 		numSyms, _ := w.extractAndUpsertSymbols(ctx, col, filePath, content)

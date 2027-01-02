@@ -126,7 +126,7 @@ extraction SHALL continue to emit its legacy bare targets.
 ### Requirement: Canonical call target reader safety
 
 The system SHALL treat a canonical JavaScript or TypeScript call target as an
-exact identity in graph SQL, traversal, impact, flow, graph context, PageRank,
+exact identity in graph SQL, traversal, impact, flow, graph context,
 REST, and MCP readers. It SHALL not use bare-name or suffix fallback for that
 target. The system MAY expose `<unresolved>` only as its originating raw
 one-hop edge and SHALL exclude it from derived traversal, node, topology,
@@ -146,7 +146,7 @@ compatibility behavior.
 - **WHEN** a reader processes a persisted `<unresolved>` call edge
 - **THEN** it MAY show that originating raw edge where supported
 - **BUT** it SHALL not create a derived node, traversal expansion, topology or
-  degree contribution, PageRank entry, flow node, or derived REST/MCP count
+  degree contribution, flow node, or derived REST/MCP count
 
 #### Scenario: Legacy namespaced target remains compatible
 

@@ -104,8 +104,6 @@ func New(fullCfg *config.Config, configPath string, pool PoolChecker, db *sql.DB
 	var ss *search.SearchService
 	if queries != nil {
 		ss = search.NewSearchService(storage.SearchQueries{Queries: queries}, embedder, fullCfg.Search, logger)
-		ss.SetPageRankLoader(search.NewSQLPageRankLoader(queries))
-		ss.SetEntityQuerier(queries)
 		// Create and inject preprocessor if enabled
 		if fullCfg.Search.QueryPreprocessing.Enabled && queries != nil {
 			preprocessor := preprocess.NewPreprocessor(fullCfg.Search.QueryPreprocessing, logger)

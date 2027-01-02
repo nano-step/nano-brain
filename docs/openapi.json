@@ -3067,49 +3067,6 @@
         ]
       }
     },
-    "/api/v1/graph/pagerank/compute": {
-      "post": {
-        "description": "Recomputes and persists PageRank centrality scores over the workspace's call-edge graph",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": {
-                    "type": "string"
-                  },
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Bad Request"
-          }
-        },
-        "security": [
-          {
-            "WorkspaceRegisteredAuth": []
-          },
-          {
-            "CSRFToken": []
-          }
-        ],
-        "summary": "Recompute PageRank scores for the call graph",
-        "tags": [
-          "graph"
-        ]
-      }
-    },
     "/api/v1/graph/query": {
       "post": {
         "description": "Returns outgoing, incoming, or both-direction edges for a given graph node, scoped to a workspace",

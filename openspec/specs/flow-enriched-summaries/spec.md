@@ -36,13 +36,13 @@ WHEN a symbol's caller/callee list changes (graph topology shift) THEN the symbo
 
 ### Requirement: Cascade invalidation cap
 The system SHALL implement the following behavior:
-WHEN a widely-called symbol changes THEN max 20 caller-summaries are marked stale (sorted by PageRank importance if available, else by recency). When queue exceeds 1000 items, drop lowest-priority.
+WHEN a widely-called symbol changes THEN max 20 caller-summaries are marked stale, in no particular order. When queue exceeds 1000 items, drop lowest-priority.
 
 #### Scenario: Cascade limited to 20 callers
 - **GIVEN** symbol "utils.FormatError" changes (content hash differs)
 - **AND** 200 symbols have summaries mentioning "utils.FormatError" as caller
 - **WHEN** invalidation runs
-- **THEN** only top-20 caller-summaries marked stale (by importance_score DESC)
+- **THEN** only 20 caller-summaries marked stale
 - **AND** remaining 180 re-summarized eventually on their own file change
 
 #### Scenario: Queue overflow protection

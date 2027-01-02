@@ -284,8 +284,6 @@ func runBenchRun(args []string, configPath string) {
 
 	queries := sqlc.New(db)
 	svc := search.NewSearchService(storage.SearchQueries{Queries: queries}, embedder, cfg.Search, logger)
-	svc.SetPageRankLoader(search.NewSQLPageRankLoader(queries))
-	svc.SetEntityQuerier(queries)
 	if cfg.Search.QueryPreprocessing.Enabled {
 		svc.SetPreprocessor(preprocess.NewPreprocessor(cfg.Search.QueryPreprocessing, logger))
 	}
